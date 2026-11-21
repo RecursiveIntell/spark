@@ -1,0 +1,317 @@
+//! Unified global shortcuts via the XDG GlobalShortcuts portal.
+//!
+//! One manager for every global action (quick capture + dictation). Each
+//! action binds its own portal session on demand; the session lives inside
+//! its spawned task (ashpd's Session type is private, so it must never be
+//! named in a field or signature — type inference carries it, exactly like
+//! hotkey.rs). The portal remembers the user's chosen key across restarts.
+//! No compositor configuration is ever edited.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::mpsc;
+
+use crate::hotkey::{Action, Edge, Mode, Reducer};
+
+// ---------------------------------------------------------------------------
+// Action registry — single source of truth for ids, labels, preferred keys
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutAction {
+    QuickCapture,
+    DictationHold,
+    DictationToggle,
+}
+
+impl ShortcutAction {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::QuickCapture => "quick-capture",
+            Self::DictationHold => "dictation-hold",
+            Self::DictationToggle => "dictation-toggle",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::QuickCapture => "Open Spark quick capture",
+            Self::DictationHold => "Spark dictation — hold to talk, release to transcribe",
+            Self::DictationToggle => "Spark dictation — press to start, press again to stop",
+        }
+    }
+
+    pub const fn preferred_trigger(self) -> &'static str {
+        match self {
+            Self::QuickCapture => "SUPER+I",
+            Self::DictationHold => "SUPER+SHIFT+D",
+            Self::DictationToggle => "SUPER+ALT+D",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[Self::QuickCapture, Self::DictationHold, Self::DictationToggle]
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::all().iter().copied().find(|a| a.id() == id)
+    }
+
+    /// Dictation actions carry a fixed behavior; quick capture has none.
+    fn dictation_mode(self) -> Option<Mode> {
+        match self {
+            Self::DictationHold => Some(Mode::Hold),
+            Self::DictationToggle => Some(Mode::Toggle),
+            Self::QuickCapture => None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manager
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub struct GlobalShortcuts(Arc<Mutex<ManagerState>>);
+
+#[derive(Default)]
+struct ManagerState {
+    bound: HashMap<ShortcutAction, BoundShortcut>,
+}
+
+struct BoundShortcut {
+    trigger: String,
+    /// Sends a "open the portal config dialog" request to the owning task.
+    configure_tx: mpsc::UnboundedSender<()>,
+    portal_version: u32,
+}
+
+impl GlobalShortcuts {
+    /// Bind (or reconfigure) one action. Safe to call repeatedly.
+    pub async fn configure(app: AppHandle, manager: GlobalShortcuts, action: ShortcutAction) -> Result<String, String> {
+        {
+            let mut state = manager.0.lock().map_err(|_| "shortcut manager lock poisoned")?;
+            if let Some(bound) = state.bound.get(&action) {
+                if bound.configure_tx.is_closed() {
+                    state.bound.remove(&action);
+                } else if bound.portal_version < 2 {
+                    return Err("This desktop portal cannot reconfigure an active shortcut. Restart Spark, then choose a new key.".into());
+                } else {
+                    let tx = bound.configure_tx.clone();
+                    let trigger = bound.trigger.clone();
+                    drop(state);
+                    return tx.send(())
+                        .map(|_| format!("Configuration opened for {trigger}"))
+                        .map_err(|_| "shortcut listener stopped; press again to rebind".to_string());
+                }
+            }
+        }
+        Self::bind(app, manager, action).await
+    }
+
+    async fn bind(app: AppHandle, manager: GlobalShortcuts, action: ShortcutAction) -> Result<String, String> {
+        use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts as Portal, NewShortcut};
+        use ashpd::desktop::CreateSessionOptions;
+
+        let portal = Portal::new().await.map_err(|e| format!("XDG GlobalShortcuts portal unavailable: {e}"))?;
+        let portal_version = portal.version();
+        if portal_version < 1 {
+            return Err("desktop portal does not support global shortcuts".into());
+        }
+        let session = portal.create_session(CreateSessionOptions::default()).await
+            .map_err(|e| format!("could not create shortcut session: {e}"))?;
+        // Subscribe before binding so a press right after confirmation is not lost.
+        let activated = portal.receive_activated().await.map_err(|e| format!("could not listen for shortcut activation: {e}"))?;
+        let deactivated = portal.receive_deactivated().await.map_err(|e| format!("could not listen for shortcut release: {e}"))?;
+        let request = portal.bind_shortcuts(
+            &session,
+            &[NewShortcut::new(action.id(), action.description()).preferred_trigger(action.preferred_trigger())],
+            None,
+            BindShortcutsOptions::default(),
+        ).await.map_err(|e| format!("shortcut binding request failed: {e}"))?;
+        let response = request.response().map_err(|e| format!("shortcut binding was not accepted: {e}"))?;
+        let Some(shortcut) = response.shortcuts().iter().find(|s| s.id() == action.id()) else {
+            return Err(format!("the desktop did not bind {}; no shortcut is active", action.id()));
+        };
+        let trigger = shortcut.trigger_description().to_string();
+
+        let (configure_tx, mut configure_rx) = mpsc::unbounded_channel::<()>();
+        {
+            let mut state = manager.0.lock().map_err(|_| "shortcut manager lock poisoned")?;
+            state.bound.insert(action, BoundShortcut {
+                trigger: trigger.clone(),
+                configure_tx,
+                portal_version,
+            });
+        }
+
+        // The session (private type) moves into this task and lives as long
+        // as the shortcut is bound. One task per action; events are filtered
+        // by shortcut id so cross-session broadcasts are ignored.
+        let mgr = manager.clone();
+        tauri::async_runtime::spawn(async move {
+            use futures_util::stream::{select, StreamExt};
+            use ashpd::desktop::global_shortcuts::{Activated, ConfigureShortcutsOptions, Deactivated};
+
+            enum PortalEvent { Activated(Activated), Deactivated(Deactivated) }
+            let events = select(
+                activated.map(PortalEvent::Activated),
+                deactivated.map(PortalEvent::Deactivated),
+            );
+            tokio::pin!(events);
+            let mut reducer = Reducer::default();
+            let mut recording_target = String::from("main");
+
+            loop {
+                tokio::select! {
+                    event = events.next() => {
+                        let Some(event) = event else { break; };
+                        let (id, edge) = match event {
+                            PortalEvent::Activated(ev) => (ev.shortcut_id().to_owned(), Edge::Activated),
+                            PortalEvent::Deactivated(ev) => (ev.shortcut_id().to_owned(), Edge::Deactivated),
+                        };
+                        if id != action.id() { continue; }
+                        let Some(state) = app.try_state::<crate::commands::AppState>() else { continue; };
+
+                        match action {
+                            ShortcutAction::QuickCapture => {
+                                if edge == Edge::Activated {
+                                    if let Some(w) = app.get_webview_window("capture") {
+                                        let _ = w.show();
+                                        let _ = w.center();
+                                        let _ = w.set_focus();
+                                    }
+                                    let _ = app.emit_to("capture", "spark://global-capture-opened", ());
+                                }
+                            }
+                            ShortcutAction::DictationHold | ShortcutAction::DictationToggle => {
+                                let mode = action.dictation_mode().unwrap_or(Mode::Hold);
+                                let recording = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                                let was_portal_owned = reducer.owns_recording();
+                                let act = reducer.edge(mode, edge, recording);
+                                if act == Action::Start {
+                                    if edge == Edge::Activated {
+                                        recording_target = crate::hotkey::focused_window_label(&app);
+                                    }
+                                    match crate::commands::start_dictation_inner(&state) {
+                                        Ok(_) => {
+                                            reducer.start_result(true);
+                                            let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-started", ());
+                                        }
+                                        Err(error) => {
+                                            reducer.start_result(false);
+                                            let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-error", error);
+                                        }
+                                    }
+                                } else if act == Action::Stop {
+                                    if !was_portal_owned {
+                                        recording_target = crate::hotkey::focused_window_label(&app);
+                                    }
+                                    let still_recording = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+                                    if still_recording {
+                                        let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-transcribing", ());
+                                        match crate::commands::stop_dictation_inner(&state).await {
+                                            Ok(payload) => { let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-stopped", payload); }
+                                            Err(error) if error == "not recording" => {}
+                                            Err(error) => { let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-error", error); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    request = configure_rx.recv() => {
+                        if request.is_none() { break; }
+                        if let Err(error) = portal.configure_shortcuts(&session, None, ConfigureShortcutsOptions::default()).await {
+                            let _ = app.emit_to("main", "spark://dictation-hotkey-error", format!("could not open shortcut settings: {error}"));
+                        }
+                    }
+                }
+            }
+
+            // Listener ended: never leave a portal-owned recording running.
+            if reducer.owns_recording() {
+                if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                    if let Ok(mut guard) = state.recording.lock() {
+                        if let Some(recording) = guard.take() { recording.discard(); }
+                    }
+                    let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-error",
+                        "shortcut listener stopped; recording discarded for safety".to_string());
+                }
+            }
+            if let Ok(mut state) = mgr.0.lock() {
+                state.bound.remove(&action);
+            }
+        });
+
+        Ok(format!("Bound {}: {trigger} (active while Spark runs)", action.id()))
+    }
+
+    /// Current trigger for one action, if bound.
+    pub fn trigger(&self, action: ShortcutAction) -> Option<String> {
+        let mut state = self.0.lock().ok()?;
+        if state.bound.get(&action).is_some_and(|b| b.configure_tx.is_closed()) {
+            state.bound.remove(&action);
+        }
+        state.bound.get(&action).map(|b| b.trigger.clone())
+    }
+
+    /// (action id, trigger) for every bound action — settings display.
+    pub fn all_triggers(&self) -> Vec<(String, String)> {
+        ShortcutAction::all().iter()
+            .filter_map(|a| self.trigger(*a).map(|t| (a.id().to_string(), t)))
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed Tauri commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn configure_global_shortcut(app: AppHandle, action: String) -> Result<String, String> {
+    let action = ShortcutAction::from_id(&action).ok_or_else(|| format!("unknown shortcut action: {action}"))?;
+    let manager = app.state::<crate::commands::AppState>().global_shortcuts.clone();
+    GlobalShortcuts::configure(app, manager, action).await
+}
+
+#[tauri::command]
+pub fn global_shortcuts_status(state: tauri::State<'_, crate::commands::AppState>) -> Vec<(String, String)> {
+    state.global_shortcuts.all_triggers()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn action_ids_round_trip() {
+        for action in ShortcutAction::all() {
+            assert_eq!(ShortcutAction::from_id(action.id()), Some(*action));
+        }
+        assert_eq!(ShortcutAction::from_id("dictation"), None); // legacy id is not ours
+        assert_eq!(ShortcutAction::from_id(""), None);
+    }
+
+    #[test]
+    fn dictation_actions_have_fixed_modes() {
+        assert_eq!(ShortcutAction::DictationHold.dictation_mode(), Some(Mode::Hold));
+        assert_eq!(ShortcutAction::DictationToggle.dictation_mode(), Some(Mode::Toggle));
+        assert_eq!(ShortcutAction::QuickCapture.dictation_mode(), None);
+    }
+
+    #[test]
+    fn preferred_triggers_are_distinct() {
+        let triggers: std::collections::HashSet<_> =
+            ShortcutAction::all().iter().map(|a| a.preferred_trigger()).collect();
+        assert_eq!(triggers.len(), 3);
+    }
+
+    #[test]
+    fn unbound_manager_reports_no_triggers() {
+        let m = GlobalShortcuts::default();
+        assert!(m.all_triggers().is_empty());
+        assert_eq!(m.trigger(ShortcutAction::QuickCapture), None);
+    }
+}

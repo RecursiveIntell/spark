@@ -9,9 +9,12 @@ mod hotkey;
 mod prompts;
 mod stt;
 mod theme;
+mod global_shortcuts;
 
 pub use capture::capture_ping;
 pub use decisions::{triage_capture, CascadeResult};
+pub use global_shortcuts::{GlobalShortcuts, ShortcutAction};
+pub use hotkey::Mode;
 
 // build.rs hashes ../dist into this env var so frontend-only edits recompile
 // the crate and re-embed the current assets (Tauri's macro has no Cargo dep-info).
@@ -59,6 +62,7 @@ pub fn run() {
                 recording: Mutex::new(None),
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
                 hotkeys: crate::hotkey::HotkeyManager::default(),
+                global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
             };
             app.manage(state);
             // Capture socket listener uses its own db handle (Arc).

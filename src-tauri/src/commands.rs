@@ -17,8 +17,10 @@ pub struct AppState {
     pub recording: Mutex<Option<crate::stt::Recording>>,
     /// True while the stopped WAV is being transcribed.
     pub dictation_transcribing: std::sync::atomic::AtomicBool,
-    /// Opt-in global shortcut portal state.
+    /// Opt-in global shortcut portal state (legacy single dictation hotkey).
     pub hotkeys: crate::hotkey::HotkeyManager,
+    /// Unified global shortcuts manager (quick capture + dictation).
+    pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
 }
 
 type CmdResult<T> = Result<T, String>;

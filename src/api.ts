@@ -28,6 +28,11 @@ export interface Settings {
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   dictation_hotkey_mode: "hold" | "toggle";
 }
+
+export interface ShortcutBinding {
+  action: string; trigger: string;
+}
+
 export interface ModelInfo { id: string; label: string; }
 export interface SearchResult { idea: IdeaListItem; snippet: string; }
 export interface ThemePalette {
@@ -97,6 +102,10 @@ export const api = {
   cancelDictation: () => invoke<void>("cancel_dictation"),
   configureDictationHotkey: () => invoke<string>("configure_dictation_hotkey"),
   dictationHotkeyStatus: () => invoke<string | null>("dictation_hotkey_status"),
+
+  // Unified global shortcuts (quick capture + dictation)
+  configureGlobalShortcut: (action: string) => invoke<string>("configure_global_shortcut", { action }),
+  globalShortcutsStatus: () => invoke<ShortcutBinding[]>("global_shortcuts_status"),
 
   showCapture: () => invoke<void>("show_capture"),
   hideCapture: () => invoke<void>("hide_capture"),

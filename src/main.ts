@@ -852,19 +852,30 @@ async function renderSettings() {
       <div style="font-size:12px;color:var(--fg-bright)" id="dictation-info">checking…</div>
     </div>
     <div class="settings-section">
-      <h3>Global dictation shortcut</h3>
+      <h3>Global shortcuts</h3>
       <div class="settings-row">
-        <label for="dictation-hotkey-mode">Shortcut behavior</label>
+        <label>Quick Capture</label>
+        <span id="sc-trigger" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+        <button class="ghost" id="configure-sc">Change…</button>
+      </div>
+      <div class="settings-row">
+        <label>Dictation (hold)</label>
+        <span id="dh-trigger" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+        <button class="ghost" id="configure-dh">Change…</button>
+      </div>
+      <div class="settings-row">
+        <label>Dictation (toggle)</label>
+        <span id="dt-trigger" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+        <button class="ghost" id="configure-dt">Change…</button>
+      </div>
+      <div class="settings-row">
+        <label for="dictation-hotkey-mode">Dictation behavior</label>
         <select id="dictation-hotkey-mode">
           <option value="hold" ${S.settings?.dictation_hotkey_mode !== "toggle" ? "selected" : ""}>Hold to talk (press to record, release to transcribe)</option>
           <option value="toggle" ${S.settings?.dictation_hotkey_mode === "toggle" ? "selected" : ""}>Toggle to talk (press to start, press again to stop)</option>
         </select>
       </div>
-      <div class="settings-row">
-        <button id="configure-dictation-hotkey">Set / change shortcut…</button>
-        <span id="dictation-hotkey-status" style="font-size:11px;color:var(--muted)">checking…</span>
-      </div>
-      <div style="font-size:11px;color:var(--muted)">The desktop portal asks you to choose a key. It is active only while this Spark process runs; click Set again after restarting Spark. Spark does not edit Hyprland bindings.</div>
+      <div style="font-size:11px;color:var(--muted)">The desktop portal asks you to choose a key. It is active only while this Spark process runs; click Change again after restarting Spark. Spark does not edit Hyprland bindings.</div>
     </div>
     <div class="settings-section kbd-help">
       <h3>Keyboard</h3>
@@ -875,7 +886,9 @@ async function renderSettings() {
         <tr><td><kbd>Ctrl+S</kbd></td><td>Force save</td></tr>
         <tr><td><kbd>Ctrl+Shift+C</kbd></td><td>Copy summary</td></tr>
         <tr><td><kbd>Ctrl+1…6</kbd></td><td>Switch mode</td></tr>
-        <tr><td><kbd>Super+I</kbd></td><td>Global quick capture (Hyprland bind)</td></tr>
+        <tr><td><kbd>Super+I</kbd></td><td>Quick capture (portal)</td></tr>
+        <tr><td><kbd>Super+Shift+D</kbd></td><td>Dictation hold (portal)</td></tr>
+        <tr><td><kbd>Super+Alt+D</kbd></td><td>Dictation toggle (portal)</td></tr>
       </table>
     </div>`;
 
@@ -946,6 +959,21 @@ async function renderSettings() {
       : `Unavailable: recorder=${st.recorder_available}, transcriber=${st.transcriber_available}. Install pipewire + voxtype.`;
   } catch { di.textContent = "status check failed"; }
 
+  // Global shortcuts status
+  async function updateShortcutTriggers() {
+    try {
+      const bindings = await api.globalShortcutsStatus();
+      const map = Object.fromEntries(bindings.map(b => [b.action, b.trigger]));
+      const scEl = body.querySelector("#sc-trigger") as HTMLElement;
+      const dhEl = body.querySelector("#dh-trigger") as HTMLElement;
+      const dtEl = body.querySelector("#dt-trigger") as HTMLElement;
+      scEl.textContent = map["quick-capture"] || "not bound";
+      dhEl.textContent = map["dictation-hold"] || "not bound";
+      dtEl.textContent = map["dictation-toggle"] || "not bound";
+    } catch { /* ignore */ }
+  }
+  await updateShortcutTriggers();
+
   const hotkeyMode = body.querySelector("#dictation-hotkey-mode") as HTMLSelectElement;
   hotkeyMode.addEventListener("change", async () => {
     const value = hotkeyMode.value === "toggle" ? "toggle" : "hold";
@@ -955,6 +983,26 @@ async function renderSettings() {
       toast(`dictation shortcut: ${value === "hold" ? "hold to talk" : "toggle to talk"}`);
     } catch (err) { toast(`could not save shortcut mode: ${err}`, true); }
   });
+
+  // Configure buttons
+  const wireConfigure = (buttonId: string, action: string) => {
+    const btn = body.querySelector(`#${buttonId}`) as HTMLButtonElement;
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const msg = await api.configureGlobalShortcut(action);
+        await updateShortcutTriggers();
+        toast(msg);
+      } catch (err) {
+        toast(`shortcut setup failed: ${err}`, true);
+      } finally { btn.disabled = false; }
+    });
+  };
+  wireConfigure("configure-sc", "quick-capture");
+  wireConfigure("configure-dh", "dictation-hold");
+  wireConfigure("configure-dt", "dictation-toggle");
+
+  // Legacy dictation hotkey (kept for compatibility)
   const hotkeyStatus = body.querySelector("#dictation-hotkey-status") as HTMLElement;
   const updateHotkeyStatus = async () => {
     try { hotkeyStatus.textContent = await api.dictationHotkeyStatus() || "not configured for this Spark session"; }

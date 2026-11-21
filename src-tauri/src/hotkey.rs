@@ -33,29 +33,33 @@ impl HotkeyManager {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Mode { Hold, Toggle }
+pub enum Mode { Hold, Toggle }
 
 impl Mode {
-    fn parse(value: &str) -> Self {
+    pub fn parse(value: &str) -> Self {
         if value == "toggle" { Self::Toggle } else { Self::Hold }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Edge { Activated, Deactivated }
+pub enum Edge { Activated, Deactivated }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Action { None, Start, Stop }
+pub enum Action { None, Start, Stop }
 
 #[derive(Default)]
-struct Reducer {
+pub struct Reducer {
     pressed: bool,
     pressed_mode: Option<Mode>,
     owns_recording: bool,
 }
 
 impl Reducer {
-    fn edge(&mut self, mode: Mode, edge: Edge, recording: bool) -> Action {
+    pub fn owns_recording(&self) -> bool {
+        self.owns_recording
+    }
+
+    pub fn edge(&mut self, mode: Mode, edge: Edge, recording: bool) -> Action {
         match edge {
             Edge::Activated => {
                 if self.pressed { return Action::None; }
@@ -64,10 +68,7 @@ impl Reducer {
                 match mode {
                     Mode::Hold if !recording => Action::Start,
                     Mode::Hold => Action::None,
-                    Mode::Toggle if recording => {
-                        self.owns_recording = false;
-                        Action::Stop
-                    }
+                    Mode::Toggle if recording => { self.owns_recording = false; Action::Stop }
                     Mode::Toggle => Action::Start,
                 }
             }
@@ -84,10 +85,7 @@ impl Reducer {
             }
         }
     }
-
-    fn start_result(&mut self, success: bool) {
-        self.owns_recording = success;
-    }
+    pub fn start_result(&mut self, success: bool) { self.owns_recording = success; }
 }
 
 pub async fn configure(app: AppHandle, manager: HotkeyManager) -> Result<String, String> {
@@ -180,7 +178,7 @@ async fn configure_inner(app: AppHandle, manager: HotkeyManager) -> Result<Strin
                     let Some(state) = app.try_state::<crate::commands::AppState>() else { continue; };
                     let mode = state.db.get_settings().map(|s| Mode::parse(&s.dictation_hotkey_mode)).unwrap_or(Mode::Hold);
                     let recording = state.recording.lock().map(|guard| guard.is_some()).unwrap_or(false);
-                    let was_portal_owned = reducer.owns_recording;
+                    let was_portal_owned = reducer.owns_recording();
                     let action = reducer.edge(mode, edge, recording);
 
                     if action == Action::Start {
@@ -225,7 +223,7 @@ async fn configure_inner(app: AppHandle, manager: HotkeyManager) -> Result<Strin
             }
         }
 
-        if reducer.owns_recording {
+        if reducer.owns_recording() {
             if let Some(state) = app.try_state::<crate::commands::AppState>() {
                 if let Ok(mut guard) = state.recording.lock() {
                     if let Some(recording) = guard.take() { recording.discard(); }
@@ -243,7 +241,7 @@ async fn configure_inner(app: AppHandle, manager: HotkeyManager) -> Result<Strin
     Ok(format!("Bound dictation shortcut: {trigger} (active until Spark exits)"))
 }
 
-fn focused_window_label(app: &AppHandle) -> String {
+pub fn focused_window_label(app: &AppHandle) -> String {
     for label in ["capture", "main"] {
         if let Some(window) = app.get_webview_window(label) {
             if window.is_focused().unwrap_or(false) { return label.to_string(); }
@@ -267,7 +265,7 @@ mod tests {
         assert_eq!(r.edge(Mode::Hold, Edge::Activated, false), Action::Start);
         r.start_result(true);
         assert_eq!(r.edge(Mode::Hold, Edge::Deactivated, true), Action::Stop);
-        assert!(!r.owns_recording);
+        assert!(!r.owns_recording());
     }
 
     #[test]

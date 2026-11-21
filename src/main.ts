@@ -60,9 +60,15 @@ async function applyTheme() {
 }
 
 // ---------------------------------------------------------------------------
-// toast
+// toast + live region announcer
 // ---------------------------------------------------------------------------
+function announce(msg: string) {
+  const region = document.getElementById("status-announcer");
+  if (region) { region.textContent = msg; }
+}
+
 function toast(msg: string, err = false) {
+  announce(msg);
   let wrap = document.querySelector(".toast-wrap") as HTMLElement;
   if (!wrap) {
     wrap = document.createElement("div");
@@ -72,6 +78,7 @@ function toast(msg: string, err = false) {
   const el = document.createElement("div");
   el.className = "toast" + (err ? " err" : "");
   el.textContent = msg;
+  el.setAttribute("role", "alert");
   wrap.appendChild(el);
   setTimeout(() => el.remove(), 3200);
 }

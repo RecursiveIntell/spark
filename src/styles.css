@@ -113,7 +113,8 @@ select option { background: var(--bg-darker); color: var(--fg); }
 .header select { max-width: 280px; font-size: 12px; padding: 5px 8px; }
 .header select,
 .distill-header select,
-.editor-toolbar select {
+.editor-toolbar select,
+.settings-section select {
   color: #101315 !important;
   -webkit-text-fill-color: #101315;
   background-color: #e4e7e8;
@@ -122,7 +123,8 @@ select option { background: var(--bg-darker); color: var(--fg); }
 /* WebKit native popup options do not always inherit the select's text color. */
 .header select option,
 .distill-header select option,
-.editor-toolbar select option {
+.editor-toolbar select option,
+.settings-section select option {
   color: #101315 !important;
   background-color: #e4e7e8;
 }

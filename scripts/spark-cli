@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# spark-cli — pipe ideas into a running Spark from anywhere (terminal, agents, scripts).
+# Usage:
+#   spark-cli "an idea to capture"
+#   echo "idea text" | spark-cli
+#   spark-cli --summarize "idea that should also be distilled"
+#   spark-cli --no-show "silent capture"
+set -euo pipefail
+
+SOCK="${XDG_DATA_HOME:-$HOME/.local/share}/spark/capture.sock"
+SHOW=true
+SUMMARIZE=false
+TEXT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --summarize) SUMMARIZE=true; shift ;;
+    --no-show) SHOW=false; shift ;;
+    -h|--help)
+      grep '^#' "$0" | head -8 | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) TEXT="${TEXT}${TEXT:+ }$1"; shift ;;
+  esac
+done
+
+if [[ -z "$TEXT" && ! -t 0 ]]; then
+  TEXT="$(cat)"
+fi
+if [[ -z "${TEXT// /}" ]]; then
+  echo "spark-cli: nothing to capture (pass text or pipe stdin)" >&2
+  exit 1
+fi
+if [[ ! -S "$SOCK" ]]; then
+  echo "spark-cli: Spark is not running (no socket at $SOCK). Start Spark first." >&2
+  exit 2
+fi
+
+python3 - "$SOCK" "$TEXT" "$SHOW" "$SUMMARIZE" <<'EOF'
+import json, socket, sys
+sock_path, text, show, summarize = sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect(sock_path)
+s.sendall((json.dumps({"text": text, "show": show, "summarize": summarize}) + "\n").encode())
+s.close()
+print("captured → Spark Inbox")
+EOF

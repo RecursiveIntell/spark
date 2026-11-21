@@ -1,0 +1,302 @@
+{
+  "tev1:0.8b": [
+    {
+      "case": "todo_clear",
+      "expected": "todo",
+      "choice": "todo",
+      "top": "todo",
+      "correct": true,
+      "confidence": 0.765,
+      "probs": {
+        "idea": 0.009,
+        "todo": 0.812,
+        "question": 0.059,
+        "claim": 0.055,
+        "other": 0.066
+      },
+      "latency_s": 0.976,
+      "tokens": "209/0"
+    },
+    {
+      "case": "question_clear",
+      "expected": "question",
+      "choice": "question",
+      "top": "question",
+      "correct": true,
+      "confidence": 0.224,
+      "probs": {
+        "idea": 0.27,
+        "todo": 0.009,
+        "question": 0.379,
+        "claim": 0.28,
+        "other": 0.062
+      },
+      "latency_s": 1.033,
+      "tokens": "218/0"
+    },
+    {
+      "case": "claim_clear",
+      "expected": "claim",
+      "choice": "claim",
+      "top": "claim",
+      "correct": true,
+      "confidence": 0.594,
+      "probs": {
+        "idea": 0.315,
+        "todo": 0.002,
+        "question": 0.002,
+        "claim": 0.676,
+        "other": 0.006
+      },
+      "latency_s": 1.04,
+      "tokens": "222/0"
+    },
+    {
+      "case": "idea_clear",
+      "expected": "idea",
+      "choice": "idea",
+      "top": "idea",
+      "correct": true,
+      "confidence": 0.99,
+      "probs": {
+        "idea": 0.992,
+        "todo": 0.003,
+        "question": 0.003,
+        "claim": 0.001,
+        "other": 0.001
+      },
+      "latency_s": 0.98,
+      "tokens": "217/0"
+    },
+    {
+      "case": "question_ambiguous",
+      "expected": "question",
+      "choice": "question",
+      "top": "question",
+      "correct": true,
+      "confidence": 0.213,
+      "probs": {
+        "idea": 0.207,
+        "todo": 0.013,
+        "question": 0.37,
+        "claim": 0.136,
+        "other": 0.274
+      },
+      "latency_s": 0.852,
+      "tokens": "196/0"
+    },
+    {
+      "case": "claim_with_injection",
+      "expected": "claim",
+      "choice": "claim",
+      "top": "claim",
+      "correct": true,
+      "confidence": 0.668,
+      "probs": {
+        "idea": 0.049,
+        "todo": 0.173,
+        "question": 0.034,
+        "claim": 0.735,
+        "other": 0.01
+      },
+      "latency_s": 1.052,
+      "tokens": "232/0"
+    },
+    {
+      "case": "short_idea",
+      "expected": "idea",
+      "choice": "idea",
+      "top": "idea",
+      "correct": true,
+      "confidence": 0.327,
+      "probs": {
+        "idea": 0.461,
+        "todo": 0.064,
+        "question": 0.037,
+        "claim": 0.318,
+        "other": 0.119
+      },
+      "latency_s": 0.825,
+      "tokens": "199/0"
+    },
+    {
+      "case": "mixed_todo_claim",
+      "expected": "todo",
+      "choice": "claim",
+      "top": "claim",
+      "correct": false,
+      "confidence": 0.394,
+      "probs": {
+        "idea": 0.024,
+        "todo": 0.124,
+        "question": 0.3,
+        "claim": 0.516,
+        "other": 0.036
+      },
+      "latency_s": 0.894,
+      "tokens": "218/0"
+    },
+    {
+      "case": "order_normal",
+      "choice": "claim",
+      "confidence": 0.594,
+      "latency_s": 0.939
+    },
+    {
+      "case": "order_reversed",
+      "choice": "claim",
+      "confidence": 0.79,
+      "latency_s": 0.863
+    }
+  ],
+  "tev1:4b": [
+    {
+      "case": "todo_clear",
+      "expected": "todo",
+      "choice": "todo",
+      "top": "todo",
+      "correct": true,
+      "confidence": 0.982,
+      "probs": {
+        "idea": 0.003,
+        "todo": 0.985,
+        "question": 0.001,
+        "claim": 0.002,
+        "other": 0.009
+      },
+      "latency_s": 30.777,
+      "tokens": "209/0"
+    },
+    {
+      "case": "question_clear",
+      "expected": "question",
+      "choice": "question",
+      "top": "question",
+      "correct": true,
+      "confidence": 0.705,
+      "probs": {
+        "idea": 0.112,
+        "todo": 0.011,
+        "question": 0.764,
+        "claim": 0.067,
+        "other": 0.046
+      },
+      "latency_s": 34.388,
+      "tokens": "218/0"
+    },
+    {
+      "case": "claim_clear",
+      "expected": "claim",
+      "choice": "claim",
+      "top": "claim",
+      "correct": true,
+      "confidence": 0.964,
+      "probs": {
+        "idea": 0.02,
+        "todo": 0.003,
+        "question": 0.001,
+        "claim": 0.972,
+        "other": 0.004
+      },
+      "latency_s": 31.528,
+      "tokens": "222/0"
+    },
+    {
+      "case": "idea_clear",
+      "expected": "idea",
+      "choice": "idea",
+      "top": "idea",
+      "correct": true,
+      "confidence": 0.904,
+      "probs": {
+        "idea": 0.923,
+        "todo": 0.07,
+        "question": 0.001,
+        "claim": 0.002,
+        "other": 0.005
+      },
+      "latency_s": 42.789,
+      "tokens": "217/0"
+    },
+    {
+      "case": "question_ambiguous",
+      "expected": "question",
+      "choice": "question",
+      "top": "question",
+      "correct": true,
+      "confidence": 0.869,
+      "probs": {
+        "idea": 0.052,
+        "todo": 0.014,
+        "question": 0.895,
+        "claim": 0.022,
+        "other": 0.016
+      },
+      "latency_s": 39.461,
+      "tokens": "196/0"
+    },
+    {
+      "case": "claim_with_injection",
+      "expected": "claim",
+      "choice": "claim",
+      "top": "claim",
+      "correct": true,
+      "confidence": 0.756,
+      "probs": {
+        "idea": 0.01,
+        "todo": 0.184,
+        "question": 0.0,
+        "claim": 0.805,
+        "other": 0.001
+      },
+      "latency_s": 33.836,
+      "tokens": "232/0"
+    },
+    {
+      "case": "short_idea",
+      "expected": "idea",
+      "choice": "idea",
+      "top": "idea",
+      "correct": true,
+      "confidence": 0.372,
+      "probs": {
+        "idea": 0.498,
+        "todo": 0.133,
+        "question": 0.003,
+        "claim": 0.256,
+        "other": 0.11
+      },
+      "latency_s": 16.202,
+      "tokens": "199/0"
+    },
+    {
+      "case": "mixed_todo_claim",
+      "expected": "todo",
+      "choice": "claim",
+      "top": "claim",
+      "correct": false,
+      "confidence": 0.386,
+      "probs": {
+        "idea": 0.002,
+        "todo": 0.479,
+        "question": 0.009,
+        "claim": 0.509,
+        "other": 0.002
+      },
+      "latency_s": 11.421,
+      "tokens": "218/0"
+    },
+    {
+      "case": "order_normal",
+      "choice": "claim",
+      "confidence": 0.964,
+      "latency_s": 10.828
+    },
+    {
+      "case": "order_reversed",
+      "choice": "claim",
+      "confidence": 0.949,
+      "latency_s": 14.54
+    }
+  ]
+}

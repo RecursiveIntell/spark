@@ -1,0 +1,183 @@
+//! Spark library entry point: app wiring, state, command registration, tray, capture.
+mod capture;
+mod commands;
+mod db;
+mod decisions;
+mod llm;
+mod models;
+mod hotkey;
+mod prompts;
+mod stt;
+mod theme;
+
+pub use capture::capture_ping;
+pub use decisions::{triage_capture, CascadeResult};
+
+// build.rs hashes ../dist into this env var so frontend-only edits recompile
+// the crate and re-embed the current assets (Tauri's macro has no Cargo dep-info).
+const _: &str = env!("SPARK_DIST_HASH");
+
+use commands::AppState;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager, WindowEvent};
+
+pub fn run() {
+    let start_with_capture = std::env::args().any(|a| a == "--capture");
+    let db_path = dirs::data_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join("spark")
+        .join("spark.db");
+    let database = db::open(&db_path).expect("failed to open spark database");
+    let db_arc = Arc::new(database);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // Second launch: focus main window, or show capture for --capture.
+            if args.iter().any(|a| a == "--capture") {
+                if let Some(w) = app.get_webview_window("capture") {
+                    let _ = w.show();
+                    let _ = w.center();
+                    let _ = w.set_focus();
+                }
+                return;
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+            let text: String = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
+            if !text.trim().is_empty() {
+                let _ = capture::send_capture(&text, true, false);
+            }
+        }))
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let state = AppState {
+                db: db::open(&db_path).expect("reopen db for state"),
+                cancels: Mutex::new(HashMap::new()),
+                recording: Mutex::new(None),
+                dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
+                hotkeys: crate::hotkey::HotkeyManager::default(),
+            };
+            app.manage(state);
+            // Capture socket listener uses its own db handle (Arc).
+            capture::spawn_listener(handle.clone(), db_arc.clone());
+            build_tray(&handle)?;
+            if start_with_capture {
+                if let Some(w) = app.get_webview_window("capture") {
+                    let _ = w.show();
+                    let _ = w.center();
+                    let _ = w.set_focus();
+                }
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let dictation_busy = window
+                    .app_handle()
+                    .try_state::<AppState>()
+                    .map(|s| {
+                        s.recording.lock().unwrap().is_some()
+                            || s.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+                    })
+                    .unwrap_or(false);
+                if dictation_busy {
+                    // Never hide/close the only visible Stop control while the
+                    // microphone is active. Keep the window visible and explain.
+                    api.prevent_close();
+                    let _ = window.set_focus();
+                    let _ = window.emit("spark://dictation-close-blocked", ());
+                } else if window.label() == "capture" {
+                    // Closing quick-capture just hides it (keeps the app alive).
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_clusters,
+            commands::create_cluster,
+            commands::rename_cluster,
+            commands::archive_cluster,
+            commands::list_ideas,
+            commands::get_idea,
+            commands::create_idea,
+            commands::update_idea,
+            commands::delete_idea,
+            commands::search,
+            commands::count_ideas,
+            commands::list_summaries,
+            commands::delete_summary,
+            commands::list_modes,
+            commands::list_providers,
+            commands::upsert_provider,
+            commands::delete_provider,
+            commands::list_models,
+            commands::get_settings,
+            commands::set_setting,
+            commands::get_theme,
+            commands::test_provider,
+            commands::summarize,
+            commands::cancel_summarize,
+            commands::export_idea_markdown,
+            commands::save_markdown_file,
+            commands::dictation_status,
+            commands::start_dictation,
+            commands::stop_dictation,
+            commands::cancel_dictation,
+            commands::configure_dictation_hotkey,
+            commands::dictation_hotkey_status,
+            commands::show_capture,
+            commands::hide_capture,
+            commands::focus_main,
+            commands::triage_capture,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running spark");
+}
+
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::menu::{Menu, MenuItem};
+    use tauri::tray::TrayIconBuilder;
+    let show = MenuItem::with_id(app, "show", "Open Spark", true, None::<&str>)?;
+    let capture = MenuItem::with_id(app, "capture", "Quick capture", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &capture, &quit])?;
+    let _tray = TrayIconBuilder::new()
+        .icon(app.default_window_icon().unwrap().clone())
+        .menu(&menu)
+        .tooltip("Spark — idea capture")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "show" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            "capture" => {
+                if let Some(w) = app.get_webview_window("capture") {
+                    let _ = w.show();
+                    let _ = w.center();
+                    let _ = w.set_focus();
+                }
+            }
+            "quit" => {
+                // Stop any active recording before exiting so the microphone
+                // never keeps capturing after Spark closes (F-04).
+                if let Some(state) = app.try_state::<AppState>() {
+                    if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = app.emit_to("main", "spark://dictation-close-blocked", ());
+                        return;
+                    }
+                    let rec = state.recording.lock().unwrap().take();
+                    drop(rec); // Recording::Drop kills pw-record + removes the WAV
+                }
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}

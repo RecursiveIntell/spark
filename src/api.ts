@@ -1,0 +1,140 @@
+// Typed wrapper over the Tauri command surface + streaming events.
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+
+export interface Cluster {
+  id: string; name: string; color: string; description: string;
+  created_at: string; archived: boolean; idea_count: number;
+}
+export interface Idea {
+  id: string; cluster_id: string | null; title: string; body: string;
+  tags: string[]; pinned: boolean; created_at: string; updated_at: string; source: string;
+}
+export interface IdeaListItem {
+  id: string; cluster_id: string | null; title: string; preview: string;
+  tags: string[]; pinned: boolean; updated_at: string; summary_count: number;
+}
+export interface Summary {
+  id: string; idea_id: string; mode: string; provider: string; model: string;
+  prompt_hash: string; content: string; tokens_in: number | null; tokens_out: number | null;
+  latency_ms: number; created_at: string; status: string;
+}
+export interface ProviderView {
+  id: string; kind: string; name: string; base_url: string;
+  has_key: boolean; default_model: string; enabled: boolean;
+}
+export interface Settings {
+  active_provider_id: string; active_model: string; active_cluster_id: string | null;
+  summarize_mode_default: string; follow_omarchy_theme: boolean;
+  dictation_hotkey_mode: "hold" | "toggle";
+}
+export interface ModelInfo { id: string; label: string; }
+export interface SearchResult { idea: IdeaListItem; snippet: string; }
+export interface ThemePalette {
+  background: string; foreground: string; accent: string; highlight: string;
+  selection: string; muted: string; darker_background: string;
+  lighter_background: string; bright_foreground: string; source: string;
+}
+export interface DictationStatus {
+  recording: boolean; transcribing: boolean; recorder_available: boolean; transcriber_available: boolean;
+}
+
+// Advisory capture-kind cascade. NEVER auto-mutates an idea; UI must offer Dismiss.
+// serde_json::Map<string,f64> arrives as a plain object keyed by option id.
+export interface DecisionOutcome {
+  model: string; choice: string; confidence: number;
+  probabilities: Record<string, number>; latency_ms: number; escalated: boolean;
+}
+export interface TriageResult {
+  choice: string; confidence: number; probabilities: Record<string, number>;
+  model_used: string; escalated: boolean; input_hash: string; threshold: number;
+  first: DecisionOutcome; second: DecisionOutcome | null;
+}
+
+export const api = {
+  listClusters: () => invoke<Cluster[]>("list_clusters"),
+  createCluster: (name: string, color?: string, description?: string) =>
+    invoke<Cluster>("create_cluster", { name, color, description }),
+  renameCluster: (id: string, name: string) => invoke<void>("rename_cluster", { id, name }),
+  archiveCluster: (id: string) => invoke<void>("archive_cluster", { id }),
+
+  listIdeas: (clusterId: string | null, limit = 200) =>
+    invoke<IdeaListItem[]>("list_ideas", { clusterId, limit }),
+  getIdea: (id: string) => invoke<Idea | null>("get_idea", { id }),
+  createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string }) =>
+    invoke<Idea>("create_idea", { input }),
+  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean }) =>
+    invoke<void>("update_idea", { input }),
+  deleteIdea: (id: string) => invoke<void>("delete_idea", { id }),
+  search: (query: string, limit = 30) => invoke<SearchResult[]>("search", { query, limit }),
+  countIdeas: () => invoke<number>("count_ideas"),
+
+  listSummaries: (ideaId: string) => invoke<Summary[]>("list_summaries", { ideaId }),
+  deleteSummary: (id: string) => invoke<void>("delete_summary", { id }),
+  listModes: () => invoke<[string, string][]>("list_modes"),
+
+  listProviders: () => invoke<ProviderView[]>("list_providers"),
+  upsertProvider: (input: { id?: string; kind: string; name: string; base_url: string; api_key?: string | null; default_model?: string; enabled?: boolean }) =>
+    invoke<ProviderView>("upsert_provider", { input }),
+  deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
+  listModels: (providerId: string) => invoke<ModelInfo[]>("list_models", { providerId }),
+  testProvider: (providerId: string, model?: string) => invoke<string>("test_provider", { providerId, model }),
+
+  getSettings: () => invoke<Settings>("get_settings"),
+  setSetting: (key: string, value: string) => invoke<void>("set_setting", { key, value }),
+  getTheme: () => invoke<ThemePalette>("get_theme"),
+
+  summarize: (input: { idea_id: string; mode: string; provider_id?: string; model?: string; text?: string; run_id?: string }) =>
+    invoke<string>("summarize", { input }),
+  cancelSummarize: (runId: string) => invoke<void>("cancel_summarize", { runId }),
+
+  exportMarkdown: (id: string) => invoke<string>("export_idea_markdown", { id }),
+  saveMarkdownFile: (id: string) => invoke<string>("save_markdown_file", { id }),
+
+  dictationStatus: () => invoke<DictationStatus>("dictation_status"),
+  startDictation: () => invoke<{ recording: boolean; file: string }>("start_dictation"),
+  stopDictation: () => invoke<{ text: string; duration_secs: number }>("stop_dictation"),
+  cancelDictation: () => invoke<void>("cancel_dictation"),
+  configureDictationHotkey: () => invoke<string>("configure_dictation_hotkey"),
+  dictationHotkeyStatus: () => invoke<string | null>("dictation_hotkey_status"),
+
+  showCapture: () => invoke<void>("show_capture"),
+  hideCapture: () => invoke<void>("hide_capture"),
+  focusMain: () => invoke<void>("focus_main"),
+
+  // Advisory only: returns a suggested kind; never moves/tags/certifies anything.
+  triageCapture: (text: string) => invoke<TriageResult>("triage_capture", { text }),
+};
+
+export interface StreamToken { run_id: string; delta: string; }
+export interface StreamDone { run_id: string; summary: Summary; }
+export interface StreamError { run_id: string; message: string; }
+
+export function onToken(fn: (t: StreamToken) => void): Promise<UnlistenFn> {
+  return listen<StreamToken>("spark://token", (e) => fn(e.payload));
+}
+export function onDone(fn: (d: StreamDone) => void): Promise<UnlistenFn> {
+  return listen<StreamDone>("spark://done", (e) => fn(e.payload));
+}
+export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
+  return listen<StreamError>("spark://error", (e) => fn(e.payload));
+}
+export function onCaptured(fn: (d: { idea_id: string; summarize: boolean }) => void): Promise<UnlistenFn> {
+  return listen<{ idea_id: string; summarize: boolean }>("spark://captured", (e) => fn(e.payload));
+}
+export function onDictationCloseBlocked(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://dictation-close-blocked", () => fn());
+}
+export interface DictationHotkeyResult { text: string; duration_secs: number; }
+export function onDictationHotkeyStarted(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://dictation-hotkey-started", () => fn());
+}
+export function onDictationHotkeyTranscribing(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://dictation-hotkey-transcribing", () => fn());
+}
+export function onDictationHotkeyStopped(fn: (result: DictationHotkeyResult) => void): Promise<UnlistenFn> {
+  return listen<DictationHotkeyResult>("spark://dictation-hotkey-stopped", (e) => fn(e.payload));
+}
+export function onDictationHotkeyError(fn: (message: string) => void): Promise<UnlistenFn> {
+  return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload));
+}

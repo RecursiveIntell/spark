@@ -161,7 +161,7 @@ pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdR
         enabled: input.enabled.unwrap_or(true),
     };
     state.db.upsert_provider(&p).map_err(e)?;
-    Ok(state.db.get_provider(&id).map_err(e)?.map(ProviderView::from).unwrap())
+    Ok(state.db.get_provider(&id).map_err(e)?.map(ProviderView::from).ok_or("provider not found after upsert")?)
 }
 #[tauri::command]
 pub fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<()> {
@@ -241,14 +241,14 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    state.cancels.lock().unwrap().insert(run_id.clone(), cancel_flag.clone());
+    state.cancels.lock().map(|mut m| m.insert(run_id.clone(), cancel_flag.clone())).ok();
 
     if model.is_none() {
         let list_future = llm::list_models(&provider);
         tokio::pin!(list_future);
         let listed = loop {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                state.cancels.lock().unwrap().remove(&run_id);
+                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
                 let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: "cancelled".into() });
                 return Ok(run_id);
             }
@@ -260,7 +260,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         match listed {
             Ok(models) => model = models.first().map(|m| m.id.clone()),
             Err(err) => {
-                state.cancels.lock().unwrap().remove(&run_id);
+                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
                 return Err(err.to_string());
             }
         }
@@ -268,7 +268,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
     let model = match model {
         Some(m) => m,
         None => {
-            state.cancels.lock().unwrap().remove(&run_id);
+            state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
             return Err("no model available — install one in Ollama or set a model".into());
         }
     };
@@ -533,6 +533,17 @@ pub fn focus_main(app: AppHandle) -> CmdResult<()> {
         let _ = w.set_focus();
     }
     Ok(())
+}
+
+// ---- global shortcuts ----
+#[tauri::command]
+pub async fn configure_global_shortcut(app: AppHandle, action: String) -> CmdResult<String> {
+    crate::global_shortcuts::configure_global_shortcut(app, action).await
+}
+
+#[tauri::command]
+pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<(String, String)> {
+    crate::global_shortcuts::global_shortcuts_status(state)
 }
 
 // ---- capture-kind triage (advisory two-tier local decision cascade) ----

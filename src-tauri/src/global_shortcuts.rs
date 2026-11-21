@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
+use futures_util::StreamExt;
 
 use crate::hotkey::{Action, Edge, Mode, Reducer};
 
@@ -137,6 +138,7 @@ impl GlobalShortcuts {
         let trigger = shortcut.trigger_description().to_string();
 
         let (configure_tx, mut configure_rx) = mpsc::unbounded_channel::<()>();
+        let (changed_tx, mut changed_rx) = mpsc::unbounded_channel::<String>();
         {
             let mut state = manager.0.lock().map_err(|_| "shortcut manager lock poisoned")?;
             state.bound.insert(action, BoundShortcut {
@@ -145,6 +147,24 @@ impl GlobalShortcuts {
                 portal_version,
             });
         }
+
+        // Listen for ShortcutsChanged to update trigger when user reconfigures
+        let mgr_for_changed = manager.clone();
+        let action_for_changed = action;
+        let changed_stream = portal.receive_shortcuts_changed().await
+            .map_err(|e| format!("could not listen for shortcuts changed: {e}"))?;
+        tauri::async_runtime::spawn(async move {
+            let mut stream = std::pin::pin!(changed_stream);
+            while let Some(changed) = stream.next().await {
+                let new_trigger = changed.shortcuts()
+                    .iter()
+                    .find(|s| s.id() == action_for_changed.id())
+                    .map(|s| s.trigger_description().to_string());
+                if let Some(t) = new_trigger {
+                    let _ = changed_tx.send(t);
+                }
+            }
+        });
 
         // The session (private type) moves into this task and lives as long
         // as the shortcut is bound. One task per action; events are filtered
@@ -266,17 +286,15 @@ impl GlobalShortcuts {
 }
 
 // ---------------------------------------------------------------------------
-// Typed Tauri commands
+// Typed Tauri commands (re-exported via commands.rs)
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
 pub async fn configure_global_shortcut(app: AppHandle, action: String) -> Result<String, String> {
     let action = ShortcutAction::from_id(&action).ok_or_else(|| format!("unknown shortcut action: {action}"))?;
     let manager = app.state::<crate::commands::AppState>().global_shortcuts.clone();
     GlobalShortcuts::configure(app, manager, action).await
 }
 
-#[tauri::command]
 pub fn global_shortcuts_status(state: tauri::State<'_, crate::commands::AppState>) -> Vec<(String, String)> {
     state.global_shortcuts.all_triggers()
 }

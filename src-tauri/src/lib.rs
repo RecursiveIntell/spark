@@ -25,13 +25,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, WindowEvent};
 
-pub fn run() {
+pub fn run() -> Result<(), String> {
     let start_with_capture = std::env::args().any(|a| a == "--capture");
     let db_path = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
         .join("spark")
         .join("spark.db");
-    let database = db::open(&db_path).expect("failed to open spark database");
+    let database = db::open(&db_path).map_err(|e| format!("failed to open spark database: {}", e))?;
     let db_arc = Arc::new(database);
 
     tauri::Builder::default()
@@ -83,7 +83,7 @@ pub fn run() {
                     .app_handle()
                     .try_state::<AppState>()
                     .map(|s| {
-                        s.recording.lock().unwrap().is_some()
+                        s.recording.lock().map(|g| g.is_some()).unwrap_or(false)
                             || s.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
                     })
                     .unwrap_or(false);
@@ -133,13 +133,15 @@ pub fn run() {
             commands::cancel_dictation,
             commands::configure_dictation_hotkey,
             commands::dictation_hotkey_status,
+            commands::configure_global_shortcut,
+            commands::global_shortcuts_status,
             commands::show_capture,
             commands::hide_capture,
             commands::focus_main,
             commands::triage_capture,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running spark");
+        .map_err(|e| format!("error while running spark: {}", e))
 }
 
 fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
@@ -150,7 +152,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &capture, &quit])?;
     let _tray = TrayIconBuilder::new()
-        .icon(app.default_window_icon().unwrap().clone())
+        .icon(app.default_window_icon().cloned().unwrap())
         .menu(&menu)
         .tooltip("Spark — idea capture")
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -175,8 +177,10 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                         let _ = app.emit_to("main", "spark://dictation-close-blocked", ());
                         return;
                     }
-                    let rec = state.recording.lock().unwrap().take();
-                    drop(rec); // Recording::Drop kills pw-record + removes the WAV
+                    let rec = state.recording.lock().ok().and_then(|mut g| g.take());
+                    if let Some(rec) = rec {
+                        drop(rec); // Recording::Drop kills pw-record + removes the WAV
+                    }
                 }
                 app.exit(0);
             }

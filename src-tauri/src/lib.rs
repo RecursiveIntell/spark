@@ -109,8 +109,21 @@ pub fn run() -> Result<(), String> {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if window.label() == "main" {
-                    // Main window: allow close (app will exit when last window closes).
-                    // No prevent_close() - let Tauri handle app exit.
+                    // Closing the main window quits the app for real: the hidden
+                    // capture window must not keep the process alive (Super+W).
+                    api.prevent_close();
+                    let app_handle = window.app_handle().clone();
+                    // Stop any wake-word listener + recording first so the mic
+                    // is never left hot after Super+W.
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        let _ = state.wake_word.stop();
+                        let rec = state.recording.lock().ok().and_then(|mut g| g.take());
+                        if let Some(rec) = rec { drop(rec); }
+                    }
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        app_handle.exit(0);
+                    });
                 }
             }
         })

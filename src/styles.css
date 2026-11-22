@@ -393,6 +393,7 @@ select option { background: var(--bg-darker); color: var(--fg); }
   padding-top: 12vh;
   z-index: 50;
   backdrop-filter: blur(2px);
+  pointer-events: none; /* Let clicks pass through to dialog */
 }
 .overlay.hidden { display: none; }
 .dialog {
@@ -403,6 +404,9 @@ select option { background: var(--bg-darker); color: var(--fg); }
   max-height: 72vh;
   display: flex; flex-direction: column;
   box-shadow: 0 18px 50px rgba(0,0,0,0.5);
+  z-index: 51; /* Above overlay */
+  pointer-events: auto; /* Allow clicks on dialog */
+}
 }
 .dialog-header {
   display: flex; align-items: center; justify-content: space-between;

@@ -82,6 +82,7 @@ struct ManagerState {
 }
 
 struct BoundShortcut {
+    /// Current trigger description (updated via ShortcutsChanged signal).
     trigger: String,
     /// Sends a "open the portal config dialog" request to the owning task.
     configure_tx: mpsc::UnboundedSender<()>,
@@ -138,7 +139,6 @@ impl GlobalShortcuts {
         let trigger = shortcut.trigger_description().to_string();
 
         let (configure_tx, mut configure_rx) = mpsc::unbounded_channel::<()>();
-        let (changed_tx, mut changed_rx) = mpsc::unbounded_channel::<String>();
         {
             let mut state = manager.0.lock().map_err(|_| "shortcut manager lock poisoned")?;
             state.bound.insert(action, BoundShortcut {
@@ -149,19 +149,25 @@ impl GlobalShortcuts {
         }
 
         // Listen for ShortcutsChanged to update trigger when user reconfigures
-        let mgr_for_changed = manager.clone();
-        let action_for_changed = action;
+        let _action_for_changed = action;
         let changed_stream = portal.receive_shortcuts_changed().await
             .map_err(|e| format!("could not listen for shortcuts changed: {e}"))?;
+        let manager_clone = manager.clone();
+        let action_for_changed_clone = action;
         tauri::async_runtime::spawn(async move {
             let mut stream = std::pin::pin!(changed_stream);
             while let Some(changed) = stream.next().await {
                 let new_trigger = changed.shortcuts()
                     .iter()
-                    .find(|s| s.id() == action_for_changed.id())
+                    .find(|s| s.id() == action_for_changed_clone.id())
                     .map(|s| s.trigger_description().to_string());
                 if let Some(t) = new_trigger {
-                    let _ = changed_tx.send(t);
+                    let mut state = manager_clone.0.lock().ok();
+                    if let Some(state) = state.as_mut() {
+                        if let Some(bound) = state.bound.get_mut(&action_for_changed_clone) {
+                            bound.trigger = t;
+                        }
+                    }
                 }
             }
         });
@@ -169,7 +175,7 @@ impl GlobalShortcuts {
         // The session (private type) moves into this task and lives as long
         // as the shortcut is bound. One task per action; events are filtered
         // by shortcut id so cross-session broadcasts are ignored.
-        let mgr = manager.clone();
+        let _mgr = manager.clone();
         tauri::async_runtime::spawn(async move {
             use futures_util::stream::{select, StreamExt};
             use ashpd::desktop::global_shortcuts::{Activated, ConfigureShortcutsOptions, Deactivated};
@@ -248,20 +254,6 @@ impl GlobalShortcuts {
                         }
                     }
                 }
-            }
-
-            // Listener ended: never leave a portal-owned recording running.
-            if reducer.owns_recording() {
-                if let Some(state) = app.try_state::<crate::commands::AppState>() {
-                    if let Ok(mut guard) = state.recording.lock() {
-                        if let Some(recording) = guard.take() { recording.discard(); }
-                    }
-                    let _ = app.emit_to(recording_target.as_str(), "spark://dictation-hotkey-error",
-                        "shortcut listener stopped; recording discarded for safety".to_string());
-                }
-            }
-            if let Ok(mut state) = mgr.0.lock() {
-                state.bound.remove(&action);
             }
         });
 

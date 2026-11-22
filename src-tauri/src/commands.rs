@@ -4,6 +4,7 @@ use crate::llm::{self, ChatRequest};
 use crate::models::*;
 use crate::prompts;
 use crate::theme;
+use crate::wake_word::WakeWordManager;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -21,6 +22,8 @@ pub struct AppState {
     pub hotkeys: crate::hotkey::HotkeyManager,
     /// Unified global shortcuts manager (quick capture + dictation).
     pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
+    /// Wake-word detection with VAD.
+    pub wake_word: crate::wake_word::WakeWordManager,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -557,6 +560,32 @@ pub async fn triage_capture(text: String) -> CmdResult<crate::decisions::Cascade
         .await
         .map_err(e)
 }
+
+// ---- wake-word detection ----
+#[tauri::command]
+pub async fn wake_word_start(state: State<'_, AppState>, app: AppHandle) -> CmdResult<String> {
+    WakeWordManager::start(app, state.wake_word.clone()).await
+}
+
+#[tauri::command]
+pub fn wake_word_stop(state: State<'_, AppState>) -> CmdResult<String> {
+    state.wake_word.stop()
+}
+
+#[tauri::command]
+pub fn wake_word_status(state: State<'_, AppState>) -> crate::wake_word::WakeWordStatus {
+    state.wake_word.status()
+}
+
+#[tauri::command]
+pub fn wake_word_set_config(
+    state: State<'_, AppState>,
+    config: crate::wake_word::WakeWordConfig,
+) -> CmdResult<String> {
+    state.wake_word.set_config(config);
+    Ok("Wake-word configuration updated".to_string())
+}
+
 #[cfg(test)]
 mod export_tests {
     use super::write_unique_export;

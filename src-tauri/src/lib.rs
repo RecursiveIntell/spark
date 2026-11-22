@@ -10,11 +10,13 @@ mod prompts;
 mod stt;
 mod theme;
 mod global_shortcuts;
+mod wake_word;
 
 pub use capture::capture_ping;
 pub use decisions::{triage_capture, CascadeResult};
 pub use global_shortcuts::{GlobalShortcuts, ShortcutAction};
 pub use hotkey::Mode;
+pub use wake_word::{WakeWordConfig, WakeWordManager, WakeWordState};
 
 // build.rs hashes ../dist into this env var so frontend-only edits recompile
 // the crate and re-embed the current assets (Tauri's macro has no Cargo dep-info).
@@ -63,6 +65,7 @@ pub fn run() -> Result<(), String> {
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
                 hotkeys: crate::hotkey::HotkeyManager::default(),
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
+                wake_word: crate::wake_word::WakeWordManager::default(),
             };
             app.manage(state);
             // Capture socket listener uses its own db handle (Arc).
@@ -97,6 +100,9 @@ pub fn run() -> Result<(), String> {
                     // Closing quick-capture just hides it (keeps the app alive).
                     api.prevent_close();
                     let _ = window.hide();
+                } else if window.label() == "main" {
+                    // Main window: allow close (app will exit when last window closes).
+                    // No prevent_close() - let Tauri handle app exit.
                 }
             }
         })
@@ -139,6 +145,10 @@ pub fn run() -> Result<(), String> {
             commands::hide_capture,
             commands::focus_main,
             commands::triage_capture,
+            commands::wake_word_start,
+            commands::wake_word_stop,
+            commands::wake_word_status,
+            commands::wake_word_set_config,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("error while running spark: {}", e))

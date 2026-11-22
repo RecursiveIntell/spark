@@ -802,6 +802,7 @@ async function runSearch(q: string) {
 // ---------------------------------------------------------------------------
 async function openSettings() {
   $("#settings-overlay").classList.remove("hidden");
+  S.settings = await api.getSettings(); // always re-read persisted settings
   await renderSettings();
 }
 function closeSettings() { $("#settings-overlay").classList.add("hidden"); }
@@ -1051,13 +1052,18 @@ async function renderSettings() {
   const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
   wwEnabled.addEventListener("change", async () => {
     try {
+      // Persist via the plain settings key AND sync the live manager.
+      await api.setSetting("wake_word_enabled", wwEnabled.checked ? "1" : "0");
       const current = await api.wakeWordStatus();
       await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
+      // Re-read from DB so the checkbox reflects persisted truth, not hope.
       S.settings = await api.getSettings();
-      toast(`wake word ${wwEnabled.checked ? "enabled" : "disabled"}`);
+      wwEnabled.checked = !!S.settings.wake_word_enabled;
+      toast(`wake word ${S.settings.wake_word_enabled ? "enabled" : "disabled"}`);
       await updateWakeWordStatus();
     } catch (err) {
-      wwEnabled.checked = !wwEnabled.checked;
+      S.settings = await api.getSettings().catch(() => S.settings);
+      wwEnabled.checked = !!S.settings?.wake_word_enabled;
       toast(`could not save wake word setting: ${err}`, true);
     }
   });
@@ -1110,7 +1116,8 @@ async function renderSettings() {
       modelEl.textContent = status.has_model 
         ? (status.model_path ? status.model_path.split("/").pop()! : "enrolled") 
         : "not enrolled";
-      enabledEl.checked = status.enabled;
+      // Only sync the checkbox from the persisted setting, never from manager state.
+      if (S.settings) enabledEl.checked = !!S.settings.wake_word_enabled;
     } catch { /* ignore */ }
   }
 

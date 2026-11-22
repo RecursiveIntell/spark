@@ -586,6 +586,20 @@ pub fn wake_word_set_config(
     Ok("Wake-word configuration updated".to_string())
 }
 
+#[tauri::command]
+pub fn wake_word_enroll(
+    state: State<'_, AppState>,
+    model_path: String,
+    wake_word: String,
+    sample_paths: Vec<String>,
+) -> CmdResult<String> {
+    crate::wake_word::WakeWordManager::enroll_from_files(
+        &std::path::PathBuf::from(model_path),
+        &wake_word,
+        sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
+    )
+}
+
 #[cfg(test)]
 mod export_tests {
     use super::write_unique_export;

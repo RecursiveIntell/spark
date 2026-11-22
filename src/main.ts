@@ -859,6 +859,29 @@ async function renderSettings() {
       <div style="font-size:12px;color:var(--fg-bright)" id="dictation-info">checking…</div>
     </div>
     <div class="settings-section">
+      <h3>Wake word</h3>
+      <div class="settings-row">
+        <label>Status</label>
+        <span id="ww-status" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+      </div>
+      <div class="settings-row">
+        <input type="checkbox" id="ww-enabled" ${S.settings?.wake_word_enabled ? "checked" : ""} />
+        <label for="ww-enabled">Enable "Hey Spark" wake-word detection</label>
+      </div>
+      <div class="settings-row">
+        <label>Enrolled model</label>
+        <span id="ww-model" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+      </div>
+      <div class="settings-row">
+        <button class="ghost" id="ww-enroll">Enroll "Hey Spark" (record 3-8 samples)…</button>
+      </div>
+      <div class="settings-row">
+        <button class="ghost" id="ww-start">Start listener</button>
+        <button class="ghost" id="ww-stop">Stop listener</button>
+      </div>
+      <div style="font-size:11px;color:var(--muted)">Wake-word detection runs continuously when enabled. Say "Hey Spark" to start dictation; silence stops recording automatically. Requires enrolled model — click Enroll to record samples.</div>
+    </div>
+    <div class="settings-section">
       <h3>Global shortcuts</h3>
       <div class="settings-row">
         <label>Quick Capture</label>
@@ -1028,6 +1051,71 @@ async function renderSettings() {
       toast(`shortcut setup failed: ${err}`, true);
     } finally { button.disabled = false; }
   });
+
+  // Wake word UI wiring
+  const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
+  wwEnabled.addEventListener("change", async () => {
+    try {
+      await api.setSetting("wake_word_enabled", wwEnabled.checked ? "1" : "0");
+      S.settings = await api.getSettings();
+      toast(`wake word ${wwEnabled.checked ? "enabled" : "disabled"}`);
+      await updateWakeWordStatus();
+    } catch (err) {
+      wwEnabled.checked = !wwEnabled.checked;
+      toast(`could not save wake word setting: ${err}`, true);
+    }
+  });
+
+  body.querySelector("#ww-enroll")!.addEventListener("click", async () => {
+    const btn = body.querySelector("#ww-enroll") as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      // TODO: Implement enrollment flow - record 3-8 samples
+      toast("Enrollment flow not yet implemented. Record 3-8 'Hey Spark' samples via rustpotter-cli.");
+    } catch (err) {
+      toast(`enrollment failed: ${err}`, true);
+    } finally { btn.disabled = false; }
+  });
+
+  body.querySelector("#ww-start")!.addEventListener("click", async () => {
+    const btn = body.querySelector("#ww-start") as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      const msg = await api.wakeWordStart();
+      toast(msg);
+      await updateWakeWordStatus();
+    } catch (err) {
+      toast(`start failed: ${err}`, true);
+    } finally { btn.disabled = false; }
+  });
+
+  body.querySelector("#ww-stop")!.addEventListener("click", async () => {
+    const btn = body.querySelector("#ww-stop") as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      const msg = await api.wakeWordStop();
+      toast(msg);
+      await updateWakeWordStatus();
+    } catch (err) {
+      toast(`stop failed: ${err}`, true);
+    } finally { btn.disabled = false; }
+  });
+
+  async function updateWakeWordStatus() {
+    try {
+      const status = await api.wakeWordStatus();
+      const statusEl = body.querySelector("#ww-status") as HTMLElement;
+      const modelEl = body.querySelector("#ww-model") as HTMLElement;
+      const enabledEl = body.querySelector("#ww-enabled") as HTMLInputElement;
+      statusEl.textContent = status.state;
+      modelEl.textContent = status.has_model 
+        ? (status.model_path ? status.model_path.split("/").pop()! : "enrolled") 
+        : "not enrolled";
+      enabledEl.checked = status.enabled;
+    } catch { /* ignore */ }
+  }
+
+  await updateWakeWordStatus();
 }
 
 async function refreshProviders() {

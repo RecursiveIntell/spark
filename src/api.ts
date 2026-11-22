@@ -27,6 +27,7 @@ export interface Settings {
   active_provider_id: string; active_model: string; active_cluster_id: string | null;
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   dictation_hotkey_mode: "hold" | "toggle";
+  wake_word_enabled: boolean; wake_word_model_path: string | null;
 }
 
 export interface ShortcutBinding {
@@ -42,6 +43,13 @@ export interface ThemePalette {
 }
 export interface DictationStatus {
   recording: boolean; transcribing: boolean; recorder_available: boolean; transcriber_available: boolean;
+}
+
+export interface WakeWordStatus {
+  enabled: boolean; state: string; wake_word: string;
+  silence_timeout_secs: number; min_duration_secs: number; max_duration_secs: number;
+  detection_threshold: number; min_scores: number;
+  has_model: boolean; model_path: string | null;
 }
 
 // Advisory capture-kind cascade. NEVER auto-mutates an idea; UI must offer Dismiss.
@@ -102,6 +110,13 @@ export const api = {
   cancelDictation: () => invoke<void>("cancel_dictation"),
   configureDictationHotkey: () => invoke<string>("configure_dictation_hotkey"),
   dictationHotkeyStatus: () => invoke<string | null>("dictation_hotkey_status"),
+
+  // Wake word detection
+  wakeWordStart: () => invoke<string>("wake_word_start"),
+  wakeWordStop: () => invoke<string>("wake_word_stop"),
+  wakeWordStatus: () => invoke<WakeWordStatus>("wake_word_status"),
+  wakeWordSetConfig: (config: any) => invoke<string>("wake_word_set_config", { config }),
+  wakeWordEnroll: (modelPath: string, wakeWord: string, samplePaths: string[]) => invoke<string>("wake_word_enroll", { modelPath, wakeWord, samplePaths }),
 
   // Unified global shortcuts (quick capture + dictation)
   configureGlobalShortcut: (action: string) => invoke<string>("configure_global_shortcut", { action }),

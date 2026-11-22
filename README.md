@@ -1,39 +1,64 @@
 # Spark
 
-A local-first Linux desktop app for capturing idea fragments, clustering related notes/technologies, and distilling them with a selected LLM. Built for Omarchy/Hyprland; developed and verified on this host.
+Spark is a local-first Linux desktop app for capturing idea fragments, clustering related notes and technologies, and distilling them with a selected LLM. It uses Tauri v2 and Rust, with a Vite + TypeScript frontend.
 
-- **Native shell:** Tauri v2 + Rust backend; Vite + TypeScript UI.
-- **Storage:** SQLite + FTS5, autosave, local data under `~/.local/share/spark/` (directory `0700`, DB `0600`).
-- **LLM:** Ollama local default; NVIDIA NIM preset for `nvidia/nemotron-3.5-lightning-30b-a3b`; generic OpenAI-compatible hosts.
-- **Dictation:** records via PipeWire until stopped, then invokes the existing voxtype/Parakeet Vulkan setup. On this host, Spark selects `/usr/lib/voxtype/voxtype-vulkan` because the user's config explicitly requests `gguf_backend = "vulkan"`; no voxtype settings are changed. Override binary with `SPARK_VOXTYPE_BIN` if needed.
-- **Theme:** reads `~/.local/state/omarchy/current/theme/colors.toml`.
+This repository is the source-only baseline of the existing work. It is not a claim of a completed production release.
 
-## Run
+## Current baseline status
+
+- Notes, clusters, summaries, provider configuration, local dictation, and capture interfaces are implemented in the source.
+- The 2026-11-22 controller check passed the frontend build, 12 frontend tests, and 50 Rust tests; five additional Rust tests are ignored live-integration tests. The frontend build emitted a CSS warning.
+- The wake-word module is **incomplete**: it has no Settings controls, its audio-energy function is a placeholder, and phrase detection is not implemented. Do not treat the presence of the module or its historical commit message as evidence that "Hey Spark" works.
+- An installed AppImage on the development host was older than the latest wake-word source commit at the start of this reconciliation. Repository publication alone does not update an installed app.
+- Mouse/overlay behavior, installation parity, and wake-word behavior need focused follow-up changes and live verification.
+- Historical audits and design documents under `docs/` are evidence of their stated scope and time, not proof that every proposed feature or fix is currently installed.
+
+## Architecture
+
+- **Storage:** SQLite + FTS5; autosave and local data under `~/.local/share/spark/` on the development host.
+- **LLM:** Ollama by default; NVIDIA NIM and generic OpenAI-compatible endpoints can be configured. Hosted-provider calls occur only when explicitly selected and used.
+- **Dictation:** `pw-record` followed by the configured local voxtype/Parakeet setup. The host-specific Vulkan selection can be overridden with `SPARK_VOXTYPE_BIN`.
+- **Theme:** optionally reads Omarchy's `colors.toml`.
+
+## Requirements
+
+- Rust stable, satisfying the `rust-version` in `src-tauri/Cargo.toml`.
+- Node.js and npm compatible with the lockfile.
+- Linux desktop dependencies required by Tauri v2.
+- `pw-record` and voxtype for the host's existing local transcription path.
+
+## Build and test
 
 ```bash
-~/projects/spark/src-tauri/target/release/spark
+npm ci
+npm run build
+node --test tests/*.test.ts
+
+cd src-tauri
+RUSTUP_TOOLCHAIN=stable cargo test --lib
+RUSTUP_TOOLCHAIN=stable cargo clippy --all-targets -- -D warnings
 ```
 
-## Set NVIDIA NIM
+To run the release binary from this checkout:
 
-1. In Spark, open **Settings → NVIDIA NIM**.
-2. Paste an NVIDIA API key, save, then select **NVIDIA NIM** in the provider picker.
-3. The model preset is `nvidia/nemotron-3.5-lightning-30b-a3b`; use **Test connection** to verify your account/key.
+```bash
+./run.sh --rebuild
+```
 
-The key is stored in Spark's owner-only SQLite database and sent only to the configured endpoint. No hosted call is made until you select NIM and summarize/test.
+This launches the source build directly; it does not replace `~/.local/bin/spark` or install an AppImage.
 
-## Dictation
+## Configure providers and dictation
 
-Click 🎙 to start recording; click again to stop and transcribe. There is no app-set recording timer. Temporary WAV files live in `~/.local/share/spark/dictation/` during processing and are removed after transcription. Transcription runs locally; this host's current config selects Parakeet Ultra Q4_K_M through Vulkan on RADV. Very long recordings are still bounded by available disk/RAM and Parakeet inference limits.
+Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider keys are stored in the local Spark database and are sent to the configured endpoint when the provider is used. Use HTTPS for remote providers.
+
+Click the microphone button to record, then click again to stop and transcribe. Temporary audio files are removed by the implemented cleanup paths. This host's configuration selects local Parakeet inference through Vulkan; verify your own voxtype installation before relying on dictation.
 
 ## Capture
 
 - In-app: **Ctrl+N** or the `+` button.
-- CLI: `~/projects/spark/scripts/spark-cli "idea text"` (or pipe stdin). Spark must be running.
-- Optional global key: `~/projects/spark/scripts/install-hotkey.sh` adds `Super+I` to Omarchy's `~/.config/hypr/bindings.lua`; run `--remove` to reverse it. The installer has **not** been run; no Hyprland config was modified.
+- CLI: `./scripts/spark-cli "idea text"`, or pipe stdin. Spark must be running.
+- The optional `scripts/install-hotkey.sh` installer adds a Hyprland binding only when explicitly run. Repository installation does not modify Hyprland configuration.
 
-## Verification
+## Repository boundary
 
-From `src-tauri/`: `RUSTUP_TOOLCHAIN=stable ~/.cargo/bin/cargo test --lib`.
-From the project root: `npm run build`.
-Live Ollama pipeline test: `RUSTUP_TOOLCHAIN=stable ~/.cargo/bin/cargo test --lib live_full_pipeline -- --ignored --nocapture`.
+Generated dependencies, Cargo build output, packaged binaries, local receipts, notes databases, and credentials are not included. `docs/HOSTILE-AUDIT-2026-11-19.md` records the earlier audit and its remaining acceptance debt. Subsequent repairs should be proposed through focused pull requests with their own verification evidence.

@@ -3,16 +3,15 @@ use std::path::Path;
 
 /// FNV-1a over a path's name and contents, recursively and deterministically.
 fn hash_path(path: &Path, hash: &mut u64) {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(_) => return,
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
     };
     if meta.is_dir() {
         let mut entries: Vec<_> = match fs::read_dir(path) {
-            Ok(entries) => entries.filter_map(|entry| entry.ok()).collect(),
+            Ok(entries) => entries.filter_map(Result::ok).collect(),
             Err(_) => return,
         };
-        entries.sort_by_key(|entry| entry.file_name());
+        entries.sort_by_key(fs::DirEntry::file_name);
         for entry in entries {
             hash_path(&entry.path(), hash);
         }
@@ -27,7 +26,7 @@ fn hash_path(path: &Path, hash: &mut u64) {
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(0x100000001b3);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
 }
 
@@ -36,9 +35,9 @@ fn main() {
     // the frontend. Hash the assets into an env var to make UI-only changes
     // invalidate this crate and re-embed the current build.
     println!("cargo:rerun-if-changed=../dist");
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     hash_path(Path::new("../dist"), &mut hash);
     println!("cargo:rustc-env=SPARK_DIST_HASH={hash:016x}");
 
-    tauri_build::build()
+    tauri_build::build();
 }

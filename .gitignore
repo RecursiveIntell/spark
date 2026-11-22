@@ -1,37 +1,36 @@
-# Dependencies
+# Dependencies and reproducible build output
 node_modules/
 src-tauri/target/
 dist/
 
-# Build artifacts
+# Packaged application artifacts
 *.deb
 *.rpm
 *.AppImage
 *.app
 *.dmg
 
-# IDE/Editor
+# Editors and OS files
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# OS
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs and coverage
 *.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-
-# Test coverage
 coverage/
 
-# Local config
+# Local configuration, credentials, user data, and receipts
 .local/
+.env
+.env.*
 *.local.*
-
-# Artifacts
 .artifacts/
+*.db
+*.db-shm
+*.db-wal

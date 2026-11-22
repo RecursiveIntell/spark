@@ -181,7 +181,7 @@ impl WakeWordManager {
                 _ = shutdown_rx.recv() => {
                     // Clean shutdown
                     if let Some(rec) = recording.take() {
-                        let _ = rec.discard();
+                        rec.discard();
                     }
                     break;
                 }
@@ -277,7 +277,7 @@ impl WakeWordManager {
                                                 });
                                             } else {
                                                 // Too short or too long - discard
-                                                let _ = rec.discard();
+                                                rec.discard();
                                                 s.state = WakeWordState::Listening;
                                             }
                                         }
@@ -332,7 +332,7 @@ impl WakeWordManager {
 
         // Final cleanup
         if let Some(rec) = recording {
-            let _ = rec.discard();
+            rec.discard();
         }
 
         let mut state = manager.0.lock().ok();

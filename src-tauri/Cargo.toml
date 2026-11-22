@@ -6,6 +6,9 @@ authors = ["Josh", "RecursiveIntell"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.89"
+repository = "https://github.com/RecursiveIntell/spark"
+keywords = ["tauri", "notes", "llm", "summarization", "voice", "dictation"]
+categories = ["command-line-utilities", "desktop-environment", "text-editors"]
 
 [lib]
 name = "spark_lib"

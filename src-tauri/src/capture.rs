@@ -28,19 +28,20 @@ struct CaptureMsg {
     #[serde(default)]
     ping: bool,
 }
-fn yes() -> bool { true }
+const fn yes() -> bool { true }
 
 pub fn send_capture(text: &str, show: bool, summarize: bool) -> std::io::Result<()> {
     let path = socket_path();
     let mut stream = UnixStream::connect(&path)?;
     let msg = serde_json::json!({"text": text, "show": show, "summarize": summarize});
-    writeln!(stream, "{}", msg)?;
+    writeln!(stream, "{msg}")?;
     stream.flush()?;
     Ok(())
 }
 
 /// Ask a running Spark to show its quick-capture window. Returns true if a
 /// running instance answered (used by `spark --capture` from the global hotkey).
+#[must_use]
 pub fn capture_ping() -> bool {
     let path = socket_path();
     let Ok(mut stream) = UnixStream::connect(&path) else { return false };
@@ -53,7 +54,7 @@ pub fn capture_ping() -> bool {
     BufReader::new(stream).read_line(&mut reply).is_ok() && reply.contains("pong")
 }
 
-/// Spawn the socket listener thread. Requires a Db handle + AppHandle.
+/// Spawn the socket listener thread. Requires a  handle + .
 pub fn spawn_listener(app: AppHandle, db: std::sync::Arc<Db>) {
     let path = socket_path();
     // Remove a stale socket from a previous crashed run.

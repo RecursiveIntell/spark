@@ -54,7 +54,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(
-        r#"
+        r"
         CREATE TABLE IF NOT EXISTS cluster (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -125,7 +125,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
             INSERT INTO idea_fts(rowid, title, body, tags)
             VALUES (new.rowid, new.title, new.body, new.tags);
         END;
-        "#,
+        ",
     )?;
     seed_defaults(conn)?;
     Ok(())

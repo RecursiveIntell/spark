@@ -98,6 +98,8 @@ pub struct Settings {
     pub summarize_mode_default: String,
     pub follow_omarchy_theme: bool,
     pub dictation_hotkey_mode: String,
+    pub wake_word_enabled: bool,
+    pub wake_word_model_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

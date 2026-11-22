@@ -176,6 +176,8 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("summarize_mode_default", "distill"),
         ("follow_omarchy_theme", "1"),
         ("dictation_hotkey_mode", "hold"),
+        ("wake_word_enabled", "0"),
+        ("wake_word_model_path", ""),
     ];
     for (k, v) in defaults {
         conn.execute(
@@ -445,6 +447,8 @@ impl Db {
             summarize_mode_default: get("summarize_mode_default", "distill")?,
             follow_omarchy_theme: get("follow_omarchy_theme", "1")? == "1",
             dictation_hotkey_mode: get("dictation_hotkey_mode", "hold")?,
+            wake_word_enabled: get("wake_word_enabled", "0")? == "1",
+            wake_word_model_path: get("wake_word_model_path", "").ok().filter(|s| !s.is_empty()),
         })
     }
 

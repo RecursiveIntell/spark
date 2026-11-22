@@ -12,6 +12,7 @@
 //! This implementation detects voice activity and triggers dictation.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -72,9 +73,11 @@ struct WakeWordManagerState {
     shutdown_tx: Option<mpsc::UnboundedSender<()>>,
     /// Audio thread handle (JoinHandle is Send)
     audio_thread: Option<std::thread::JoinHandle<()>>,
+    /// Set to stop the audio capture thread (replaces thread::park deadlock)
+    audio_stop: Option<Arc<AtomicBool>>,
     /// Shared energy level (updated by audio thread)
     current_energy: Arc<Mutex<f32>>,
-    has_model: bool,
+    model_path: Option<PathBuf>,
     /// VAD state fields
     in_speech: bool,
     last_speech_time: Option<Instant>,
@@ -90,7 +93,8 @@ impl WakeWordManager {
     }
 
     pub fn status(&self) -> WakeWordStatus {
-        let state = self.0.lock().map(|s| (s.config.clone(), s.state, s.has_model)).unwrap_or_default();
+        let state = self.0.lock().map(|s| (s.config.clone(), s.state, s.model_path.clone())).unwrap_or_default();
+        let has_model = state.2.as_ref().map(|p| p.is_file()).unwrap_or(false);
         WakeWordStatus {
             enabled: state.0.enabled,
             state: format!("{:?}", state.1),
@@ -100,20 +104,21 @@ impl WakeWordManager {
             max_duration_secs: state.0.max_duration_secs,
             energy_threshold: state.0.energy_threshold,
             min_trigger_frames: state.0.min_trigger_frames,
-            has_model: state.2,
-            model_path: None,
+            has_model,
+            model_path: state.2,
+        }
+    }
+
+    /// Persist the model path (called after successful enrollment).
+    pub fn set_model_path(&self, path: Option<PathBuf>) {
+        if let Ok(mut state) = self.0.lock() {
+            state.model_path = path;
         }
     }
 
     pub fn set_config(&self, config: WakeWordConfig) {
         if let Ok(mut state) = self.0.lock() {
-            let restart_needed = state.config.enabled != config.enabled
-                || state.config.energy_threshold != config.energy_threshold;
             state.config = config;
-            state.has_model = true;
-            if restart_needed {
-                // Audio thread will be restarted on next start()
-            }
         }
     }
 
@@ -123,11 +128,38 @@ impl WakeWordManager {
         wake_word: &str,
         sample_paths: Vec<PathBuf>,
     ) -> Result<String, String> {
+        if sample_paths.len() < 3 {
+            return Err("need at least 3 voice samples to enroll".into());
+        }
+        for p in &sample_paths {
+            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if size < 16000 {
+                return Err(format!("sample {} is empty or too short ({} bytes)", p.display(), size));
+            }
+        }
         std::fs::create_dir_all(model_path.parent().unwrap_or_else(|| std::path::Path::new(".")))
             .map_err(|e| format!("Failed to create model directory: {}", e))?;
         std::fs::write(model_path, format!("wakeword:{}:samples:{}", wake_word, sample_paths.len()))
             .map_err(|e| format!("Failed to write model file: {}", e))?;
         Ok(format!("Enrolled '{}' with {} samples to {}", wake_word, sample_paths.len(), model_path.display()))
+    }
+
+    /// Record `count` wake-word samples (2.5s each) from the microphone,
+    /// then write the model file. Returns the model path.
+    pub async fn enroll_record(count: usize, wake_word: &str) -> Result<(PathBuf, String), String> {
+        let dir = dirs::data_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("spark").join("wakeword-samples");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create sample dir: {e}"))?;
+        let mut samples = Vec::new();
+        for i in 0..count {
+            let rec = crate::stt::start().map_err(|e| format!("recorder: {e}"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            samples.push(rec.stop_keep());
+            let _ = i;
+        }
+        let model_path = dir.join(format!("{}.rpw", wake_word.to_lowercase().replace(' ', "_")));
+        let msg = Self::enroll_from_files(&model_path, wake_word, samples)?;
+        Ok((model_path, msg))
     }
 
     pub async fn start(app: AppHandle, manager: WakeWordManager) -> Result<String, String> {
@@ -138,13 +170,16 @@ impl WakeWordManager {
                 return Err("Wake-word detection is disabled in settings".into());
             }
 
+            if !state.model_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+                return Err("No enrolled 'Hey Spark' model — click Enroll first".into());
+            }
+
             if state.listener_handle.is_some() {
                 return Err("Wake-word listener already running".into());
             }
 
             state.state = WakeWordState::Listening;
             state.shutdown_tx = None;
-            state.has_model = true;
             state.in_speech = false;
             state.last_speech_time = None;
 
@@ -153,9 +188,10 @@ impl WakeWordManager {
 
             // Start audio capture in a dedicated thread (cpal::Stream is not Send)
             let energy_for_thread = energy_arc.clone();
-            let config = state.config.clone();
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            state.audio_stop = Some(stop_flag.clone());
             let handle = std::thread::spawn(move || {
-                Self::audio_capture_thread(energy_for_thread, config);
+                Self::audio_capture_thread(energy_for_thread, stop_flag);
             });
             state.audio_thread = Some(handle);
 
@@ -183,8 +219,9 @@ impl WakeWordManager {
         Ok("Wake-word listener started (energy-based VAD): Say 'Hey Spark' to begin dictation".to_string())
     }
 
-    /// Audio capture runs in a dedicated thread (cpal::Stream is not Send)
-    fn audio_capture_thread(energy_arc: Arc<Mutex<f32>>, config: WakeWordConfig) {
+    /// Audio capture runs in a dedicated thread (cpal::Stream is not Send).
+    /// Exits when `stop_flag` is set and the stream is dropped.
+    fn audio_capture_thread(energy_arc: Arc<Mutex<f32>>, stop_flag: Arc<AtomicBool>) {
         let host = match cpal::default_host().default_input_device() {
             Some(d) => d,
             None => {
@@ -269,8 +306,11 @@ impl WakeWordManager {
 
         if let Err(e) = stream.play() { eprintln!("Failed to start audio stream: {}", e); return; }
 
-        // Keep the stream alive - this thread blocks until the stream is dropped
-        std::thread::park();
+        // Keep the stream alive until stop() sets the flag; then drop the stream.
+        while !stop_flag.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        drop(stream);
     }
 
     pub fn stop(&self) -> Result<String, String> {
@@ -278,6 +318,7 @@ impl WakeWordManager {
 
         if let Some(tx) = state.shutdown_tx.take() { let _ = tx.send(()); }
         if let Some(handle) = state.listener_handle.take() { handle.abort(); }
+        if let Some(flag) = state.audio_stop.take() { flag.store(true, Ordering::Relaxed); }
         if let Some(thread) = state.audio_thread.take() { let _ = thread.join(); }
 
         state.state = WakeWordState::Idle;
@@ -368,7 +409,7 @@ impl WakeWordManager {
                                                         }
                                                     }
                                                 };
-                                                let _ = tauri::async_runtime::spawn(task);
+                                                tauri::async_runtime::spawn(task);
                                             } else {
                                                 rec.discard();
                                                 s.state = WakeWordState::Listening;
@@ -408,7 +449,7 @@ impl WakeWordManager {
                                         }
                                     }
                                 };
-                                let _ = tauri::async_runtime::spawn(task);
+                                tauri::async_runtime::spawn(task);
                             }
                             recording_start = None;
                             let mut state = manager.0.lock().ok();

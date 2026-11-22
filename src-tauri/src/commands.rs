@@ -578,17 +578,25 @@ pub fn wake_word_status(state: State<'_, AppState>) -> crate::wake_word::WakeWor
 }
 
 #[tauri::command]
-pub fn wake_word_set_config(
+pub async fn wake_word_set_config(
     state: State<'_, AppState>,
+    app: AppHandle,
     config: crate::wake_word::WakeWordConfig,
 ) -> CmdResult<String> {
-    state.wake_word.set_config(config);
+    let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
+    state.wake_word.set_config(config.clone());
+    state.db.set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" }).map_err(e)?;
+    if was_running && !config.enabled {
+        state.wake_word.stop()?;
+    }
+    if config.enabled && !was_running {
+        WakeWordManager::start(app, state.wake_word.clone()).await?;
+    }
     Ok("Wake-word configuration updated".to_string())
 }
 
 #[tauri::command]
 pub fn wake_word_enroll(
-    state: State<'_, AppState>,
     model_path: String,
     wake_word: String,
     sample_paths: Vec<String>,
@@ -598,6 +606,19 @@ pub fn wake_word_enroll(
         &wake_word,
         sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
     )
+}
+
+/// Record `count` samples of the wake phrase and write the model file.
+#[tauri::command]
+pub async fn wake_word_enroll_record(
+    state: State<'_, AppState>,
+    count: usize,
+    wake_word: String,
+) -> CmdResult<String> {
+    let (path, msg) = crate::wake_word::WakeWordManager::enroll_record(count, &wake_word).await?;
+    state.wake_word.set_model_path(Some(path.clone()));
+    state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;
+    Ok(msg)
 }
 
 #[cfg(test)]

@@ -1,10 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import {
-  api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked,
-  onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError,
-  type Cluster, type Idea, type IdeaListItem, type Summary,
-  type ProviderView, type Settings, type ModelInfo, type ThemePalette,
-} from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -1056,7 +1051,8 @@ async function renderSettings() {
   const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
   wwEnabled.addEventListener("change", async () => {
     try {
-      await api.setSetting("wake_word_enabled", wwEnabled.checked ? "1" : "0");
+      const current = await api.wakeWordStatus();
+      await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
       S.settings = await api.getSettings();
       toast(`wake word ${wwEnabled.checked ? "enabled" : "disabled"}`);
       await updateWakeWordStatus();
@@ -1070,8 +1066,11 @@ async function renderSettings() {
     const btn = body.querySelector("#ww-enroll") as HTMLButtonElement;
     btn.disabled = true;
     try {
-      // TODO: Implement enrollment flow - record 3-8 samples
-      toast("Enrollment flow not yet implemented. Record 3-8 'Hey Spark' samples via rustpotter-cli.");
+      toast("Recording 5 samples of 'Hey Spark' (2.5s each)… say it now!");
+      const msg = await api.wakeWordEnrollRecord(5, "Hey Spark");
+      toast(msg);
+      S.settings = await api.getSettings();
+      await updateWakeWordStatus();
     } catch (err) {
       toast(`enrollment failed: ${err}`, true);
     } finally { btn.disabled = false; }
@@ -1380,6 +1379,29 @@ async function initMain() {
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
     $("#status-dictation").textContent = "";
     toast(`dictation shortcut: ${message}`, true);
+  });
+  void onWakeWordRecordingStarted(() => {
+    toast("wake word heard — recording…");
+    $("#status-dictation").textContent = "● wake-word recording";
+  });
+  void onWakeWordTranscribing(() => {
+    $("#status-dictation").textContent = "transcribing on GPU…";
+  });
+  void onWakeWordTranscribed((text) => {
+    $("#status-dictation").textContent = "";
+    if (text.trim() && S.current) {
+      const ta = $("#editor-body") as HTMLTextAreaElement;
+      const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
+      ta.value += sep + text;
+      scheduleSave();
+      toast(`wake-word dictated ${text.length} chars`);
+    } else if (!text.trim()) {
+      toast("wake word heard, but no speech detected");
+    }
+  });
+  void onWakeWordError((message) => {
+    $("#status-dictation").textContent = "";
+    toast(`wake word: ${message}`, true);
   });
 
   // streaming events

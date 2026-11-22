@@ -23,6 +23,14 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// Finalize the WAV header (SIGINT) but keep the file — used when recording
+    /// wake-word enrollment samples.
+    pub fn stop_keep(mut self) -> PathBuf {
+        self.kill_and_reap();
+        self.finalized = true;
+        self.path.clone()
+    }
+
     /// Explicitly discard an active recording (used by the Cancel button).
     pub fn discard(mut self) {
         self.kill_and_reap();

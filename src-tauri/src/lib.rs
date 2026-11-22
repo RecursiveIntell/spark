@@ -67,6 +67,14 @@ pub fn run() -> Result<(), String> {
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };
+            // Restore persisted wake-word config into the manager.
+            {
+                let s = db_arc.get_settings().map_err(|e| format!("settings: {e}"))?;
+                let cfg = crate::wake_word::WakeWordConfig { enabled: s.wake_word_enabled, ..Default::default() };
+                let model = s.wake_word_model_path.map(std::path::PathBuf::from);
+                state.wake_word.set_config(cfg);
+                state.wake_word.set_model_path(model);
+            }
             app.manage(state);
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());
@@ -149,6 +157,8 @@ pub fn run() -> Result<(), String> {
             commands::wake_word_stop,
             commands::wake_word_status,
             commands::wake_word_set_config,
+            commands::wake_word_enroll,
+            commands::wake_word_enroll_record,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("error while running spark: {}", e))

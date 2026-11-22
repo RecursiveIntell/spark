@@ -48,7 +48,7 @@ export interface DictationStatus {
 export interface WakeWordStatus {
   enabled: boolean; state: string; wake_word: string;
   silence_timeout_secs: number; min_duration_secs: number; max_duration_secs: number;
-  detection_threshold: number; min_scores: number;
+  energy_threshold: number; min_trigger_frames: number;
   has_model: boolean; model_path: string | null;
 }
 
@@ -117,6 +117,7 @@ export const api = {
   wakeWordStatus: () => invoke<WakeWordStatus>("wake_word_status"),
   wakeWordSetConfig: (config: any) => invoke<string>("wake_word_set_config", { config }),
   wakeWordEnroll: (modelPath: string, wakeWord: string, samplePaths: string[]) => invoke<string>("wake_word_enroll", { modelPath, wakeWord, samplePaths }),
+  wakeWordEnrollRecord: (count: number, wakeWord: string) => invoke<string>("wake_word_enroll_record", { count, wakeWord }),
 
   // Unified global shortcuts (quick capture + dictation)
   configureGlobalShortcut: (action: string) => invoke<string>("configure_global_shortcut", { action }),
@@ -161,4 +162,16 @@ export function onDictationHotkeyStopped(fn: (result: DictationHotkeyResult) => 
 }
 export function onDictationHotkeyError(fn: (message: string) => void): Promise<UnlistenFn> {
   return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload));
+}
+export function onWakeWordRecordingStarted(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://wake-word-recording-started", () => fn());
+}
+export function onWakeWordTranscribing(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://wake-word-transcribing", () => fn());
+}
+export function onWakeWordTranscribed(fn: (text: string) => void): Promise<UnlistenFn> {
+  return listen<string>("spark://wake-word-transcribed", (e) => fn(e.payload));
+}
+export function onWakeWordError(fn: (message: string) => void): Promise<UnlistenFn> {
+  return listen<string>("spark://wake-word-error", (e) => fn(e.payload));
 }

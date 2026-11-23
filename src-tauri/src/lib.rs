@@ -28,6 +28,12 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, WindowEvent};
 
 pub fn run() -> Result<(), String> {
+    // WebKitGTK's bundled WebKitWebProcess SIGBUSes on this host when the GPU
+    // process is enabled (system-wide, also affects non-Spark WebKit apps).
+    // Disable the GPU process so rendering happens in-process; Spark's UI is
+    // plain DOM/CSS and does not need GPU compositing.
+    // SAFETY: called before any threads are spawned, at the top of run().
+    unsafe { std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1") };
     let start_with_capture = std::env::args().any(|a| a == "--capture");
     let db_path = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))

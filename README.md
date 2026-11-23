@@ -7,7 +7,7 @@ This repository is the source-only baseline of the existing work. It is not a cl
 ## Current baseline status
 
 - Notes, clusters, summaries, provider configuration, local dictation, and capture interfaces are implemented in the source.
-- The 2026-11-22 controller check passed the frontend build, 12 frontend tests, and 50 Rust tests; five additional Rust tests are ignored live-integration tests. The frontend build emitted a CSS warning.
+- The 2026-11-22 controller check passed the frontend build, 12 frontend tests, and 50 Rust tests; six additional Rust tests are ignored live/host-integration tests (real microphone, transcriber, and Ollama required). The frontend build emitted a CSS warning.
 - The wake-word module is **incomplete**: it has no Settings controls, its audio-energy function is a placeholder, and phrase detection is not implemented. Do not treat the presence of the module or its historical commit message as evidence that "Hey Spark" works.
 - An installed AppImage on the development host was older than the latest wake-word source commit at the start of this reconciliation. Repository publication alone does not update an installed app.
 - Mouse/overlay behavior, installation parity, and wake-word behavior need focused follow-up changes and live verification.
@@ -51,7 +51,7 @@ This launches the source build directly; it does not replace `~/.local/bin/spark
 
 Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider keys are stored in the local Spark database and are sent to the configured endpoint when the provider is used. Use HTTPS for remote providers.
 
-Click the microphone button to record, then click again to stop and transcribe. Temporary audio files are removed by the implemented cleanup paths. This host's configuration selects local Parakeet inference through Vulkan; verify your own voxtype installation before relying on dictation.
+Click the microphone button to record, then click again to stop and transcribe. The cleanup code path removes temporary audio files on stop, error, and quit; this is covered by an ignored live test (`cargo test --lib live_drop_recording_stops -- --ignored`) because it needs a real microphone, so live verification on your machine is still required. This host's configuration selects local Parakeet inference through Vulkan; verify your own voxtype installation before relying on dictation.
 
 ## Capture
 

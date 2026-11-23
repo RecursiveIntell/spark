@@ -37,7 +37,12 @@ fn parse_colors_toml(text: &str) -> HashMap<String, String> {
 pub fn read_omarchy() -> ThemePalette {
     let mut p = default_palette();
     let path = dirs::home_dir()
-        .map(|h| h.join(".local/state/omarchy/current/theme/colors.toml"));
+        .and_then(|h| {
+        let p = h.join(".local/state/omarchy/current/theme/colors.toml");
+        if p.is_file() { return Some(p); }
+        // Omarchy >= 3 stores the live theme under ~/.config/omarchy/current/theme/
+        dirs::config_dir().map(|c| c.join("omarchy/current/theme/colors.toml")).filter(|p| p.is_file())
+    });
     let Some(path) = path else { return p };
     let Ok(text) = std::fs::read_to_string(&path) else { return p };
     let m = parse_colors_toml(&text);

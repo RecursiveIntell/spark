@@ -6,7 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub struct Db(pub Mutex<Connection>);
+#[derive(Clone)]
+pub struct Db(pub std::sync::Arc<Mutex<Connection>>);
 
 fn now() -> String {
     time::OffsetDateTime::now_utc()
@@ -39,14 +40,14 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
     }
-    Ok(Db(Mutex::new(conn)))
+    Ok(Db(std::sync::Arc::new(Mutex::new(conn))))
 }
 
 #[cfg(test)]
 pub fn open_memory() -> rusqlite::Result<Db> {
     let conn = Connection::open_in_memory()?;
     init(&conn)?;
-    Ok(Db(Mutex::new(conn)))
+    Ok(Db(std::sync::Arc::new(Mutex::new(conn))))
 }
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
@@ -176,6 +177,8 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("summarize_mode_default", "distill"),
         ("follow_omarchy_theme", "1"),
         ("dictation_hotkey_mode", "hold"),
+        ("wake_word_enabled", "0"),
+        ("wake_word_model_path", ""),
     ];
     for (k, v) in defaults {
         conn.execute(
@@ -445,6 +448,8 @@ impl Db {
             summarize_mode_default: get("summarize_mode_default", "distill")?,
             follow_omarchy_theme: get("follow_omarchy_theme", "1")? == "1",
             dictation_hotkey_mode: get("dictation_hotkey_mode", "hold")?,
+            wake_word_enabled: get("wake_word_enabled", "0")? == "1",
+            wake_word_model_path: get("wake_word_model_path", "").ok().filter(|s| !s.is_empty()),
         })
     }
 

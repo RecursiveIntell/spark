@@ -31,8 +31,11 @@ time = { version = "0.3.55", features = ["formatting"] }
 sha2 = "0.10"
 hex = "0.4"
 dirs = "5"
+libc = "0.2"
 thiserror = "2"
 log = "0.4"
+cpal = "0.15"
+hound = "3.5"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.1", features = ["global_shortcuts"] }

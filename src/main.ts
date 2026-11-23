@@ -1,10 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import {
-  api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked,
-  onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError,
-  type Cluster, type Idea, type IdeaListItem, type Summary,
-  type ProviderView, type Settings, type ModelInfo, type ThemePalette,
-} from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -807,6 +802,7 @@ async function runSearch(q: string) {
 // ---------------------------------------------------------------------------
 async function openSettings() {
   $("#settings-overlay").classList.remove("hidden");
+  S.settings = await api.getSettings(); // always re-read persisted settings
   await renderSettings();
 }
 function closeSettings() { $("#settings-overlay").classList.add("hidden"); }
@@ -857,6 +853,29 @@ async function renderSettings() {
     <div class="settings-section">
       <h3>Dictation</h3>
       <div style="font-size:12px;color:var(--fg-bright)" id="dictation-info">checking…</div>
+    </div>
+    <div class="settings-section">
+      <h3>Wake word</h3>
+      <div class="settings-row">
+        <label>Status</label>
+        <span id="ww-status" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+      </div>
+      <div class="settings-row">
+        <input type="checkbox" id="ww-enabled" ${S.settings?.wake_word_enabled ? "checked" : ""} />
+        <label for="ww-enabled">Enable "Hey Spark" wake-word detection</label>
+      </div>
+      <div class="settings-row">
+        <label>Enrolled model</label>
+        <span id="ww-model" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
+      </div>
+      <div class="settings-row">
+        <button class="ghost" id="ww-enroll">Enroll "Hey Spark" (record 3-8 samples)…</button>
+      </div>
+      <div class="settings-row">
+        <button class="ghost" id="ww-start">Start listener</button>
+        <button class="ghost" id="ww-stop">Stop listener</button>
+      </div>
+      <div style="font-size:11px;color:var(--muted)">Wake-word detection runs continuously when enabled. Say "Hey Spark" to start dictation; silence stops recording automatically. Requires enrolled model — click Enroll to record samples.</div>
     </div>
     <div class="settings-section">
       <h3>Global shortcuts</h3>
@@ -1028,6 +1047,81 @@ async function renderSettings() {
       toast(`shortcut setup failed: ${err}`, true);
     } finally { button.disabled = false; }
   });
+
+  // Wake word UI wiring
+  const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
+  wwEnabled.addEventListener("change", async () => {
+    try {
+      // Persist via the plain settings key AND sync the live manager.
+      await api.setSetting("wake_word_enabled", wwEnabled.checked ? "1" : "0");
+      const current = await api.wakeWordStatus();
+      await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
+      // Re-read from DB so the checkbox reflects persisted truth, not hope.
+      S.settings = await api.getSettings();
+      wwEnabled.checked = !!S.settings.wake_word_enabled;
+      toast(`wake word ${S.settings.wake_word_enabled ? "enabled" : "disabled"}`);
+      await updateWakeWordStatus();
+    } catch (err) {
+      S.settings = await api.getSettings().catch(() => S.settings);
+      wwEnabled.checked = !!S.settings?.wake_word_enabled;
+      toast(`could not save wake word setting: ${err}`, true);
+    }
+  });
+
+  body.querySelector("#ww-enroll")!.addEventListener("click", async () => {
+    const btn = body.querySelector("#ww-enroll") as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      toast("Recording 5 samples of 'Hey Spark' (2.5s each)… say it now!");
+      const msg = await api.wakeWordEnrollRecord(5, "Hey Spark");
+      toast(msg);
+      S.settings = await api.getSettings();
+      await updateWakeWordStatus();
+    } catch (err) {
+      toast(`enrollment failed: ${err}`, true);
+    } finally { btn.disabled = false; }
+  });
+
+  body.querySelector("#ww-start")!.addEventListener("click", async () => {
+    const btn = body.querySelector("#ww-start") as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      const msg = await api.wakeWordStart();
+      toast(msg);
+      await updateWakeWordStatus();
+    } catch (err) {
+      toast(`start failed: ${err}`, true);
+    } finally { btn.disabled = false; }
+  });
+
+  body.querySelector("#ww-stop")!.addEventListener("click", async () => {
+    const btn = body.querySelector("#ww-stop") as HTMLButtonElement;
+    btn.disabled = true;
+    try {
+      const msg = await api.wakeWordStop();
+      toast(msg);
+      await updateWakeWordStatus();
+    } catch (err) {
+      toast(`stop failed: ${err}`, true);
+    } finally { btn.disabled = false; }
+  });
+
+  async function updateWakeWordStatus() {
+    try {
+      const status = await api.wakeWordStatus();
+      const statusEl = body.querySelector("#ww-status") as HTMLElement;
+      const modelEl = body.querySelector("#ww-model") as HTMLElement;
+      const enabledEl = body.querySelector("#ww-enabled") as HTMLInputElement;
+      statusEl.textContent = status.state;
+      modelEl.textContent = status.has_model 
+        ? (status.model_path ? status.model_path.split("/").pop()! : "enrolled") 
+        : "not enrolled";
+      // Only sync the checkbox from the persisted setting, never from manager state.
+      if (S.settings) enabledEl.checked = !!S.settings.wake_word_enabled;
+    } catch { /* ignore */ }
+  }
+
+  await updateWakeWordStatus();
 }
 
 async function refreshProviders() {
@@ -1292,6 +1386,29 @@ async function initMain() {
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
     $("#status-dictation").textContent = "";
     toast(`dictation shortcut: ${message}`, true);
+  });
+  void onWakeWordRecordingStarted(() => {
+    toast("wake word heard — recording…");
+    $("#status-dictation").textContent = "● wake-word recording";
+  });
+  void onWakeWordTranscribing(() => {
+    $("#status-dictation").textContent = "transcribing on GPU…";
+  });
+  void onWakeWordTranscribed((text) => {
+    $("#status-dictation").textContent = "";
+    if (text.trim() && S.current) {
+      const ta = $("#editor-body") as HTMLTextAreaElement;
+      const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
+      ta.value += sep + text;
+      scheduleSave();
+      toast(`wake-word dictated ${text.length} chars`);
+    } else if (!text.trim()) {
+      toast("wake word heard, but no speech detected");
+    }
+  });
+  void onWakeWordError((message) => {
+    $("#status-dictation").textContent = "";
+    toast(`wake word: ${message}`, true);
   });
 
   // streaming events

@@ -28,6 +28,12 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, WindowEvent};
 
 pub fn run() -> Result<(), String> {
+    // WebKitGTK's bundled WebKitWebProcess SIGBUSes on this host when the GPU
+    // process is enabled (system-wide, also affects non-Spark WebKit apps).
+    // Disable the GPU process so rendering happens in-process; Spark's UI is
+    // plain DOM/CSS and does not need GPU compositing.
+    // SAFETY: called before any threads are spawned, at the top of run().
+    unsafe { std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1") };
     let start_with_capture = std::env::args().any(|a| a == "--capture");
     let db_path = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
@@ -59,7 +65,7 @@ pub fn run() -> Result<(), String> {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state = AppState {
-                db: db::open(&db_path).expect("reopen db for state"),
+                db: db_arc.as_ref().clone(),
                 cancels: Mutex::new(HashMap::new()),
                 recording: Mutex::new(None),
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
@@ -67,6 +73,14 @@ pub fn run() -> Result<(), String> {
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };
+            // Restore persisted wake-word config into the manager.
+            {
+                let s = db_arc.get_settings().map_err(|e| format!("settings: {e}"))?;
+                let cfg = crate::wake_word::WakeWordConfig { enabled: s.wake_word_enabled, ..Default::default() };
+                let model = s.wake_word_model_path.map(std::path::PathBuf::from);
+                state.wake_word.set_config(cfg);
+                state.wake_word.set_model_path(model);
+            }
             app.manage(state);
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());
@@ -101,8 +115,21 @@ pub fn run() -> Result<(), String> {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if window.label() == "main" {
-                    // Main window: allow close (app will exit when last window closes).
-                    // No prevent_close() - let Tauri handle app exit.
+                    // Closing the main window quits the app for real: the hidden
+                    // capture window must not keep the process alive (Super+W).
+                    // Unique marker string so the running binary is identifiable.
+                    eprintln!("SPARK_QUIT_VIA_MAIN_CLOSE: stopping wake-word listener and exiting");
+                    api.prevent_close();
+                    let app_handle = window.app_handle().clone();
+                    if let Some(state) = app_handle.try_state::<AppState>() {
+                        let _ = state.wake_word.stop();
+                        let rec = state.recording.lock().ok().and_then(|mut g| g.take());
+                        if let Some(rec) = rec { drop(rec); }
+                    }
+                    // Exit on the main thread so the request is never dropped.
+                    tauri::async_runtime::spawn(async move {
+                        app_handle.exit(0);
+                    });
                 }
             }
         })
@@ -149,6 +176,8 @@ pub fn run() -> Result<(), String> {
             commands::wake_word_stop,
             commands::wake_word_status,
             commands::wake_word_set_config,
+            commands::wake_word_enroll,
+            commands::wake_word_enroll_record,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("error while running spark: {}", e))

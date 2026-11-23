@@ -181,7 +181,17 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
-    state.db.set_setting(&key, &value).map_err(e)
+    state.db.set_setting(&key, &value).map_err(e)?;
+    // Keep the in-memory wake-word manager in sync with the persisted truth.
+    if key == "wake_word_enabled" {
+        let mut cfg = state.wake_word.config();
+        cfg.enabled = value == "1";
+        state.wake_word.set_config(cfg);
+    }
+    if key == "wake_word_model_path" {
+        state.wake_word.set_model_path(if value.is_empty() { None } else { Some(std::path::PathBuf::from(value)) });
+    }
+    Ok(())
 }
 #[tauri::command]
 pub fn get_theme(state: State<'_, AppState>) -> CmdResult<ThemePalette> {
@@ -437,6 +447,13 @@ pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult
 }
 
 // ---- dictation (STT via voxtype/parakeet on Vulkan) ----
+/// True while any dictation recording/transcription is active (manual mic or hotkey).
+/// Used by the wake-word listener to avoid starting a second pw-record on the same device.
+pub fn dictation_is_active(state: &AppState) -> bool {
+    state.recording.lock().map(|g| g.is_some()).unwrap_or(false)
+        || state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[tauri::command]
 pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     let recording = state.recording.lock().unwrap().is_some();
@@ -578,12 +595,47 @@ pub fn wake_word_status(state: State<'_, AppState>) -> crate::wake_word::WakeWor
 }
 
 #[tauri::command]
-pub fn wake_word_set_config(
+pub async fn wake_word_set_config(
     state: State<'_, AppState>,
+    app: AppHandle,
     config: crate::wake_word::WakeWordConfig,
 ) -> CmdResult<String> {
-    state.wake_word.set_config(config);
+    let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
+    state.wake_word.set_config(config.clone());
+    state.db.set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" }).map_err(e)?;
+    if was_running && !config.enabled {
+        state.wake_word.stop()?;
+    }
+    if config.enabled && !was_running {
+        WakeWordManager::start(app, state.wake_word.clone()).await?;
+    }
     Ok("Wake-word configuration updated".to_string())
+}
+
+#[tauri::command]
+pub fn wake_word_enroll(
+    model_path: String,
+    wake_word: String,
+    sample_paths: Vec<String>,
+) -> CmdResult<String> {
+    crate::wake_word::WakeWordManager::enroll_from_files(
+        &std::path::PathBuf::from(model_path),
+        &wake_word,
+        sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
+    )
+}
+
+/// Record `count` samples of the wake phrase and write the model file.
+#[tauri::command]
+pub async fn wake_word_enroll_record(
+    state: State<'_, AppState>,
+    count: usize,
+    wake_word: String,
+) -> CmdResult<String> {
+    let (path, msg) = crate::wake_word::WakeWordManager::enroll_record(count, &wake_word).await?;
+    state.wake_word.set_model_path(Some(path.clone()));
+    state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;
+    Ok(msg)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ set -euo pipefail
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+if [[ -n "${CARGO:-}" ]]; then :; elif command -v cargo >/dev/null 2>&1; then CARGO="$(command -v cargo)"; else CARGO="$HOME/.cargo/bin/cargo"; fi
 BIN="src-tauri/target/release/spark"
 MODE=run
 ARGS=()

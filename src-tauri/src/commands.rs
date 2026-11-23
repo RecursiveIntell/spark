@@ -181,7 +181,17 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
-    state.db.set_setting(&key, &value).map_err(e)
+    state.db.set_setting(&key, &value).map_err(e)?;
+    // Keep the in-memory wake-word manager in sync with the persisted truth.
+    if key == "wake_word_enabled" {
+        let mut cfg = state.wake_word.config();
+        cfg.enabled = value == "1";
+        state.wake_word.set_config(cfg);
+    }
+    if key == "wake_word_model_path" {
+        state.wake_word.set_model_path(if value.is_empty() { None } else { Some(std::path::PathBuf::from(value)) });
+    }
+    Ok(())
 }
 #[tauri::command]
 pub fn get_theme(state: State<'_, AppState>) -> CmdResult<ThemePalette> {

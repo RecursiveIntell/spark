@@ -534,7 +534,7 @@ mod tests {
         assert!(!model_file_is_real(&stub), "legacy text-header stub must not arm the listener");
         let real = dir.path().join("real.rpw");
         let mut bytes = b"rpw1:hey_spark\n".to_vec();
-        bytes.extend(std::iter::repeat(0xAB_u8).take(40_000));
+        bytes.extend([0xAB_u8; 40_000]);
         std::fs::write(&real, bytes).unwrap();
         assert!(model_file_is_real(&real), "sample-embedding model must be accepted");
     }

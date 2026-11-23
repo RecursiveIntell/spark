@@ -6,7 +6,8 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Mutex;
 
-pub struct Db(pub Mutex<Connection>);
+#[derive(Clone)]
+pub struct Db(pub std::sync::Arc<Mutex<Connection>>);
 
 fn now() -> String {
     time::OffsetDateTime::now_utc()
@@ -39,14 +40,14 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
     }
-    Ok(Db(Mutex::new(conn)))
+    Ok(Db(std::sync::Arc::new(Mutex::new(conn))))
 }
 
 #[cfg(test)]
 pub fn open_memory() -> rusqlite::Result<Db> {
     let conn = Connection::open_in_memory()?;
     init(&conn)?;
-    Ok(Db(Mutex::new(conn)))
+    Ok(Db(std::sync::Arc::new(Mutex::new(conn))))
 }
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {

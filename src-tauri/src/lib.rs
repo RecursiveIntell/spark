@@ -59,7 +59,7 @@ pub fn run() -> Result<(), String> {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state = AppState {
-                db: db::open(&db_path).expect("reopen db for state"),
+                db: db_arc.as_ref().clone(),
                 cancels: Mutex::new(HashMap::new()),
                 recording: Mutex::new(None),
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),

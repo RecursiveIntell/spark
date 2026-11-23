@@ -249,7 +249,10 @@ mod tests {
         assert!(!wav.exists());
     }
 
+    /// Host-dependent: requires pw-record + voxtype on PATH.
+    /// Run explicitly with: cargo test --lib binaries_are_available_on_this_host -- --ignored --nocapture
     #[test]
+    #[ignore]
     fn binaries_are_available_on_this_host() {
         assert!(recorder_available());
         assert!(voxtype_available());

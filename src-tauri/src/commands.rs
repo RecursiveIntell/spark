@@ -437,6 +437,13 @@ pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult
 }
 
 // ---- dictation (STT via voxtype/parakeet on Vulkan) ----
+/// True while any dictation recording/transcription is active (manual mic or hotkey).
+/// Used by the wake-word listener to avoid starting a second pw-record on the same device.
+pub fn dictation_is_active(state: &AppState) -> bool {
+    state.recording.lock().map(|g| g.is_some()).unwrap_or(false)
+        || state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[tauri::command]
 pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     let recording = state.recording.lock().unwrap().is_some();

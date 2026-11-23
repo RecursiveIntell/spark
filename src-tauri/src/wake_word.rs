@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use tokio::time::interval;
 
@@ -139,7 +139,13 @@ impl WakeWordManager {
         }
         std::fs::create_dir_all(model_path.parent().unwrap_or_else(|| std::path::Path::new(".")))
             .map_err(|e| format!("Failed to create model directory: {}", e))?;
-        std::fs::write(model_path, format!("wakeword:{}:samples:{}", wake_word, sample_paths.len()))
+        // Real model: header + concatenated raw PCM samples, so the enrolled
+        // phrase has actual reference audio to match against.
+        let mut model_bytes = format!("rpw1:{}\n", wake_word.to_lowercase().replace(' ', "_")).into_bytes();
+        for p in &sample_paths {
+            model_bytes.extend_from_slice(&std::fs::read(p).map_err(|e| format!("read sample {}: {}", p.display(), e))?);
+        }
+        std::fs::write(model_path, &model_bytes)
             .map_err(|e| format!("Failed to write model file: {}", e))?;
         Ok(format!("Enrolled '{}' with {} samples to {}", wake_word, sample_paths.len(), model_path.display()))
     }
@@ -170,7 +176,10 @@ impl WakeWordManager {
                 return Err("Wake-word detection is disabled in settings".into());
             }
 
-            if !state.model_path.as_ref().map(|p| p.is_file()).unwrap_or(false) {
+            let model_ok = state.model_path.as_ref()
+                .map(|p| p.is_file() && model_file_is_real(p))
+                .unwrap_or(false);
+            if !model_ok {
                 return Err("No enrolled 'Hey Spark' model — click Enroll first".into());
             }
 
@@ -362,6 +371,15 @@ impl WakeWordManager {
                                 if trigger_frames >= config.min_trigger_frames {
                                     s.in_speech = true;
                                     s.state = WakeWordState::Recording;
+                                    // Never start wake-word dictation while the manual
+                                    // mic is recording — two pw-record processes would
+                                    // fight over the same device.
+                                    if let Some(st) = app.try_state::<crate::commands::AppState>() {
+                                        if crate::commands::dictation_is_active(&st) {
+                                            trigger_frames = 0;
+                                            continue;
+                                        }
+                                    }
                                     match stt_start() {
                                         Ok(rec) => {
                                             recording = Some(rec);
@@ -473,6 +491,15 @@ impl WakeWordManager {
     }
 }
 
+/// A real enrolled model embeds the reference samples; a stub writes only a
+/// text header. Refuse to arm the listener on a stub.
+fn model_file_is_real(p: &std::path::Path) -> bool {
+    match std::fs::read(p) {
+        Ok(bytes) => bytes.len() > 16_000 && !bytes.starts_with(b"wakeword:"),
+        Err(_) => false,
+    }
+}
+
 #[derive(serde::Serialize)]
 pub struct WakeWordStatus {
     pub enabled: bool,
@@ -497,6 +524,19 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.wake_word, "Hey Spark");
         assert_eq!(config.silence_timeout_secs, 2.0);
+    }
+
+    #[test]
+    fn stub_model_file_is_rejected_and_real_model_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub.rpw");
+        std::fs::write(&stub, "wakeword:hey_spark:samples:5").unwrap();
+        assert!(!model_file_is_real(&stub), "legacy text-header stub must not arm the listener");
+        let real = dir.path().join("real.rpw");
+        let mut bytes = b"rpw1:hey_spark\n".to_vec();
+        bytes.extend(std::iter::repeat(0xAB_u8).take(40_000));
+        std::fs::write(&real, bytes).unwrap();
+        assert!(model_file_is_real(&real), "sample-embedding model must be accepted");
     }
 
     #[test]

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import uuid
 
 MAX = 1024 * 1024
 
@@ -13,8 +14,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--no-show", action="store_true")
     parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("--request-id", type=uuid.UUID, help="reuse this UUID if retrying an uncertain capture")
     parser.add_argument("text", nargs="*")
     args = parser.parse_args()
+    request_id = str(args.request_id or uuid.uuid4())
     try:
         if args.text:
             text = " ".join(args.text)
@@ -27,7 +30,7 @@ def main():
             text = ""
         if not text.strip():
             raise ValueError("nothing to capture")
-        payload = (json.dumps({"text": text, "show": not args.no_show, "summarize": args.summarize}, ensure_ascii=False) + "\n").encode()
+        payload = (json.dumps({"request_id": request_id, "text": text, "show": not args.no_show, "summarize": args.summarize}, ensure_ascii=False) + "\n").encode()
         if len(payload) > MAX:
             raise ValueError("encoded capture exceeds 1 MiB")
         sock_path = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "spark/capture.sock"
@@ -42,10 +45,10 @@ def main():
                 receipt = json.loads(line)
         if receipt.get("ok") is not True or not receipt.get("idea_id"):
             raise ValueError(receipt.get("error", "capture rejected"))
-        print("captured → Spark Inbox (" + receipt["idea_id"] + ")")
+        print("captured → Spark Inbox (" + receipt["idea_id"] + "; request " + request_id + ")")
         return 0
     except (OSError, ValueError, UnicodeError) as exc:
-        print(f"spark-cli: {exc}", file=sys.stderr)
+        print(f"spark-cli: {exc}; request ID {request_id} (reuse on retry)", file=sys.stderr)
         return 1
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ const S = {
   dictationBusy: false,
   dictationSession: null as string | null,
   dictationTarget: null as string | null,
+  pendingDictation: new Map<string, Set<string>>(),
   recStart: 0,
   recTimer: 0 as unknown as ReturnType<typeof setInterval>,
   saveTimer: 0 as unknown as ReturnType<typeof setTimeout>,
@@ -502,6 +503,7 @@ async function flushSave(): Promise<void> {
     cluster_id: idea.cluster_id,
     pinned: idea.pinned,
     expected_updated_at: idea.updated_at,
+    dictation_sessions: [...(S.pendingDictation.get(idea.id) ?? [])],
   };
   idea.title = snapshot.title;
   idea.body = snapshot.body;
@@ -511,6 +513,9 @@ async function flushSave(): Promise<void> {
   let recoveredId: string | undefined;
   try {
     idea.updated_at = await write;
+    const pending = S.pendingDictation.get(idea.id);
+    for (const session of snapshot.dictation_sessions) pending?.delete(session);
+    if (pending?.size === 0) S.pendingDictation.delete(idea.id);
     const idx = S.ideas.findIndex((i) => i.id === snapshot.id);
     if (idx >= 0) {
       S.ideas[idx].title = snapshot.title;
@@ -569,7 +574,7 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
   try {
     fresh = await api.createIdea({
       cluster_id: orphan.cluster_id ?? S.activeCluster ?? "inbox",
-      title, body, tags: orphan.tags, source: "app",
+      title, body, tags: orphan.tags, source: "app", dictation_sessions: [...(S.pendingDictation.get(orphan.id) ?? [])],
     });
   } catch (err2) {
     setSaveState("dirty");
@@ -577,6 +582,7 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
     return null;
   }
 
+  S.pendingDictation.delete(orphan.id);
   const canAdopt = S.current?.id === orphan.id;
   if (canAdopt) {
     S.current = fresh;
@@ -714,10 +720,10 @@ function endStream() {
 // ---------------------------------------------------------------------------
 // dictation
 // ---------------------------------------------------------------------------
-async function appendDictation(text: string, target: string | null) {
+async function appendDictation(text: string, target: string | null, sessionId: string) {
   if (!text.trim()) return;
   if (!target || S.current?.id !== target) {
-    await api.createIdea({ cluster_id: "inbox", body: text, source: "dictation-recovery" });
+    await api.createIdea({ cluster_id: "inbox", body: text, source: "dictation-recovery", dictation_sessions: [sessionId] });
     await refreshClusters();
     await loadIdeas();
     toast("Dictation preserved in Inbox; original target unavailable.");
@@ -726,6 +732,9 @@ async function appendDictation(text: string, target: string | null) {
   const ta = $("#editor-body") as HTMLTextAreaElement;
   const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
   ta.value += sep + text;
+  const pending = S.pendingDictation.get(target) ?? new Set<string>();
+  pending.add(sessionId);
+  S.pendingDictation.set(target,pending);
   scheduleSave();
   await flushSave();
 }
@@ -741,7 +750,7 @@ async function toggleDictation() {
     $("#status-dictation").textContent = "transcribing on GPU…";
     try {
       const res = await api.stopDictation(S.dictationSession);
-      await appendDictation(res.text,S.dictationTarget);
+      await appendDictation(res.text,S.dictationTarget,res.session_id);
       if (!res.text) toast("no speech detected");
     } catch (err) {
       toast(`dictation failed: ${err}`, true);
@@ -1027,7 +1036,7 @@ async function renderSettings() {
   async function updateShortcutTriggers() {
     try {
       const bindings = await api.globalShortcutsStatus();
-      const map = Object.fromEntries(bindings.map(b => [b.action, b.trigger]));
+      const map = Object.fromEntries(bindings);
       const scEl = body.querySelector("#sc-trigger") as HTMLElement;
       const dhEl = body.querySelector("#dh-trigger") as HTMLElement;
       const dtEl = body.querySelector("#dt-trigger") as HTMLElement;
@@ -1195,6 +1204,7 @@ function buildCaptureLayout() {
 
   let captureSaving = false;
   let captureGeneration = 0;
+  const pendingCaptureDictation = new Set<string>();
   ta.addEventListener("input", () => { captureGeneration++; });
   async function saveCapture(andSummarize: boolean) {
     if (captureSaving) return;
@@ -1203,6 +1213,7 @@ function buildCaptureLayout() {
     if (capRecording || capTranscribing) { toast("Stop dictation before saving.", true); return; }
     captureSaving = true;
     const generation = captureGeneration;
+    const sessions = [...pendingCaptureDictation];
     const saveButtons = [$("#cap-save"), $("#cap-save-summarize")] as HTMLButtonElement[];
     saveButtons.forEach(button => button.disabled = true);
     try {
@@ -1213,13 +1224,14 @@ function buildCaptureLayout() {
           toast("Captured idea changed; preserving your text as a separate idea.");
           id = undefined;
         } else {
-          await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned, expected_updated_at: existing.updated_at });
+          await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned, expected_updated_at: existing.updated_at, dictation_sessions:sessions });
         }
       }
       if (!id) {
-        const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey" });
+        const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey", dictation_sessions:sessions });
         id = idea.id;
       }
+      for (const session of sessions) pendingCaptureDictation.delete(session);
       if (generation === captureGeneration) {
         ta.value = "";
         delete ta.dataset.ideaId;
@@ -1285,6 +1297,7 @@ function buildCaptureLayout() {
     if (result.text) {
       const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
       ta.value += sep + result.text;
+      pendingCaptureDictation.add(result.session_id);
       captureGeneration++;
       toast(`dictated ${result.duration_secs.toFixed(0)}s → ${result.text.length} chars`);
     } else toast("no speech detected");
@@ -1314,6 +1327,7 @@ function buildCaptureLayout() {
         if (res.text) {
           const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
           ta.value += sep + res.text;
+          pendingCaptureDictation.add(res.session_id);
           captureGeneration++;
         }
       } catch (err) { toast(`dictation failed: ${err}`, true); }
@@ -1437,7 +1451,7 @@ async function initMain() {
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
     $("#status-dictation").textContent = "";
     try {
-      await appendDictation(result.text,S.dictationTarget);
+      await appendDictation(result.text,S.dictationTarget,result.session_id);
       if (!result.text) toast("no speech detected");
     } catch (error) { toast("Dictation save failed: " + String(error),true); }
     finally { S.dictationBusy = false; S.dictationSession = null; S.dictationTarget = null; }

@@ -74,15 +74,19 @@ pub struct NewIdea {
     pub body: Option<String>,
     pub tags: Option<Vec<String>>,
     pub source: Option<String>,
+    #[serde(default)]
+    pub dictation_sessions: Vec<String>,
 }
 #[tauri::command]
-pub fn create_idea(state: State<'_, AppState>, input: NewIdea) -> CmdResult<Idea> {
-    state.db.create_idea(
+pub fn create_idea(state: State<'_, AppState>, window: tauri::WebviewWindow, input: NewIdea) -> CmdResult<Idea> {
+    state.db.create_idea_with_dictation(
         input.cluster_id.as_deref(),
         &input.title.unwrap_or_default(),
         &input.body.unwrap_or_default(),
         &input.tags.unwrap_or_default(),
         &input.source.unwrap_or_else(|| "app".into()),
+        window.label(),
+        &input.dictation_sessions,
     ).map_err(e)
 }
 #[derive(Deserialize)]
@@ -94,10 +98,12 @@ pub struct UpdateIdea {
     pub cluster_id: Option<String>,
     pub pinned: bool,
     pub expected_updated_at: String,
+    #[serde(default)]
+    pub dictation_sessions: Vec<String>,
 }
 #[tauri::command]
-pub fn update_idea(state: State<'_, AppState>, input: UpdateIdea) -> CmdResult<String> {
-    state.db.update_idea(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned, &input.expected_updated_at)
+pub fn update_idea(state: State<'_, AppState>, window: tauri::WebviewWindow, input: UpdateIdea) -> CmdResult<String> {
+    state.db.update_idea_with_dictation(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned, &input.expected_updated_at,window.label(),&input.dictation_sessions)
 }
 #[tauri::command]
 pub fn delete_idea(state: State<'_, AppState>, id: String) -> CmdResult<()> {
@@ -580,7 +586,10 @@ pub async fn stop_dictation_inner(state: &AppState, owner: &str, session_id: &st
     };
     let _transcribing = TranscribingGuard(&state.dictation_transcribing);
     match crate::stt::stop_and_transcribe(rec).await {
-        Ok((text, duration)) => Ok(serde_json::json!({"text": text, "duration_secs": duration, "session_id":session_id})),
+        Ok((text, duration)) => {
+            state.db.record_dictation(session_id,owner,&text,duration).map_err(e)?;
+            Ok(serde_json::json!({"text":text,"duration_secs":duration,"session_id":session_id}))
+        }
         Err(err) => Err(err.to_string()),
     }
 }

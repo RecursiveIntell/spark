@@ -68,7 +68,7 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > 1 { return Err(rusqlite::Error::InvalidQuery); }
+    if version > 2 { return Err(rusqlite::Error::InvalidQuery); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -149,6 +149,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     seed_defaults(conn)?;
     if version == 0 { migrate_v1(conn)?; }
+    if version < 2 { migrate_v2(conn)?; }
     Ok(())
 }
 
@@ -194,6 +195,30 @@ fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX idx_decision_idea ON decision_receipt(idea_id,created_at);
         INSERT INTO idea_fts(idea_fts) VALUES('rebuild');
         PRAGMA user_version=1;
+    ")?;
+    tx.commit()
+}
+
+fn migrate_v2(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(r"
+        CREATE TABLE capture_receipt (
+            request_id TEXT PRIMARY KEY,
+            input_hash TEXT NOT NULL,
+            idea_id TEXT REFERENCES idea(id) ON DELETE SET NULL,
+            committed_at TEXT NOT NULL
+        );
+        CREATE TABLE dictation_receipt (
+            session_id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            transcript TEXT NOT NULL,
+            duration_secs REAL NOT NULL,
+            created_at TEXT NOT NULL,
+            idea_id TEXT,
+            idea_revision TEXT,
+            FOREIGN KEY (idea_id,idea_revision) REFERENCES idea_revision(idea_id,revision) ON DELETE CASCADE
+        );
+        PRAGMA user_version=2;
     ")?;
     tx.commit()
 }
@@ -307,18 +332,77 @@ impl Db {
 
     // ---- ideas ----
     pub fn create_idea(&self, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str) -> rusqlite::Result<Idea> {
+        Self::write_idea(&self.conn(),cluster_id,title,body,tags,source)
+    }
+
+    fn write_idea(conn: &Connection, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str) -> rusqlite::Result<Idea> {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
-        let conn = self.conn();
         if let Some(cluster) = cluster_id {
             let valid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster WHERE id=?1 AND archived=0)", params![cluster], |r| r.get(0))?;
             if !valid { return Err(rusqlite::Error::InvalidParameterName("missing or archived cluster".into())); }
         }
         conn.execute(
             "INSERT INTO idea (id,cluster_id,title,body,tags,pinned,created_at,updated_at,source) VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7)",
-            params![id, cluster_id, title, body, tags_to_json(tags), t, source],
+            params![id,cluster_id,title,body,tags_to_json(tags),t,source],
         )?;
-        Ok(Idea { id, cluster_id: cluster_id.map(|s| s.into()), title: title.into(), body: body.into(), tags: tags.to_vec(), pinned: false, created_at: t.clone(), updated_at: t, source: source.into() })
+        Ok(Idea { id, cluster_id:cluster_id.map(str::to_owned), title:title.into(), body:body.into(), tags:tags.to_vec(), pinned:false, created_at:t.clone(), updated_at:t, source:source.into() })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_idea_with_dictation(&self, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str, owner: &str, sessions: &[String]) -> rusqlite::Result<Idea> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let idea = Self::write_idea(&tx,cluster_id,title,body,tags,source)?;
+        Self::consume_dictations(&tx,owner,sessions,&idea.id,&idea.updated_at)?;
+        tx.commit()?;
+        Ok(idea)
+    }
+
+    pub fn create_capture(&self, request_id: &str, input_hash: &str, body: &str) -> Result<(String,bool),String> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let existing: Option<(String,Option<String>)> = tx.query_row(
+            "SELECT input_hash,idea_id FROM capture_receipt WHERE request_id=?1",params![request_id],|r| Ok((r.get(0)?,r.get(1)?))
+        ).optional().map_err(|e| e.to_string())?;
+        if let Some((hash,idea_id)) = existing {
+            if hash != input_hash { return Err("capture request id reused with different content".into()); }
+            return idea_id.map(|id| (id,false)).ok_or("capture was previously committed but later deleted".into());
+        }
+        let idea = Self::write_idea(&tx,Some("inbox"),"",body,&[],"cli").map_err(|e| e.to_string())?;
+        tx.execute("INSERT INTO capture_receipt VALUES(?1,?2,?3,?4)",params![request_id,input_hash,idea.id,now()]).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((idea.id,true))
+    }
+
+    pub fn record_dictation(&self, session_id: &str, owner: &str, text: &str, duration: f64) -> rusqlite::Result<()> {
+        if text.trim().is_empty() { return Ok(()); }
+        self.conn().execute("INSERT INTO dictation_receipt(session_id,owner,transcript,duration_secs,created_at) VALUES(?1,?2,?3,?4,?5)",params![session_id,owner,text,duration,now()])?;
+        Ok(())
+    }
+
+    fn consume_dictations(conn: &Connection, owner: &str, sessions: &[String], idea_id: &str, revision: &str) -> rusqlite::Result<()> {
+        for session in sessions {
+            let changed = conn.execute("UPDATE dictation_receipt SET idea_id=?1,idea_revision=?2 WHERE session_id=?3 AND owner=?4 AND idea_id IS NULL",params![idea_id,revision,session,owner])?;
+            if changed != 1 { return Err(rusqlite::Error::InvalidParameterName("unknown, foreign, or already consumed dictation session".into())); }
+        }
+        Ok(())
+    }
+
+    pub fn recover_pending_dictations(&self) -> rusqlite::Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let pending: Vec<(String,String,String)> = {
+            let mut stmt = tx.prepare("SELECT session_id,owner,transcript FROM dictation_receipt WHERE idea_id IS NULL ORDER BY created_at")?;
+            let rows = stmt.query_map([],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (session,owner,text) in &pending {
+            let idea = Self::write_idea(&tx,Some("inbox"),"Recovered dictation",text,&[],"dictation-recovery")?;
+            Self::consume_dictations(&tx,owner,std::slice::from_ref(session),&idea.id,&idea.updated_at)?;
+        }
+        tx.commit()?;
+        Ok(pending.len())
     }
 
     pub fn get_idea(&self, id: &str) -> rusqlite::Result<Option<Idea>> {
@@ -330,9 +414,15 @@ impl Db {
         ).optional()
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_idea(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str) -> Result<String, String> {
-        let conn = self.conn();
+        self.update_idea_with_dictation(id,title,body,tags,cluster_id,pinned,expected_updated_at,"main",&[])
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_idea_with_dictation(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str, owner: &str, sessions: &[String]) -> Result<String, String> {
+        let mut guard = self.conn();
+        let conn = guard.transaction().map_err(|e| e.to_string())?;
         let previous: Option<(String, Option<String>)> = conn.query_row(
             "SELECT updated_at, cluster_id FROM idea WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))
         ).optional().map_err(|e| e.to_string())?;
@@ -352,6 +442,8 @@ impl Db {
             params![title, body, tags_to_json(tags), cluster_id, pinned as i64, updated, id, expected_updated_at],
         ).map_err(|e| e.to_string())?;
         if changed != 1 { return Err("idea revision conflict; reload or preserve your draft".into()); }
+        Self::consume_dictations(&conn,owner,sessions,id,&updated).map_err(|e| e.to_string())?;
+        conn.commit().map_err(|e| e.to_string())?;
         Ok(updated)
     }
 
@@ -756,6 +848,33 @@ mod tests {
         receipt.input_revision = idea.updated_at;
         db.insert_summary_receipt(&summary,&receipt).unwrap();
         assert_eq!(db.get_summary_receipt(&summary.id).unwrap().unwrap().input_revision,receipt.input_revision);
+    }
+
+    #[test]
+    fn capture_retries_are_idempotent() {
+        let db = open_memory().unwrap();
+        let (id,created) = db.create_capture("request","hash","note").unwrap();
+        assert!(created);
+        assert_eq!(db.create_capture("request","hash","note").unwrap(),(id.clone(),false));
+        assert!(db.create_capture("request","different","note").is_err());
+        assert_eq!(db.count_ideas().unwrap(),1);
+        db.delete_idea(&id).unwrap();
+        assert!(db.create_capture("request","hash","note").is_err());
+    }
+
+    #[test]
+    fn dictation_consumption_is_atomic_and_recovery_idempotent() {
+        let db = open_memory().unwrap();
+        db.record_dictation("one","main","speech",1.0).unwrap();
+        let idea = db.create_idea(Some("inbox"),"note","original",&[],"app").unwrap();
+        assert!(db.update_idea_with_dictation(&idea.id,"note","speech",&[],Some("inbox"),false,&idea.updated_at,"capture",&["one".into()]).is_err());
+        assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body,"original");
+        db.update_idea_with_dictation(&idea.id,"note","speech",&[],Some("inbox"),false,&idea.updated_at,"main",&["one".into()]).unwrap();
+        assert_eq!(db.recover_pending_dictations().unwrap(),0);
+        db.record_dictation("two","capture","unclaimed",1.0).unwrap();
+        assert_eq!(db.recover_pending_dictations().unwrap(),1);
+        assert_eq!(db.recover_pending_dictations().unwrap(),0);
+        assert_eq!(db.count_ideas().unwrap(),2);
     }
 
     #[test]

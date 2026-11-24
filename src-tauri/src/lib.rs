@@ -84,6 +84,8 @@ pub fn run() -> Result<(), String> {
                 state.wake_word.set_config(cfg);
                 state.wake_word.set_model_path(model);
             }
+            let recovered = db_arc.recover_pending_dictations().map_err(|e| format!("dictation recovery: {e}"))?;
+            if recovered > 0 { log::info!("Recovered {recovered} pending dictation sessions into Inbox"); }
             app.manage(state);
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());

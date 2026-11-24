@@ -16,6 +16,7 @@ pub fn socket_path() -> std::io::Result<PathBuf> {
 }
 #[derive(Debug, serde::Deserialize)]
 struct CaptureMsg {
+    #[serde(default)] request_id: Option<String>,
     #[serde(default)] text: String,
     #[serde(default = "yes")] show: bool,
     #[serde(default)] summarize: bool,
@@ -31,7 +32,7 @@ fn connect() -> std::io::Result<UnixStream> {
 }
 pub fn send_capture(text: &str, show: bool, summarize: bool) -> std::io::Result<()> {
     let mut stream = connect()?;
-    writeln!(stream, "{}", serde_json::json!({"text": text, "show": show, "summarize": summarize}))?;
+    writeln!(stream, "{}", serde_json::json!({"request_id": uuid::Uuid::new_v4().to_string(),"text": text, "show": show, "summarize": summarize}))?;
     stream.flush()?;
     let mut reply = String::new();
     BufReader::new(stream).take(4096).read_line(&mut reply)?;
@@ -117,13 +118,22 @@ fn handle(mut stream: UnixStream, app: &AppHandle, db: &Db) {
         reply(&mut stream, serde_json::json!({"ok":false,"error":"empty capture"}));
         return;
     }
-    match db.create_idea(Some("inbox"), "", &msg.text, &[], "cli") {
-        Ok(idea) => {
-            reply(&mut stream, serde_json::json!({"ok":true,"idea_id":idea.id}));
-            let _ = app.emit("spark://captured", serde_json::json!({"idea_id": idea.id, "summarize": msg.summarize, "show":msg.show}));
-            if msg.show { show_capture_window(app); }
+    let request_id = msg.request_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if uuid::Uuid::parse_str(&request_id).is_err() {
+        reply(&mut stream,serde_json::json!({"ok":false,"error":"invalid request id"}));
+        return;
+    }
+    use sha2::{Digest,Sha256};
+    let input_hash = hex::encode(Sha256::digest(msg.text.as_bytes()));
+    match db.create_capture(&request_id,&input_hash,&msg.text) {
+        Ok((idea_id,created)) => {
+            reply(&mut stream,serde_json::json!({"ok":true,"idea_id":idea_id,"request_id":request_id,"duplicate":!created}));
+            if created {
+                let _ = app.emit("spark://captured",serde_json::json!({"idea_id":idea_id,"summarize":msg.summarize,"show":msg.show}));
+                if msg.show { show_capture_window(app); }
+            }
         }
-        Err(err) => { reply(&mut stream, serde_json::json!({"ok":false,"error":err.to_string()})); }
+        Err(err) => reply(&mut stream,serde_json::json!({"ok":false,"error":err})),
     }
 }
 #[cfg(test)]

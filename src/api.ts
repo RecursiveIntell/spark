@@ -30,9 +30,7 @@ export interface Settings {
   wake_word_enabled: boolean; wake_word_model_path: string | null;
 }
 
-export interface ShortcutBinding {
-  action: string; trigger: string;
-}
+export type ShortcutBinding = [action: string, trigger: string];
 
 export interface ModelInfo { id: string; label: string; }
 export interface SearchResult { idea: IdeaListItem; snippet: string; }
@@ -75,9 +73,9 @@ export const api = {
   listIdeas: (clusterId: string | null, limit = 200) =>
     invoke<IdeaListItem[]>("list_ideas", { clusterId, limit }),
   getIdea: (id: string) => invoke<Idea | null>("get_idea", { id }),
-  createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string }) =>
+  createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string; dictation_sessions?: string[] }) =>
     invoke<Idea>("create_idea", { input }),
-  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string }) =>
+  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string; dictation_sessions?: string[] }) =>
     invoke<string>("update_idea", { input }),
   deleteIdea: (id: string) => invoke<void>("delete_idea", { id }),
   search: (query: string, limit = 30) => invoke<SearchResult[]>("search", { query, limit }),

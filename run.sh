@@ -32,9 +32,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 ensure_deps() {
-  if [[ ! -d node_modules ]]; then
+  if [[ ! -d node_modules || ! -f node_modules/.spark-lock-hash || "$(cat node_modules/.spark-lock-hash)" != "$(sha256sum package-lock.json)" ]]; then
     echo "spark: installing npm dependencies..."
     npm ci
+    sha256sum package-lock.json > node_modules/.spark-lock-hash
   fi
 }
 
@@ -43,7 +44,7 @@ build_release() {
   echo "spark: building frontend..."
   npm run build
   echo "spark: building release binary..."
-  ( cd src-tauri && RUSTUP_TOOLCHAIN=stable "$CARGO" build --release )
+  ( cd src-tauri && RUSTUP_TOOLCHAIN=stable "$CARGO" build --locked --release )
 }
 
 # True when the release binary is missing or older than any build input.

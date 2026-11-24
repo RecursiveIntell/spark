@@ -1,0 +1,48 @@
+name: Spark validation
+on:
+  pull_request:
+  push:
+    branches: [main, 'repair/**']
+permissions:
+  contents: read
+concurrency:
+  group: spark-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libxdo-dev patchelf
+      - name: Rust toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+          rustc --version --verbose
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked --all-targets
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets
+      - name: Release build
+        working-directory: src-tauri
+        run: cargo build --locked --release
+      - name: Artifact identity
+        run: |
+          git rev-parse HEAD
+          sha256sum src-tauri/target/release/spark
+      - name: Dependency audit
+        run: npm audit --audit-level=high

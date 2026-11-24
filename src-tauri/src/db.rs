@@ -23,8 +23,24 @@ fn tags_from_json(s: &str) -> Vec<String> {
 }
 
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
+    let io_error = |err: std::io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(err));
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).map_err(io_error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if std::fs::symlink_metadata(parent).map_err(io_error)?.file_type().is_symlink() {
+                return Err(io_error(std::io::Error::other("database directory must not be a symlink")));
+            }
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(path).map_err(io_error)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(io_error)?;
     }
     let conn = Connection::open(path)?;
     init(&conn)?;
@@ -52,7 +68,8 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(
         r"
@@ -281,6 +298,7 @@ impl Db {
     }
 
     pub fn list_ideas(&self, cluster_id: Option<&str>, limit: i64) -> rusqlite::Result<Vec<IdeaListItem>> {
+        let limit = limit.clamp(1, 500);
         let conn = self.conn();
         let base = "SELECT i.id,i.cluster_id,i.title,i.body,i.tags,i.pinned,i.updated_at,
                         (SELECT COUNT(*) FROM summary s WHERE s.idea_id=i.id) AS sc
@@ -316,6 +334,7 @@ impl Db {
     }
 
     pub fn search(&self, query: &str, limit: i64) -> rusqlite::Result<Vec<SearchResult>> {
+        let limit = limit.clamp(1, 100);
         let conn = self.conn();
         // Sanitize into an FTS5 prefix query; quote each token to avoid syntax errors.
         let fts_q: String = query
@@ -401,9 +420,17 @@ impl Db {
         conn.execute(
             "INSERT INTO provider (id,kind,name,base_url,api_key,default_model,enabled) VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,base_url=excluded.base_url,
-               api_key=COALESCE(excluded.api_key, provider.api_key), default_model=excluded.default_model, enabled=excluded.enabled",
+               api_key=CASE WHEN excluded.base_url=provider.base_url AND excluded.kind=provider.kind THEN COALESCE(excluded.api_key, provider.api_key) ELSE excluded.api_key END, default_model=excluded.default_model, enabled=excluded.enabled",
             params![p.id, p.kind, p.name, p.base_url, p.api_key, p.default_model, p.enabled as i64],
         )?;
+        Ok(())
+    }
+
+    pub fn clear_provider_key(&self, id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        if conn.execute("UPDATE provider SET api_key=NULL WHERE id=?1", params![id])? == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
     }
 

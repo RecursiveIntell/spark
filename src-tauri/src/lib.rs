@@ -36,7 +36,7 @@ pub fn run() -> Result<(), String> {
     unsafe { std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1") };
     let start_with_capture = std::env::args().any(|a| a == "--capture");
     let db_path = dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .ok_or("user data directory unavailable")?
         .join("spark")
         .join("spark.db");
     let database = db::open(&db_path).map_err(|e| format!("failed to open spark database: {}", e))?;
@@ -76,7 +76,10 @@ pub fn run() -> Result<(), String> {
             // Restore persisted wake-word config into the manager.
             {
                 let s = db_arc.get_settings().map_err(|e| format!("settings: {e}"))?;
-                let cfg = crate::wake_word::WakeWordConfig { enabled: s.wake_word_enabled, ..Default::default() };
+                let cfg = crate::wake_word::WakeWordConfig::default();
+                if s.wake_word_enabled {
+                    db_arc.set_setting("wake_word_enabled", "0").map_err(|e| format!("settings: {e}"))?;
+                }
                 let model = s.wake_word_model_path.map(std::path::PathBuf::from);
                 state.wake_word.set_config(cfg);
                 state.wake_word.set_model_path(model);
@@ -151,6 +154,7 @@ pub fn run() -> Result<(), String> {
             commands::list_providers,
             commands::upsert_provider,
             commands::delete_provider,
+            commands::clear_provider_key,
             commands::list_models,
             commands::get_settings,
             commands::set_setting,

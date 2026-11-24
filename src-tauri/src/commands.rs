@@ -130,6 +130,9 @@ pub fn list_providers(state: State<'_, AppState>) -> CmdResult<Vec<ProviderView>
 /// mistyped/pasted URL cannot silently exfiltrate the key (F-12).
 fn validate_base_url(url: &str) -> CmdResult<()> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "invalid base URL".to_string())?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || parsed.host_str().is_none() {
+        return Err("provider base URL must have a host and no credentials, query, or fragment".into());
+    }
     let host = parsed.host_str().unwrap_or("");
     let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
     match parsed.scheme() {
@@ -153,12 +156,13 @@ pub struct ProviderInput {
 #[tauri::command]
 pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdResult<ProviderView> {
     validate_base_url(&input.base_url)?;
+    if !matches!(input.kind.as_str(), "ollama" | "openai_compat") { return Err("unsupported provider kind".into()); }
     let id = input.id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let p = Provider {
         id: id.clone(),
         kind: input.kind,
         name: input.name,
-        base_url: input.base_url,
+        base_url: input.base_url.trim().trim_end_matches('/').to_string(),
         api_key: input.api_key.filter(|k| !k.is_empty()),
         default_model: input.default_model.unwrap_or_default(),
         enabled: input.enabled.unwrap_or(true),
@@ -167,12 +171,17 @@ pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdR
     Ok(state.db.get_provider(&id).map_err(e)?.map(ProviderView::from).ok_or("provider not found after upsert")?)
 }
 #[tauri::command]
+pub fn clear_provider_key(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.db.clear_provider_key(&id).map_err(e)
+}
+#[tauri::command]
 pub fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.db.delete_provider(&id).map_err(e)
 }
 #[tauri::command]
 pub async fn list_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<ModelInfo>> {
     let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+    validate_base_url(&p.base_url)?;
     llm::list_models(&p).await.map_err(e)
 }
 #[tauri::command]
@@ -181,15 +190,31 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
+    match key.as_str() {
+        "active_provider_id" => {
+            let provider = state.db.get_provider(&value).map_err(e)?.ok_or("provider not found")?;
+            if !provider.enabled { return Err("provider disabled".into()); }
+        }
+        "active_cluster_id" if !value.is_empty() => {
+            if !state.db.list_clusters().map_err(e)?.iter().any(|cluster| cluster.id == value) {
+                return Err("cluster is missing or archived".into());
+            }
+        }
+        "summarize_mode_default" if !prompts::is_valid_mode(&value) => return Err("invalid summarize mode".into()),
+        "follow_omarchy_theme" | "wake_word_enabled" if !matches!(value.as_str(), "0" | "1") => return Err("invalid boolean setting".into()),
+        "dictation_hotkey_mode" if !matches!(value.as_str(), "hold" | "toggle") => return Err("invalid hotkey mode".into()),
+        "active_cluster_id" | "summarize_mode_default" | "follow_omarchy_theme" | "wake_word_enabled" | "dictation_hotkey_mode" | "active_model" => {}
+        _ => return Err("unknown or restricted setting".into()),
+    }
+    if value.len() > 4096 { return Err("setting exceeds size limit".into()); }
+    if key == "wake_word_enabled" && value == "1" { return Err("wake-word activation unavailable: phrase recognition is not implemented".into()); }
     state.db.set_setting(&key, &value).map_err(e)?;
     // Keep the in-memory wake-word manager in sync with the persisted truth.
     if key == "wake_word_enabled" {
         let mut cfg = state.wake_word.config();
         cfg.enabled = value == "1";
         state.wake_word.set_config(cfg);
-    }
-    if key == "wake_word_model_path" {
-        state.wake_word.set_model_path(if value.is_empty() { None } else { Some(std::path::PathBuf::from(value)) });
+        state.wake_word.stop()?;
     }
     Ok(())
 }
@@ -203,13 +228,15 @@ pub fn get_theme(state: State<'_, AppState>) -> CmdResult<ThemePalette> {
 #[tauri::command]
 pub async fn test_provider(state: State<'_, AppState>, provider_id: String, model: Option<String>) -> CmdResult<String> {
     let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+    validate_base_url(&p.base_url)?;
     let model = model.filter(|m| !m.is_empty())
         .or_else(|| if p.default_model.is_empty() { None } else { Some(p.default_model.clone()) })
         .ok_or("no model to test")?;
     let req = ChatRequest { system: "You are terse.".into(), user: "Reply with exactly: OK".into(), model, temperature: 0.0 };
     let start = std::time::Instant::now();
     let out = llm::chat(&p, &req, |_| {}, || false).await.map_err(e)?;
-    Ok(format!("ok in {}ms — {:?}", start.elapsed().as_millis(), out.content.trim()))
+    if out.truncated || out.content.trim() != "OK" { return Err("provider did not return a complete OK response".into()); }
+    Ok(format!("ok in {}ms", start.elapsed().as_millis()))
 }
 
 // ---- summarize (streaming) ----
@@ -232,29 +259,37 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         return Err(format!("unknown mode: {}", input.mode));
     }
     let settings = state.db.get_settings().map_err(e)?;
-    let provider_id = input.provider_id.unwrap_or(settings.active_provider_id);
+    let provider_id = input.provider_id.unwrap_or_else(|| settings.active_provider_id.clone());
     let provider = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+    validate_base_url(&provider.base_url)?;
+    if !provider.enabled { return Err("provider disabled".into()); }
 
     // Resolve the text to summarize.
     let idea = state.db.get_idea(&input.idea_id).map_err(e)?.ok_or("idea not found")?;
     let text = input.text.unwrap_or_else(|| {
         if idea.title.is_empty() { idea.body.clone() } else { format!("{}\n\n{}", idea.title, idea.body) }
     });
+    if text.len() > 1024 * 1024 { return Err("summary input exceeds 1 MiB".into()); }
     if text.trim().is_empty() {
         return Err("nothing to summarize — the buffer is empty".into());
     }
 
     // Resolve model: explicit > provider default > settings active > first available.
     let mut model = input.model.filter(|m| !m.is_empty())
-        .or_else(|| if provider.default_model.is_empty() { None } else { Some(provider.default_model.clone()) })
-        .or_else(|| if settings.active_model.is_empty() { None } else { Some(settings.active_model.clone()) });
+        .or_else(|| if provider_id == settings.active_provider_id && !settings.active_model.is_empty() { Some(settings.active_model.clone()) } else { None })
+        .or_else(|| if provider.default_model.is_empty() { None } else { Some(provider.default_model.clone()) });
 
     // Register the cancel flag BEFORE any await so an early Stop still works.
     let run_id = input.run_id
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    state.cancels.lock().map(|mut m| m.insert(run_id.clone(), cancel_flag.clone())).ok();
+    {
+        let mut runs = state.cancels.lock().map_err(e)?;
+        if runs.contains_key(&run_id) { return Err("duplicate run id".into()); }
+        if runs.len() >= 4 { return Err("too many active inference runs".into()); }
+        runs.insert(run_id.clone(), cancel_flag.clone());
+    }
 
     if model.is_none() {
         let list_future = llm::list_models(&provider);
@@ -318,7 +353,11 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
                     .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
                 status: if out.truncated { "truncated".into() } else { "ok".into() },
             };
-            state.db.insert_summary(&summary).map_err(e)?;
+            if let Err(err) = state.db.insert_summary(&summary) {
+                let message = err.to_string();
+                let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: message.clone() });
+                return Err(message);
+            }
             let _ = app.emit("spark://done", StreamDone { run_id: run_id.clone(), summary });
             Ok(run_id)
         }
@@ -403,10 +442,21 @@ fn write_unique_export(dir: &std::path::Path, slug: &str, date: &str, short_id: 
     let mut path = dir.join(format!("{slug}-{date}-{short_id}.md"));
     let mut n = 1u32;
     loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(mut file) => {
                 use std::io::Write;
                 if let Err(err) = file.write_all(md.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err.to_string());
+                }
+                if let Err(err) = file.sync_all() {
                     let _ = std::fs::remove_file(&path);
                     return Err(err.to_string());
                 }
@@ -600,6 +650,7 @@ pub async fn wake_word_set_config(
     app: AppHandle,
     config: crate::wake_word::WakeWordConfig,
 ) -> CmdResult<String> {
+    if config.enabled { return Err("wake-word activation unavailable: phrase recognition is not implemented".into()); }
     let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
     state.wake_word.set_config(config.clone());
     state.db.set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" }).map_err(e)?;
@@ -618,11 +669,8 @@ pub fn wake_word_enroll(
     wake_word: String,
     sample_paths: Vec<String>,
 ) -> CmdResult<String> {
-    crate::wake_word::WakeWordManager::enroll_from_files(
-        &std::path::PathBuf::from(model_path),
-        &wake_word,
-        sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
-    )
+    let _ = (model_path, wake_word, sample_paths);
+    Err("wake-word enrollment unavailable until phrase recognition is implemented".into())
 }
 
 /// Record `count` samples of the wake phrase and write the model file.
@@ -632,10 +680,8 @@ pub async fn wake_word_enroll_record(
     count: usize,
     wake_word: String,
 ) -> CmdResult<String> {
-    let (path, msg) = crate::wake_word::WakeWordManager::enroll_record(count, &wake_word).await?;
-    state.wake_word.set_model_path(Some(path.clone()));
-    state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;
-    Ok(msg)
+    let _ = (state, count, wake_word);
+    Err("wake-word enrollment unavailable until phrase recognition is implemented".into())
 }
 
 #[cfg(test)]

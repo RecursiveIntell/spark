@@ -76,10 +76,12 @@ pub struct NewIdea {
     pub source: Option<String>,
     #[serde(default)]
     pub dictation_sessions: Vec<String>,
+    pub draft: Option<DraftAck>,
 }
 #[tauri::command]
 pub fn create_idea(state: State<'_, AppState>, window: tauri::WebviewWindow, input: NewIdea) -> CmdResult<Idea> {
-    state.db.create_idea_with_dictation(
+    if let Some(ack)=&input.draft { validate_draft_ack(ack)?; }
+    state.db.create_idea_with_draft(
         input.cluster_id.as_deref(),
         &input.title.unwrap_or_default(),
         &input.body.unwrap_or_default(),
@@ -87,6 +89,7 @@ pub fn create_idea(state: State<'_, AppState>, window: tauri::WebviewWindow, inp
         &input.source.unwrap_or_else(|| "app".into()),
         window.label(),
         &input.dictation_sessions,
+        input.draft.as_ref(),
     ).map_err(e)
 }
 #[derive(Deserialize)]
@@ -100,11 +103,28 @@ pub struct UpdateIdea {
     pub expected_updated_at: String,
     #[serde(default)]
     pub dictation_sessions: Vec<String>,
+    pub draft: Option<DraftAck>,
 }
 #[tauri::command]
 pub fn update_idea(state: State<'_, AppState>, window: tauri::WebviewWindow, input: UpdateIdea) -> CmdResult<String> {
-    state.db.update_idea_with_dictation(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned, &input.expected_updated_at,window.label(),&input.dictation_sessions)
+    if let Some(ack)=&input.draft { validate_draft_ack(ack)?; }
+    state.db.update_idea_with_draft(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned, &input.expected_updated_at,window.label(),&input.dictation_sessions,input.draft.as_ref())
 }
+fn validate_draft_ack(ack:&DraftAck) -> CmdResult<()> {
+    if uuid::Uuid::parse_str(&ack.id).is_err() || ack.generation<0 || ack.generation>9_007_199_254_740_991 {
+        Err("invalid draft generation".into())
+    } else { Ok(()) }
+}
+
+#[tauri::command]
+pub fn stage_draft(state: State<'_,AppState>,window:tauri::WebviewWindow,ack:DraftAck,payload:DraftPayload) -> CmdResult<()> {
+    validate_draft_ack(&ack)?;
+    if payload.title.len()>65536 || payload.body.len()>8*1024*1024 || payload.tags.len()>100 || payload.tags.iter().any(|t|t.len()>4096) || payload.dictation_sessions.len()>100 {
+        return Err("draft exceeds size limits".into());
+    }
+    state.db.stage_draft(window.label(),&ack,&payload).map_err(e)
+}
+
 #[tauri::command]
 pub fn delete_idea(state: State<'_, AppState>, id: String, expected_revision: String) -> CmdResult<()> {
     state.db.trash_idea(&id,&expected_revision).map_err(|err| match err {

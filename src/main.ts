@@ -34,6 +34,7 @@ const S = {
   saveTimer: 0 as unknown as ReturnType<typeof setTimeout>,
   dirty: false,
   editGen: 0,
+  draftId: crypto.randomUUID(),
   saveInFlight: null as Promise<string> | null,
   ideaCount: 0,
 };
@@ -117,6 +118,7 @@ function buildMainLayout() {
           <span class="rec-timer" id="rec-timer"></span>
           <button class="ghost icon" id="btn-pin" title="Pin idea">📌</button>
           <button class="ghost icon" id="btn-delete" title="Delete idea">🗑</button>
+          <button class="ghost" id="btn-save-copy" title="Preserve unsaved text as a new idea">Save copy</button>
           <span class="save-state" id="save-state"></span>
         </div>
         <div class="triage-result" id="triage-result" role="status" aria-live="polite" hidden></div>
@@ -396,6 +398,12 @@ function scheduleSave() {
   S.dirty = true;
   S.editGen++; // F-02: any edit during an in-flight save must survive
   setSaveState("dirty");
+  const idea=S.current;
+  void api.stageDraft({id:S.draftId,generation:S.editGen},{
+    idea_id:idea.id,title:($("#editor-title") as HTMLInputElement).value,
+    body:($("#editor-body") as HTMLTextAreaElement).value,tags:[...idea.tags],
+    dictation_sessions:[...(S.pendingDictation.get(idea.id) ?? [])],
+  }).catch(err=>toast("Draft staging failed; keep Spark open until saved: "+String(err),true));
   clearTimeout(S.saveTimer);
   S.saveTimer = setTimeout(() => void flushSave(), 300);
 }
@@ -505,6 +513,7 @@ async function flushSave(): Promise<void> {
     pinned: idea.pinned,
     expected_updated_at: idea.updated_at,
     dictation_sessions: [...(S.pendingDictation.get(idea.id) ?? [])],
+    draft: {id:S.draftId,generation:gen},
   };
   idea.title = snapshot.title;
   idea.body = snapshot.body;
@@ -574,8 +583,9 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
   let fresh: Idea;
   try {
     fresh = await api.createIdea({
-      cluster_id: orphan.cluster_id ?? S.activeCluster ?? "inbox",
-      title, body, tags: orphan.tags, source: "app", dictation_sessions: [...(S.pendingDictation.get(orphan.id) ?? [])],
+      cluster_id: "inbox",
+      title, body, tags: orphan.tags, source: "draft-recovery:"+orphan.id, dictation_sessions: [...(S.pendingDictation.get(orphan.id) ?? [])],
+      draft:{id:S.draftId,generation:editGen},
     });
   } catch (err2) {
     setSaveState("dirty");
@@ -601,9 +611,9 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
     toast(`idea recovered, but refreshing the list failed: ${err2}`, true);
   }
   if (canAdopt) {
-    toast("the previous idea no longer existed — your text was saved to a new idea");
+    toast("Your draft was preserved as a new Inbox idea.");
   } else {
-    toast("the previous idea no longer existed — your text was saved separately; the current selection was left unchanged");
+    toast("Your draft was saved separately; current selection unchanged.");
   }
   return fresh;
 }
@@ -1196,12 +1206,20 @@ function buildCaptureLayout() {
 
   let captureSaving = false;
   let captureGeneration = 0;
+  const captureDraftId=crypto.randomUUID();
   const pendingCaptureDictation = new Set<string>();
-  ta.addEventListener("input", () => { captureGeneration++; });
+  function stageCapture() {
+    captureGeneration++;
+    void api.stageDraft({id:captureDraftId,generation:captureGeneration},{
+      idea_id:ta.dataset.ideaId ?? null,title:"",body:ta.value,tags:[],
+      dictation_sessions:[...pendingCaptureDictation],
+    }).catch(err=>toast("Capture draft staging failed: "+String(err),true));
+  }
+  ta.addEventListener("input",stageCapture);
   async function saveCapture(andSummarize: boolean) {
     if (captureSaving) return;
-    const text = ta.value.trim();
-    if (!text) { void api.hideCapture(); return; }
+    const text = ta.value;
+    if (!text.trim()) { void api.hideCapture(); return; }
     if (capRecording || capTranscribing) { toast("Stop dictation before saving.", true); return; }
     captureSaving = true;
     const generation = captureGeneration;
@@ -1216,11 +1234,11 @@ function buildCaptureLayout() {
           toast("Captured idea changed; preserving your text as a separate idea.");
           id = undefined;
         } else {
-          await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned, expected_updated_at: existing.updated_at, dictation_sessions:sessions });
+          await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned, expected_updated_at: existing.updated_at, dictation_sessions:sessions, draft:{id:captureDraftId,generation} });
         }
       }
       if (!id) {
-        const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey", dictation_sessions:sessions });
+        const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey", dictation_sessions:sessions, draft:{id:captureDraftId,generation} });
         id = idea.id;
       }
       for (const session of sessions) pendingCaptureDictation.delete(session);
@@ -1290,7 +1308,7 @@ function buildCaptureLayout() {
       const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
       ta.value += sep + result.text;
       pendingCaptureDictation.add(result.session_id);
-      captureGeneration++;
+      stageCapture();
       toast(`dictated ${result.duration_secs.toFixed(0)}s → ${result.text.length} chars`);
     } else toast("no speech detected");
   });
@@ -1320,7 +1338,7 @@ function buildCaptureLayout() {
           const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
           ta.value += sep + res.text;
           pendingCaptureDictation.add(res.session_id);
-          captureGeneration++;
+          stageCapture();
         }
       } catch (err) { toast(`dictation failed: ${err}`, true); }
       capTranscribing = false;
@@ -1580,10 +1598,16 @@ async function initMain() {
   $("#btn-pin").addEventListener("click", async () => {
     if (!S.current) return;
     S.current.pinned = !S.current.pinned;
-    S.dirty = true;
-    S.editGen++;
+    scheduleSave();
     await flushSave();
     await loadIdeas();
+  });
+  $("#btn-save-copy").addEventListener("click", async () => {
+    if (!S.current || S.dictationBusy || S.streaming || S.deleting) return;
+    if (!confirm("Save the current text as a separate Inbox idea, preserving the original?")) return;
+    if (S.saveInFlight) { try { await S.saveInFlight; } catch { /* preserve failed draft */ } }
+    if (!S.current) return;
+    await recoverMissingIdea(S.current);
   });
   $("#btn-delete").addEventListener("click", async () => {
     if (!S.current || S.dictationBusy || S.streaming || S.deleting) return;

@@ -75,6 +75,8 @@ pub fn run() -> Result<(), String> {
             };
             // Never resume ambient listening automatically after restart.
             db_arc.set_setting("wake_word_enabled", "0").map_err(|e| format!("settings: {e}"))?;
+            let drafts=db_arc.recover_pending_drafts().map_err(|e|format!("draft recovery: {e}"))?;
+            if drafts>0 { eprintln!("Spark: recovered {drafts} pending drafts into Inbox"); }
             let recovered = db_arc.recover_pending_dictations().map_err(|e| format!("dictation recovery: {e}"))?;
             if recovered > 0 { log::info!("Recovered {recovered} pending dictation sessions into Inbox"); }
             app.manage(state);
@@ -126,6 +128,7 @@ pub fn run() -> Result<(), String> {
             commands::get_idea,
             commands::create_idea,
             commands::update_idea,
+            commands::stage_draft,
             commands::delete_idea,
             commands::list_trash,
             commands::restore_idea,

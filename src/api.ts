@@ -62,7 +62,11 @@ export interface TriageResult {
   abstained: boolean; escalation_failed: boolean;
 }
 
+export interface DraftAck { id:string; generation:number; }
+export interface DraftPayload { idea_id:string|null; title:string; body:string; tags:string[]; dictation_sessions:string[]; }
+
 export const api = {
+  stageDraft: (ack:DraftAck,payload:DraftPayload) => invoke<void>("stage_draft",{ack,payload}),
   listClusters: () => invoke<Cluster[]>("list_clusters"),
   createCluster: (name: string, color?: string, description?: string) =>
     invoke<Cluster>("create_cluster", { name, color, description }),
@@ -72,9 +76,9 @@ export const api = {
   listIdeas: (clusterId: string | null, limit = 200) =>
     invoke<IdeaListItem[]>("list_ideas", { clusterId, limit }),
   getIdea: (id: string) => invoke<Idea | null>("get_idea", { id }),
-  createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string; dictation_sessions?: string[] }) =>
+  createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string; dictation_sessions?: string[]; draft?: DraftAck }) =>
     invoke<Idea>("create_idea", { input }),
-  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string; dictation_sessions?: string[] }) =>
+  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string; dictation_sessions?: string[]; draft?: DraftAck }) =>
     invoke<string>("update_idea", { input }),
   deleteIdea: (id: string, expectedRevision: string) => invoke<void>("delete_idea", { id, expectedRevision }),
   listTrash: () => invoke<[string,string,string][]>("list_trash"),

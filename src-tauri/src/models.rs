@@ -26,6 +26,22 @@ pub struct Idea {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftAck {
+    pub id: String,
+    pub generation: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DraftPayload {
+    pub idea_id: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub dictation_sessions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdeaListItem {
     pub id: String,
     pub cluster_id: Option<String>,

@@ -45,7 +45,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
     }
     let conn = Connection::open(path)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if existing && version < 4 { backup_before_migration(&conn,path,version)?; }
+    if existing && version < 5 { backup_before_migration(&conn,path,version)?; }
     init(&conn)?;
     // Idea text and provider credentials are private local data. Keep the app's
     // data directory owner-only and the SQLite file unreadable by other users.
@@ -95,7 +95,7 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > 4 { return Err(rusqlite::Error::InvalidQuery); }
+    if version > 5 { return Err(rusqlite::Error::InvalidQuery); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -179,6 +179,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     if version < 2 { migrate_v2(conn)?; }
     if version < 3 { migrate_v3(conn)?; }
     if version < 4 { migrate_v4(conn)?; }
+    if version < 5 { migrate_v5(conn)?; }
     conn.pragma_update(None, "secure_delete", "ON")?;
     Ok(())
 }
@@ -274,6 +275,22 @@ fn migrate_v4(conn: &Connection) -> rusqlite::Result<()> {
             base_url TEXT NOT NULL
         );
         PRAGMA user_version=4;
+    ")?;
+    tx.commit()
+}
+
+fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
+    let tx=conn.unchecked_transaction()?;
+    tx.execute_batch(r"
+        CREATE TABLE editor_draft (
+            owner TEXT NOT NULL,
+            draft_id TEXT NOT NULL,
+            staged_seq INTEGER NOT NULL DEFAULT 0,
+            committed_seq INTEGER NOT NULL DEFAULT 0,
+            payload TEXT,
+            PRIMARY KEY(owner,draft_id)
+        );
+        PRAGMA user_version=5;
     ")?;
     tx.commit()
 }
@@ -413,12 +430,65 @@ impl Db {
 
     #[allow(clippy::too_many_arguments)]
     pub fn create_idea_with_dictation(&self, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str, owner: &str, sessions: &[String]) -> rusqlite::Result<Idea> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        let idea = Self::write_idea(&tx,cluster_id,title,body,tags,source)?;
+        self.create_idea_with_draft(cluster_id,title,body,tags,source,owner,sessions,None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_idea_with_draft(&self, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str, owner: &str, sessions: &[String], ack: Option<&DraftAck>) -> rusqlite::Result<Idea> {
+        let mut conn=self.conn();
+        let tx=conn.transaction()?;
+        let idea=Self::write_idea(&tx,cluster_id,title,body,tags,source)?;
         Self::consume_dictations(&tx,owner,sessions,&idea.id,&idea.updated_at)?;
+        if let Some(ack)=ack { Self::ack_draft(&tx,owner,ack)?; }
         tx.commit()?;
         Ok(idea)
+    }
+
+    pub fn stage_draft(&self, owner: &str, ack:&DraftAck, payload:&DraftPayload) -> rusqlite::Result<()> {
+        let json=serde_json::to_string(payload).map_err(|e|rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.conn().execute(
+            "INSERT INTO editor_draft(owner,draft_id,staged_seq,committed_seq,payload) VALUES(?1,?2,?3,0,?4)
+             ON CONFLICT(owner,draft_id) DO UPDATE SET staged_seq=excluded.staged_seq,payload=excluded.payload
+             WHERE excluded.staged_seq>MAX(editor_draft.staged_seq,editor_draft.committed_seq)",
+            params![owner,ack.id,ack.generation,json])?;
+        Ok(())
+    }
+
+    fn ack_draft(conn:&Connection,owner:&str,ack:&DraftAck) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO editor_draft(owner,draft_id,staged_seq,committed_seq,payload) VALUES(?1,?2,0,?3,NULL)
+             ON CONFLICT(owner,draft_id) DO UPDATE SET committed_seq=MAX(editor_draft.committed_seq,excluded.committed_seq),
+             payload=CASE WHEN editor_draft.staged_seq<=excluded.committed_seq THEN NULL ELSE editor_draft.payload END",
+            params![owner,ack.id,ack.generation])?;
+        Ok(())
+    }
+
+    pub fn recover_pending_drafts(&self) -> rusqlite::Result<usize> {
+        let mut conn=self.conn();
+        let tx=conn.transaction()?;
+        let pending:Vec<(String,String,i64,String)> = {
+            let mut stmt=tx.prepare("SELECT owner,draft_id,staged_seq,payload FROM editor_draft WHERE payload IS NOT NULL AND staged_seq>committed_seq")?;
+            let rows=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut recovered=0;
+        for (owner,id,generation,json) in pending {
+            let payload:DraftPayload=serde_json::from_str(&json).map_err(|err|rusqlite::Error::FromSqlConversionFailure(3,rusqlite::types::Type::Text,Box::new(err)))?;
+            if !payload.title.trim().is_empty() || !payload.body.trim().is_empty() {
+                let source=format!("draft-recovery:{}",payload.idea_id.as_deref().unwrap_or("new"));
+                let idea=Self::write_idea(&tx,Some("inbox"),&payload.title,&payload.body,&payload.tags,&source)?;
+                for session in &payload.dictation_sessions {
+                    tx.execute("UPDATE dictation_receipt SET idea_id=?1,idea_revision=?2 WHERE session_id=?3 AND owner=?4 AND idea_id IS NULL",params![idea.id,idea.updated_at,session,owner])?;
+                }
+                recovered+=1;
+            }
+            Self::ack_draft(&tx,&owner,&DraftAck{id,generation})?;
+        }
+        // No old frontend remains active at single-instance startup. Keep no
+        // redundant cleared draft rows; pending content was committed above.
+        tx.execute("DELETE FROM editor_draft WHERE payload IS NULL",[])?;
+        tx.commit()?;
+        Ok(recovered)
     }
 
     pub fn create_capture(&self, request_id: &str, input_hash: &str, body: &str) -> Result<(String,bool),String> {
@@ -484,8 +554,14 @@ impl Db {
     pub fn update_idea(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str) -> Result<String, String> {
         self.update_idea_with_dictation(id,title,body,tags,cluster_id,pinned,expected_updated_at,"main",&[])
     }
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_idea_with_dictation(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str, owner: &str, sessions: &[String]) -> Result<String, String> {
+        self.update_idea_with_draft(id,title,body,tags,cluster_id,pinned,expected_updated_at,owner,sessions,None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_idea_with_draft(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str, owner: &str, sessions: &[String], ack: Option<&DraftAck>) -> Result<String, String> {
         let mut guard = self.conn();
         let conn = guard.transaction().map_err(|e| e.to_string())?;
         let previous: Option<(String, Option<String>)> = conn.query_row(
@@ -514,6 +590,7 @@ impl Db {
         ).map_err(|e| e.to_string())?;
         if changed != 1 { return Err("idea revision conflict; reload or preserve your draft".into()); }
         Self::consume_dictations(&conn,owner,sessions,id,&updated).map_err(|e| e.to_string())?;
+        if let Some(ack)=ack { Self::ack_draft(&conn,owner,ack).map_err(|e|e.to_string())?; }
         conn.commit().map_err(|e| e.to_string())?;
         Ok(updated)
     }
@@ -947,6 +1024,33 @@ mod tests {
         db.delete_idea(&idea.id).unwrap();
         let res = db.update_idea(&idea.id, "t2", "b2", &[], Some("inbox"), false, &idea.updated_at);
         assert!(res.unwrap_err().contains("Trash"));
+    }
+
+    #[test]
+    fn draft_watermark_prevents_late_ipc_from_resurrecting_saved_text() {
+        let db=open_memory().unwrap();
+        let idea=db.create_idea(Some("inbox"),"t","old",&[],"app").unwrap();
+        let payload=DraftPayload{idea_id:Some(idea.id.clone()),title:"t".into(),body:"edited".into(),tags:vec![],dictation_sessions:vec![]};
+        let ack=DraftAck{id:"editor".into(),generation:1};
+        db.stage_draft("main",&ack,&payload).unwrap();
+        db.update_idea_with_draft(&idea.id,"t","edited",&[],Some("inbox"),false,&idea.updated_at,"main",&[],Some(&ack)).unwrap();
+        db.stage_draft("main",&ack,&payload).unwrap();
+        assert_eq!(db.recover_pending_drafts().unwrap(),0);
+    }
+
+    #[test]
+    fn newer_draft_survives_previous_save_and_recovers_once() {
+        let db=open_memory().unwrap();
+        let idea=db.create_idea(Some("inbox"),"t","old",&[],"app").unwrap();
+        let payload=DraftPayload{idea_id:Some(idea.id.clone()),title:"t".into(),body:"newer".into(),tags:vec![],dictation_sessions:vec![]};
+        let ack=DraftAck{id:"editor".into(),generation:1};
+        db.stage_draft("main",&DraftAck{id:"editor".into(),generation:2},&payload).unwrap();
+        db.update_idea_with_draft(&idea.id,"t","first",&[],Some("inbox"),false,&idea.updated_at,"main",&[],Some(&ack)).unwrap();
+        assert_eq!(db.recover_pending_drafts().unwrap(),1);
+        assert_eq!(db.recover_pending_drafts().unwrap(),0);
+        assert_eq!(db.count_ideas().unwrap(),2);
+        assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body,"first");
+        assert_eq!(db.search("newer",10).unwrap().len(),1);
     }
 
     #[test]

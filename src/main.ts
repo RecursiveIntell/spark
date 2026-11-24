@@ -2,7 +2,7 @@
 import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { onQuitRequested, onQuitCancelled } from "./api";
 
 // ---------------------------------------------------------------------------
 // state
@@ -24,6 +24,9 @@ const S = {
   ignoredRuns: new Set<string>(),
   streamText: "",
   recording: false,
+  dictationBusy: false,
+  dictationSession: null as string | null,
+  dictationTarget: null as string | null,
   recStart: 0,
   recTimer: 0 as unknown as ReturnType<typeof setInterval>,
   saveTimer: 0 as unknown as ReturnType<typeof setTimeout>,
@@ -347,19 +350,20 @@ async function loadIdeas() {
 
 let selectionGeneration = 0;
 async function openIdea(id: string) {
+  if (S.dictationBusy) { toast("Finish dictation before switching ideas.", true); return; }
   const generation = ++selectionGeneration;
   invalidateTriageResult();
   const editGeneration = S.editGen;
   await flushSave();
   if (S.dirty || generation !== selectionGeneration) return;
   const idea = await api.getIdea(id);
-  if (generation !== selectionGeneration || S.dirty || editGeneration !== S.editGen) return;
+  if (generation !== selectionGeneration || S.dirty || S.dictationBusy || editGeneration !== S.editGen) return;
   if (!idea) {
     toast("Idea no longer exists; current editor retained.", true);
     return;
   }
   const summaries = await api.listSummaries(idea.id);
-  if (generation !== selectionGeneration || S.dirty || editGeneration !== S.editGen) return;
+  if (generation !== selectionGeneration || S.dirty || S.dictationBusy || editGeneration !== S.editGen) return;
   S.current = idea;
   S.summaries = summaries;
   S.shownSummaryIdx = 0;
@@ -372,6 +376,7 @@ async function openIdea(id: string) {
 }
 
 async function newIdea() {
+  if (S.dictationBusy) { toast("Finish dictation before creating an idea.", true); return; }
   await flushSave();
   if (S.dirty) return;
   const idea = await api.createIdea({ cluster_id: S.activeCluster ?? "inbox", source: "app" });
@@ -709,8 +714,23 @@ function endStream() {
 // ---------------------------------------------------------------------------
 // dictation
 // ---------------------------------------------------------------------------
+async function appendDictation(text: string, target: string | null) {
+  if (!text.trim()) return;
+  if (!target || S.current?.id !== target) {
+    await api.createIdea({ cluster_id: "inbox", body: text, source: "dictation-recovery" });
+    await refreshClusters();
+    await loadIdeas();
+    toast("Dictation preserved in Inbox; original target unavailable.");
+    return;
+  }
+  const ta = $("#editor-body") as HTMLTextAreaElement;
+  const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
+  ta.value += sep + text;
+  scheduleSave();
+  await flushSave();
+}
 async function toggleDictation() {
-  if (S.recording) {
+  if (S.recording && S.dictationSession) {
     S.recording = false;
     clearInterval(S.recTimer);
     $("#rec-timer").textContent = "";
@@ -720,28 +740,29 @@ async function toggleDictation() {
     btn.disabled = true;
     $("#status-dictation").textContent = "transcribing on GPU…";
     try {
-      const res = await api.stopDictation();
-      if (res.text && S.current) {
-        const ta = $("#editor-body") as HTMLTextAreaElement;
-        const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
-        ta.value = ta.value + sep + res.text;
-        scheduleSave();
-        toast(`dictated ${res.duration_secs.toFixed(0)}s → ${res.text.length} chars`);
-      } else if (!res.text) {
-        toast("no speech detected");
-      }
+      const res = await api.stopDictation(S.dictationSession);
+      await appendDictation(res.text,S.dictationTarget);
+      if (!res.text) toast("no speech detected");
     } catch (err) {
       toast(`dictation failed: ${err}`, true);
     } finally {
+      S.dictationBusy = false;
+      S.dictationSession = null;
+      S.dictationTarget = null;
       btn.disabled = false;
       $("#status-dictation").textContent = "";
     }
     return;
   }
   // start
+  if (S.dictationBusy) return;
   if (!S.current) await newIdea();
+  S.dictationBusy = true;
+  S.dictationTarget = S.current?.id ?? null;
+  selectionGeneration++;
   try {
-    await api.startDictation();
+    const session = await api.startDictation();
+    S.dictationSession = session.session_id;
     S.recording = true;
     S.recStart = Date.now();
     const btn = $("#btn-mic") as HTMLButtonElement;
@@ -753,6 +774,9 @@ async function toggleDictation() {
     }, 500);
     $("#status-dictation").textContent = "● recording — press 🎙 again to stop";
   } catch (err) {
+    S.dictationBusy = false;
+    S.dictationSession = null;
+    S.dictationTarget = null;
     toast(`cannot record: ${err}`, true);
   }
 }
@@ -995,7 +1019,7 @@ async function renderSettings() {
     const st = await api.dictationStatus();
     di.innerHTML = st.recorder_available && st.transcriber_available
       ? `Ready: <b>pw-record</b> → <b>voxtype transcribe</b> (your configured model on the Vulkan GPU).<br>
-         Press 🎙 to record as long as you like; press again to stop & transcribe into the buffer.`
+         Press 🎙 to record (maximum 5 minutes); press again to stop & transcribe.`
       : `Unavailable: recorder=${st.recorder_available}, transcriber=${st.transcriber_available}. Install pipewire + voxtype.`;
   } catch { di.textContent = "status check failed"; }
 
@@ -1041,26 +1065,6 @@ async function renderSettings() {
   wireConfigure("configure-sc", "quick-capture");
   wireConfigure("configure-dh", "dictation-hold");
   wireConfigure("configure-dt", "dictation-toggle");
-
-  // Legacy dictation hotkey (kept for compatibility)
-  const hotkeyStatus = body.querySelector("#dictation-hotkey-status") as HTMLElement;
-  const updateHotkeyStatus = async () => {
-    try { hotkeyStatus.textContent = await api.dictationHotkeyStatus() || "not configured for this Spark session"; }
-    catch { hotkeyStatus.textContent = "portal status unavailable"; }
-  };
-  await updateHotkeyStatus();
-  body.querySelector("#configure-dictation-hotkey")!.addEventListener("click", async () => {
-    const button = body.querySelector("#configure-dictation-hotkey") as HTMLButtonElement;
-    button.disabled = true;
-    try {
-      hotkeyStatus.textContent = await api.configureDictationHotkey();
-      await updateHotkeyStatus();
-      toast("desktop shortcut setup finished");
-    } catch (err) {
-      hotkeyStatus.textContent = String(err);
-      toast(`shortcut setup failed: ${err}`, true);
-    } finally { button.disabled = false; }
-  });
 
   // Wake word UI wiring
   const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
@@ -1245,10 +1249,12 @@ function buildCaptureLayout() {
   // capture-mode dictation (independent of main window state)
   let capRecording = false;
   let capTranscribing = false;
+  let capSession: string | null = null;
   let capStart = 0;
   let capTimer: ReturnType<typeof setInterval>;
-  void onDictationHotkeyStarted(() => {
+  void onDictationHotkeyStarted(sessionId => {
     if (capRecording) return;
+    capSession = sessionId;
     capRecording = true;
     capStart = Date.now();
     const btn = $("#cap-mic") as HTMLButtonElement;
@@ -1274,9 +1280,12 @@ function buildCaptureLayout() {
     const btn = $("#cap-mic") as HTMLButtonElement;
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
     $("#cap-status").textContent = "";
+    if (result.session_id !== capSession) return;
+    capSession = null;
     if (result.text) {
       const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
       ta.value += sep + result.text;
+      captureGeneration++;
       toast(`dictated ${result.duration_secs.toFixed(0)}s → ${result.text.length} chars`);
     } else toast("no speech detected");
   });
@@ -1291,7 +1300,7 @@ function buildCaptureLayout() {
   });
   $("#cap-mic").addEventListener("click", async () => {
     const btn = $("#cap-mic") as HTMLButtonElement;
-    if (capRecording) {
+    if (capRecording && capSession) {
       capTranscribing = true;
       capRecording = false;
       clearInterval(capTimer);
@@ -1301,20 +1310,25 @@ function buildCaptureLayout() {
       btn.disabled = true;
       $("#cap-status").textContent = "transcribing on GPU…";
       try {
-        const res = await api.stopDictation();
+        const res = await api.stopDictation(capSession);
         if (res.text) {
           const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
           ta.value += sep + res.text;
+          captureGeneration++;
         }
       } catch (err) { toast(`dictation failed: ${err}`, true); }
       capTranscribing = false;
+      capSession = null;
       btn.disabled = false;
       $("#cap-status").textContent = "";
       ta.focus();
       return;
     }
+    if (capTranscribing) return;
+    capTranscribing = true;
     try {
-      await api.startDictation();
+      const session = await api.startDictation();
+      capSession = session.session_id;
       capRecording = true;
       capStart = Date.now();
       btn.classList.add("recording");
@@ -1325,6 +1339,7 @@ function buildCaptureLayout() {
       }, 500);
       $("#cap-status").textContent = "● recording";
     } catch (err) { toast(`cannot record: ${err}`, true); }
+    finally { capTranscribing = false; }
   });
 
   void onDictationCloseBlocked(() => toast("Dictation/transcription is still active; wait before closing quick capture.", true));
@@ -1337,6 +1352,15 @@ function buildCaptureLayout() {
     if (ev.ctrlKey && ev.key === "Enter") { ev.preventDefault(); void saveCapture(true); }
     if (ev.ctrlKey && ev.key.toLowerCase() === "s") { ev.preventDefault(); void saveCapture(false); }
   });
+
+  void onQuitRequested(async id => {
+    $("#app").inert = true;
+    try {
+      if (!capRecording && !capTranscribing && !captureSaving && ta.value.trim()) await saveCapture(false);
+      await api.approveQuit(id, !ta.value.trim() && !capRecording && !capTranscribing && !captureSaving);
+    } catch (error) { $("#app").inert = false; toast("Quit blocked: " + String(error),true); }
+  });
+  void onQuitCancelled(() => { $("#app").inert = false; });
 
   // Mirror incoming CLI captures into this window when it is shown. The main
   // window owns CLI-triggered summarization; doing it here too would duplicate
@@ -1380,8 +1404,12 @@ async function initMain() {
   }
 
   void onDictationCloseBlocked(() => toast("Dictation/transcription is still active; wait before closing Spark.", true));
-  void onDictationHotkeyStarted(() => {
+  void onDictationHotkeyStarted(sessionId => {
     if (S.recording) return;
+    S.dictationBusy = true;
+    S.dictationSession = sessionId;
+    S.dictationTarget = S.current?.id ?? null;
+    selectionGeneration++;
     S.recording = true;
     S.recStart = Date.now();
     const btn = $("#btn-mic") as HTMLButtonElement;
@@ -1400,22 +1428,24 @@ async function initMain() {
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = true;
     $("#status-dictation").textContent = "transcribing on GPU…";
   });
-  void onDictationHotkeyStopped((result) => {
+  void onDictationHotkeyStopped(async (result) => {
+    if (result.session_id !== S.dictationSession) return;
     S.recording = false;
     clearInterval(S.recTimer);
     $("#rec-timer").textContent = "";
     const btn = $("#btn-mic") as HTMLButtonElement;
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
     $("#status-dictation").textContent = "";
-    if (result.text && S.current) {
-      const ta = $("#editor-body") as HTMLTextAreaElement;
-      const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
-      ta.value += sep + result.text;
-      scheduleSave();
-      toast(`dictated ${result.duration_secs.toFixed(0)}s → ${result.text.length} chars`);
-    } else if (!result.text) toast("no speech detected");
+    try {
+      await appendDictation(result.text,S.dictationTarget);
+      if (!result.text) toast("no speech detected");
+    } catch (error) { toast("Dictation save failed: " + String(error),true); }
+    finally { S.dictationBusy = false; S.dictationSession = null; S.dictationTarget = null; }
   });
   void onDictationHotkeyError((message) => {
+    S.dictationBusy = false;
+    S.dictationSession = null;
+    S.dictationTarget = null;
     S.recording = false;
     clearInterval(S.recTimer);
     $("#rec-timer").textContent = "";
@@ -1558,7 +1588,7 @@ async function initMain() {
     await loadIdeas();
   });
   $("#btn-delete").addEventListener("click", async () => {
-    if (!S.current) return;
+    if (!S.current || S.dictationBusy) return;
     if (!confirm("Delete this idea and its summaries?")) return;
     await flushSave();
     if (!S.current || S.dirty) return;
@@ -1683,7 +1713,14 @@ async function initMain() {
 
   // save on window blur / close
   window.addEventListener("blur", () => void flushSave());
-  void getCurrentWindow().onCloseRequested(async () => { await flushSave(); });
+  void onQuitRequested(async id => {
+    $("#app").inert = true;
+    try {
+      await flushSave();
+      await api.approveQuit(id, !S.dirty && !S.dictationBusy && !S.streaming);
+    } catch (error) { $("#app").inert = false; toast("Quit blocked: " + String(error),true); }
+  });
+  void onQuitCancelled(() => { $("#app").inert = false; toast("Quit cancelled; save or finish active operations first.",true); });
 
   renderStatus();
   const st = await api.dictationStatus();

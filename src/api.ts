@@ -107,11 +107,10 @@ export const api = {
   saveMarkdownFile: (id: string) => invoke<string>("save_markdown_file", { id }),
 
   dictationStatus: () => invoke<DictationStatus>("dictation_status"),
-  startDictation: () => invoke<{ recording: boolean; file: string }>("start_dictation"),
-  stopDictation: () => invoke<{ text: string; duration_secs: number }>("stop_dictation"),
-  cancelDictation: () => invoke<void>("cancel_dictation"),
-  configureDictationHotkey: () => invoke<string>("configure_dictation_hotkey"),
-  dictationHotkeyStatus: () => invoke<string | null>("dictation_hotkey_status"),
+  startDictation: () => invoke<{ recording: boolean; session_id: string }>("start_dictation"),
+  stopDictation: (sessionId: string) => invoke<DictationHotkeyResult>("stop_dictation", { sessionId }),
+  cancelDictation: (sessionId: string) => invoke<void>("cancel_dictation", { sessionId }),
+  approveQuit: (requestId: string, ready: boolean) => invoke<void>("approve_quit", { requestId, ready }),
 
   // Wake word detection
   wakeWordStart: () => invoke<string>("wake_word_start"),
@@ -152,9 +151,15 @@ export function onCaptured(fn: (d: { idea_id: string; summarize: boolean; show: 
 export function onDictationCloseBlocked(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://dictation-close-blocked", () => fn());
 }
-export interface DictationHotkeyResult { text: string; duration_secs: number; }
-export function onDictationHotkeyStarted(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://dictation-hotkey-started", () => fn());
+export interface DictationHotkeyResult { text: string; duration_secs: number; session_id: string; }
+export function onDictationHotkeyStarted(fn: (sessionId: string) => void): Promise<UnlistenFn> {
+  return listen<{session_id:string}>("spark://dictation-hotkey-started", e => fn(e.payload.session_id));
+}
+export function onQuitRequested(fn: (id: string) => void): Promise<UnlistenFn> {
+  return listen<string>("spark://quit-requested", e => fn(e.payload));
+}
+export function onQuitCancelled(fn: (id: string) => void): Promise<UnlistenFn> {
+  return listen<string>("spark://quit-cancelled", e => fn(e.payload));
 }
 export function onDictationHotkeyTranscribing(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://dictation-hotkey-transcribing", () => fn());

@@ -69,7 +69,7 @@ pub fn run() -> Result<(), String> {
                 cancels: Mutex::new(HashMap::new()),
                 recording: Mutex::new(None),
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
-                hotkeys: crate::hotkey::HotkeyManager::default(),
+                quit_request: Mutex::new(None),
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };
@@ -118,21 +118,8 @@ pub fn run() -> Result<(), String> {
                     api.prevent_close();
                     let _ = window.hide();
                 } else if window.label() == "main" {
-                    // Closing the main window quits the app for real: the hidden
-                    // capture window must not keep the process alive (Super+W).
-                    // Unique marker string so the running binary is identifiable.
-                    eprintln!("SPARK_QUIT_VIA_MAIN_CLOSE: stopping wake-word listener and exiting");
                     api.prevent_close();
-                    let app_handle = window.app_handle().clone();
-                    if let Some(state) = app_handle.try_state::<AppState>() {
-                        let _ = state.wake_word.stop();
-                        let rec = state.recording.lock().ok().and_then(|mut g| g.take());
-                        if let Some(rec) = rec { drop(rec); }
-                    }
-                    // Exit on the main thread so the request is never dropped.
-                    tauri::async_runtime::spawn(async move {
-                        app_handle.exit(0);
-                    });
+                    commands::request_quit(window.app_handle());
                 }
             }
         })
@@ -168,8 +155,7 @@ pub fn run() -> Result<(), String> {
             commands::start_dictation,
             commands::stop_dictation,
             commands::cancel_dictation,
-            commands::configure_dictation_hotkey,
-            commands::dictation_hotkey_status,
+            commands::approve_quit,
             commands::configure_global_shortcut,
             commands::global_shortcuts_status,
             commands::show_capture,
@@ -213,19 +199,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 }
             }
             "quit" => {
-                // Stop any active recording before exiting so the microphone
-                // never keeps capturing after Spark closes (F-04).
-                if let Some(state) = app.try_state::<AppState>() {
-                    if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
-                        let _ = app.emit_to("main", "spark://dictation-close-blocked", ());
-                        return;
-                    }
-                    let rec = state.recording.lock().ok().and_then(|mut g| g.take());
-                    if let Some(rec) = rec {
-                        drop(rec); // Recording::Drop kills pw-record + removes the WAV
-                    }
-                }
-                app.exit(0);
+                commands::request_quit(app);
             }
             _ => {}
         })

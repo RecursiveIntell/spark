@@ -10,16 +10,25 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+pub struct ActiveRecording {
+    pub owner: String,
+    pub id: String,
+    pub recording: crate::stt::Recording,
+}
+pub struct QuitRequest {
+    pub id: String,
+    pub main_ready: bool,
+    pub capture_ready: bool,
+}
 pub struct AppState {
     pub db: Db,
     /// run_id -> cancel flag. Set true to abort an in-flight stream.
     pub cancels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Active dictation recording, if any.
-    pub recording: Mutex<Option<crate::stt::Recording>>,
+    pub recording: Mutex<Option<ActiveRecording>>,
     /// True while the stopped WAV is being transcribed.
     pub dictation_transcribing: std::sync::atomic::AtomicBool,
-    /// Opt-in global shortcut portal state (legacy single dictation hotkey).
-    pub hotkeys: crate::hotkey::HotkeyManager,
+    pub quit_request: Mutex<Option<QuitRequest>>,
     /// Unified global shortcuts manager (quick capture + dictation).
     pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
     /// Wake-word detection with VAD.
@@ -252,6 +261,7 @@ pub struct SummarizeInput {
 
 #[tauri::command]
 pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: SummarizeInput) -> CmdResult<String> {
+    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     if !prompts::is_valid_mode(&input.mode) {
         return Err(format!("unknown mode: {}", input.mode));
     }
@@ -535,67 +545,110 @@ pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Val
 }
 
 #[tauri::command]
-pub fn start_dictation(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
-    start_dictation_inner(&state)
+pub fn start_dictation(state: State<'_, AppState>, window: tauri::WebviewWindow) -> CmdResult<serde_json::Value> {
+    start_dictation_inner(&state, window.label())
 }
-
-pub fn start_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
+pub fn start_dictation_inner(state: &AppState, owner: &str) -> CmdResult<serde_json::Value> {
     let mut guard = state.recording.lock().map_err(e)?;
+    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
         return Err("dictation transcription is still finishing".into());
     }
-    if guard.is_some() {
-        return Err("already recording".into());
-    }
+    if guard.is_some() { return Err("already recording".into()); }
     let rec = crate::stt::start().map_err(e)?;
-    let path = rec.path.display().to_string();
-    *guard = Some(rec);
-    Ok(serde_json::json!({"recording": true, "file": path}))
+    let id = uuid::Uuid::new_v4().to_string();
+    *guard = Some(ActiveRecording { owner: owner.into(), id: id.clone(), recording: rec });
+    Ok(serde_json::json!({"recording": true, "session_id": id}))
 }
-
 struct TranscribingGuard<'a>(&'a std::sync::atomic::AtomicBool);
 impl Drop for TranscribingGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::Release);
-    }
+    fn drop(&mut self) { self.0.store(false, std::sync::atomic::Ordering::Release); }
 }
 
 #[tauri::command]
-pub async fn stop_dictation(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
-    stop_dictation_inner(&state).await
+pub async fn stop_dictation(state: State<'_, AppState>, window: tauri::WebviewWindow, session_id: String) -> CmdResult<serde_json::Value> {
+    stop_dictation_inner(&state, window.label(), &session_id).await
 }
-
-pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
+pub async fn stop_dictation_inner(state: &AppState, owner: &str, session_id: &str) -> CmdResult<serde_json::Value> {
     let rec = {
         let mut guard = state.recording.lock().map_err(e)?;
+        let active = guard.as_ref().ok_or("not recording")?;
+        if active.owner != owner || active.id != session_id { return Err("dictation session ownership mismatch".into()); }
         let rec = guard.take().ok_or("not recording")?;
         state.dictation_transcribing.store(true, std::sync::atomic::Ordering::Release);
-        rec
+        rec.recording
     };
     let _transcribing = TranscribingGuard(&state.dictation_transcribing);
     match crate::stt::stop_and_transcribe(rec).await {
-        Ok((text, duration)) => Ok(serde_json::json!({"text": text, "duration_secs": duration})),
+        Ok((text, duration)) => Ok(serde_json::json!({"text": text, "duration_secs": duration, "session_id":session_id})),
         Err(err) => Err(err.to_string()),
     }
 }
-
+pub fn cancel_owned_recording(state: &AppState, owner: &str, session_id: &str) -> CmdResult<()> {
+    let mut guard = state.recording.lock().map_err(e)?;
+    if guard.as_ref().is_some_and(|r| r.owner == owner && r.id == session_id) {
+        if let Some(rec) = guard.take() { rec.recording.discard(); }
+        Ok(())
+    } else { Err("dictation session ownership mismatch".into()) }
+}
 #[tauri::command]
-pub fn cancel_dictation(state: State<'_, AppState>) -> CmdResult<()> {
-    let rec = state.recording.lock().unwrap().take();
-    if let Some(rec) = rec {
-        rec.discard();
+pub fn cancel_dictation(state: State<'_, AppState>, window: tauri::WebviewWindow, session_id: String) -> CmdResult<()> {
+    cancel_owned_recording(&state,window.label(),&session_id)
+}
+
+pub fn request_quit(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    if dictation_is_active(&state) || state.cancels.lock().map(|runs| !runs.is_empty()).unwrap_or(true) {
+        let _ = app.emit("spark://dictation-close-blocked", ());
+        return;
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Ok(mut request) = state.quit_request.lock() {
+        if request.is_some() { return; }
+        *request = Some(QuitRequest { id:id.clone(), main_ready:false, capture_ready:false });
+    } else { return; }
+    let _ = app.emit("spark://quit-requested", id.clone());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        if let Some(state) = app.try_state::<AppState>() {
+            if let Ok(mut request) = state.quit_request.lock() {
+                if request.as_ref().is_some_and(|q| q.id == id) {
+                    *request = None;
+                    let _ = app.emit("spark://quit-cancelled", id);
+                }
+            }
+        }
+    });
+}
+#[tauri::command]
+pub fn approve_quit(app: AppHandle, state: State<'_, AppState>, window: tauri::WebviewWindow, request_id: String, ready: bool) -> CmdResult<()> {
+    let should_exit = {
+        let mut request = state.quit_request.lock().map_err(e)?;
+        let q = request.as_mut().ok_or("no pending quit")?;
+        if q.id != request_id { return Err("stale quit request".into()); }
+        if !ready {
+            *request = None;
+            let _ = app.emit("spark://quit-cancelled", request_id);
+            return Ok(());
+        }
+        match window.label() {
+            "main" => q.main_ready = true,
+            "capture" => q.capture_ready = true,
+            _ => return Err("invalid quit voter".into()),
+        }
+        q.main_ready && q.capture_ready
+    };
+    if should_exit {
+        if dictation_is_active(&state) || state.cancels.lock().map(|runs| !runs.is_empty()).unwrap_or(true) {
+            *state.quit_request.lock().map_err(e)? = None;
+            let _ = app.emit("spark://quit-cancelled", request_id);
+            return Err("active operation prevents quit".into());
+        }
+        state.wake_word.stop()?;
+        app.exit(0);
     }
     Ok(())
-}
-
-#[tauri::command]
-pub async fn configure_dictation_hotkey(state: State<'_, AppState>, app: AppHandle) -> CmdResult<String> {
-    crate::hotkey::configure(app, state.hotkeys.clone()).await
-}
-
-#[tauri::command]
-pub fn dictation_hotkey_status(state: State<'_, AppState>) -> Option<String> {
-    state.hotkeys.status()
 }
 
 // ---- window / capture ----
@@ -609,7 +662,8 @@ pub fn show_capture(app: AppHandle) -> CmdResult<()> {
     Ok(())
 }
 #[tauri::command]
-pub fn hide_capture(app: AppHandle) -> CmdResult<()> {
+pub fn hide_capture(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    if dictation_is_active(&state) { return Err("stop dictation before hiding capture".into()); }
     if let Some(w) = app.get_webview_window("capture") {
         let _ = w.hide();
     }

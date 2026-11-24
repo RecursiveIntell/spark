@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 pub struct Recording {
-    pub child: Child,
+    child: std::sync::Arc<std::sync::Mutex<Child>>,
     pub path: PathBuf,
     pub started: Instant,
     /// Set once the recording has been intentionally finalized (stop/cancel),
@@ -43,10 +43,11 @@ impl Recording {
     fn kill_and_reap(&mut self) {
         // Do not signal a PID that has already exited (and might theoretically
         // have been reused).
-        if matches!(self.child.try_wait(), Ok(Some(_))) {
+        let Ok(mut child) = self.child.lock() else { return };
+        if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
-        let pid = self.child.id();
+        let pid = child.id();
         let signaled = Command::new("kill")
             .arg("-INT")
             .arg(pid.to_string())
@@ -56,15 +57,15 @@ impl Recording {
         let mut exited = false;
         if signaled {
             for _ in 0..10 {
-                match self.child.try_wait() {
+                match child.try_wait() {
                     Ok(Some(_)) => { exited = true; break; }
                     _ => std::thread::sleep(std::time::Duration::from_millis(30)),
                 }
             }
         }
         if !exited {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -108,7 +109,7 @@ fn recordings_dir() -> Result<PathBuf, SttError> {
 /// Start recording to a fresh WAV file. Returns the file path.
 pub fn start() -> Result<Recording, SttError> {
     let path = recordings_dir()?.join(format!("spark-{}.wav", uuid::Uuid::new_v4()));
-    let child = Command::new("pw-record")
+    let mut child = Command::new("pw-record")
         .arg("--rate")
         .arg("16000")
         .arg("--channels")
@@ -121,23 +122,53 @@ pub fn start() -> Result<Recording, SttError> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
-    Ok(Recording { child, path, started: Instant::now(), finalized: false, retain_file: false })
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    if let Some(status) = child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))? {
+        let _ = std::fs::remove_file(&path);
+        return Err(SttError::Recorder(format!("pw-record exited during startup: {status}")));
+    }
+    let child = std::sync::Arc::new(std::sync::Mutex::new(child));
+    let weak = std::sync::Arc::downgrade(&child);
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let Some(child) = weak.upgrade() else { break };
+            let Ok(mut child) = child.lock() else { break };
+            if !matches!(child.try_wait(), Ok(None)) { break; }
+            if started.elapsed() >= std::time::Duration::from_secs(300) {
+                // Keep the child handle while signalling; do not signal an unrelated reused PID.
+                let _ = Command::new("kill").arg("-INT").arg(child.id().to_string()).status();
+                for _ in 0..30 {
+                    if !matches!(child.try_wait(), Ok(None)) { return; }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    });
+    Ok(Recording { child, path, started, finalized: false, retain_file: false })
 }
 
 /// Stop the recorder, finalize the WAV, and transcribe with voxtype.
 /// Returns (transcript, duration_secs).
 pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), SttError> {
-    let duration = rec.started.elapsed().as_secs_f64();
+    let duration = rec.started.elapsed().as_secs_f64().min(300.0);
     // SIGINT lets pw-record finalize the WAV header cleanly (SIGKILL would corrupt it).
-    if rec.child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))?.is_none() {
-        let pid = rec.child.id();
-        let _ = Command::new("kill").arg("-INT").arg(pid.to_string()).status();
+    {
+        let mut child = rec.child.lock().map_err(|e| SttError::Recorder(e.to_string()))?;
+        if child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))?.is_none() {
+            let _ = Command::new("kill").arg("-INT").arg(child.id().to_string()).status();
+        }
     }
     // Reap without blocking the async executor indefinitely. If SIGINT does
     // not stop the recorder, force-kill after 3s; Drop still removes the WAV.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        match rec.child.try_wait() {
+        let status = rec.child.lock().map_err(|e| SttError::Recorder(e.to_string()))?.try_wait();
+        match status {
             Ok(Some(_)) => {
                 rec.finalized = true;
                 break;
@@ -146,8 +177,11 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
             Ok(None) => {
-                let _ = rec.child.kill();
-                let _ = rec.child.wait();
+                {
+                    let mut child = rec.child.lock().map_err(|e| SttError::Recorder(e.to_string()))?;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
                 rec.finalized = true;
                 return Err(SttError::Recorder("pw-record did not stop after SIGINT; force-stopped after 3s".into()));
             }
@@ -272,7 +306,7 @@ mod tests {
     fn live_drop_recording_stops() {
         let rec = start().expect("start pw-record");
         let wav = rec.path.clone();
-        let pid = rec.child.id();
+        let pid = rec.child.lock().unwrap().id();
         std::thread::sleep(std::time::Duration::from_millis(300));
         drop(rec);
         assert!(!wav.exists(), "Drop must remove temporary WAV");

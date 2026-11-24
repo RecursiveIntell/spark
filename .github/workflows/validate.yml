@@ -2,7 +2,8 @@ name: Spark validation
 on:
   pull_request:
   push:
-    branches: [main, 'repair/**']
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -21,7 +22,7 @@ jobs:
       - name: Linux desktop dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libxdo-dev patchelf
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev libxdo-dev patchelf python3-numpy libsecret-tools
       - name: Rust toolchain
         run: |
           rustup update stable
@@ -31,6 +32,11 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+      - name: Worker protocol and script syntax
+        run: |
+          /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
+          bash -n run.sh scripts/install-hotkey.sh
+          python3 -m py_compile scripts/spark-cli scripts/spark-backup src-tauri/src/wake_worker.py
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test --locked --all-targets
@@ -46,3 +52,12 @@ jobs:
           sha256sum src-tauri/target/release/spark
       - name: Dependency audit
         run: npm audit --audit-level=high
+      - name: Package AppImage
+        run: npm exec -- tauri build --bundles appimage -- --locked
+      - name: Package identity
+        run: sha256sum src-tauri/target/release/bundle/appimage/*.AppImage
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spark-linux-${{ github.sha }}
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          if-no-files-found: error

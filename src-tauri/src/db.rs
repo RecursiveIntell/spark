@@ -302,6 +302,7 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
     // Settings defaults.
     let defaults = [
         ("active_provider_id", "ollama"),
+        ("allow_remote_inference", "0"),
         ("active_model", ""),
         ("summarize_mode_default", "distill"),
         ("follow_omarchy_theme", "1"),
@@ -730,6 +731,7 @@ impl Db {
                 .optional().map(|o| o.unwrap_or_else(|| d.into()))
         };
         Ok(Settings {
+            allow_remote_inference: get("allow_remote_inference", "0")? == "1",
             active_provider_id: get("active_provider_id", "ollama")?,
             active_model: get("active_model", "")?,
             active_cluster_id: get("active_cluster_id", "").ok().filter(|s| !s.is_empty()),

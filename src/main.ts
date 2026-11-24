@@ -876,6 +876,8 @@ async function renderSettings() {
   body.innerHTML = `
     <div class="settings-section">
       <h3>LLM providers</h3>
+      <label><input type="checkbox" id="allow-remote-inference" ${S.settings?.allow_remote_inference ? "checked" : ""}> Allow requests to providers outside explicit loopback IP addresses</label>
+      <p style="font-size:11px;color:var(--muted)">Hosted inference can transmit note content and provider credentials to the configured service. This is disabled by default. For local inference use 127.0.0.1 or [::1].</p>
       ${cards}
       <button id="add-provider">+ Add OpenAI-compatible provider</button>
       <div style="font-size:11px;color:var(--muted);margin-top:8px">
@@ -992,6 +994,26 @@ async function renderSettings() {
       trash.appendChild(row);
     }
   } catch (err) { trash.textContent = "Trash unavailable: " + String(err); }
+
+  const remote = body.querySelector<HTMLInputElement>("#allow-remote-inference")!;
+  remote.addEventListener("change", async () => {
+    const desired = remote.checked;
+    if (desired && !confirm("Allow Spark to send note content and credentials to configured remote providers?")) {
+      remote.checked = false;
+      return;
+    }
+    remote.disabled = true;
+    try {
+      await api.setSetting("allow_remote_inference", desired ? "1" : "0");
+      S.settings = await api.getSettings();
+      await loadModelsForActive();
+    } catch (err) {
+      remote.checked = S.settings?.allow_remote_inference ?? false;
+      toast("Could not save remote inference setting: " + String(err));
+    } finally {
+      remote.disabled = false;
+    }
+  });
 
   // wire provider cards
   body.querySelectorAll(".provider-card").forEach((card) => {

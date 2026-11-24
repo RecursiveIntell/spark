@@ -24,6 +24,7 @@ export interface ProviderView {
   has_key: boolean; default_model: string; enabled: boolean;
 }
 export interface Settings {
+  allow_remote_inference: boolean;
   active_provider_id: string; active_model: string; active_cluster_id: string | null;
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   dictation_hotkey_mode: "hold" | "toggle";

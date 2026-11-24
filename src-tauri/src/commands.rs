@@ -155,6 +155,17 @@ pub fn list_providers(state: State<'_, AppState>) -> CmdResult<Vec<ProviderView>
 /// Provider URLs receive the API key as a Bearer token. Require https, or
 /// plain http only for loopback (local Ollama). Reject anything else so a
 /// mistyped/pasted URL cannot silently exfiltrate the key (F-12).
+fn require_inference_permission(url: &str, allow_remote: bool) -> CmdResult<()> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "invalid base URL".to_string())?;
+    // Only explicit loopback IP addresses qualify without consent. localhost
+    // is resolved by the OS, and is not itself a guaranteed loopback address.
+    if allow_remote || matches!(parsed.host_str(), Some("127.0.0.1" | "[::1]")) {
+        Ok(())
+    } else {
+        Err("Remote provider access is disabled; enable it in Settings to send requests outside loopback".into())
+    }
+}
+
 fn validate_base_url(url: &str) -> CmdResult<()> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "invalid base URL".to_string())?;
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() || parsed.host_str().is_none() {
@@ -209,6 +220,7 @@ pub fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<()> 
 pub async fn list_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<ModelInfo>> {
     let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
     validate_base_url(&p.base_url)?;
+    require_inference_permission(&p.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference)?;
     llm::list_models(&p).await.map_err(e)
 }
 #[tauri::command]
@@ -228,9 +240,9 @@ pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Cm
             }
         }
         "summarize_mode_default" if !prompts::is_valid_mode(&value) => return Err("invalid summarize mode".into()),
-        "follow_omarchy_theme" | "wake_word_enabled" if !matches!(value.as_str(), "0" | "1") => return Err("invalid boolean setting".into()),
+        "follow_omarchy_theme" | "wake_word_enabled" | "allow_remote_inference" if !matches!(value.as_str(), "0" | "1") => return Err("invalid boolean setting".into()),
         "dictation_hotkey_mode" if !matches!(value.as_str(), "hold" | "toggle") => return Err("invalid hotkey mode".into()),
-        "active_cluster_id" | "summarize_mode_default" | "follow_omarchy_theme" | "wake_word_enabled" | "dictation_hotkey_mode" | "active_model" => {}
+        "active_cluster_id" | "summarize_mode_default" | "follow_omarchy_theme" | "wake_word_enabled" | "dictation_hotkey_mode" | "active_model" | "allow_remote_inference" => {}
         _ => return Err("unknown or restricted setting".into()),
     }
     if value.len() > 4096 { return Err("setting exceeds size limit".into()); }
@@ -256,6 +268,7 @@ pub fn get_theme(state: State<'_, AppState>) -> CmdResult<ThemePalette> {
 pub async fn test_provider(state: State<'_, AppState>, provider_id: String, model: Option<String>) -> CmdResult<String> {
     let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
     validate_base_url(&p.base_url)?;
+    require_inference_permission(&p.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference)?;
     let model = model.filter(|m| !m.is_empty())
         .or_else(|| if p.default_model.is_empty() { None } else { Some(p.default_model.clone()) })
         .ok_or("no model to test")?;
@@ -290,6 +303,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
     let provider_id = input.provider_id.unwrap_or_else(|| settings.active_provider_id.clone());
     let provider = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
     validate_base_url(&provider.base_url)?;
+    require_inference_permission(&provider.base_url, settings.allow_remote_inference)?;
     if !provider.enabled { return Err("provider disabled".into()); }
 
     // Resolve the text to summarize.
@@ -418,6 +432,14 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_inference_requires_opt_in() {
+        assert!(require_inference_permission("http://127.0.0.1:11434", false).is_ok());
+        assert!(require_inference_permission("http://[::1]:11434", false).is_ok());
+        assert!(require_inference_permission("https://example.com/v1", false).is_err());
+        assert!(require_inference_permission("https://example.com/v1", true).is_ok());
+    }
 
     #[test]
     fn base_url_validation() {

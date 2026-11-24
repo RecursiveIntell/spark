@@ -105,6 +105,7 @@ impl From<Provider> for ProviderView {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
+    pub allow_remote_inference: bool,
     pub active_provider_id: String,
     pub active_model: String,
     pub active_cluster_id: Option<String>,

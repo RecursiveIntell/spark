@@ -6,6 +6,8 @@ This repository is the source-only baseline of the existing work. It is not a cl
 
 ## Current baseline status
 
+The November 23 audit remediation is staged on a repair branch; see `docs/REMEDIATION-2026-11-23.md` for exact scope and verification limitations. Remote provider requests require explicit Settings opt-in. Wake phrase activation is intentionally disabled until real phrase recognition exists.
+
 - Notes, clusters, summaries, provider configuration, local dictation, and capture interfaces are implemented in the source.
 - The 2026-11-22 controller check passed the frontend build, 12 frontend tests, and 50 Rust tests; six additional Rust tests are ignored live/host-integration tests (real microphone, transcriber, and Ollama required). The frontend build emitted a CSS warning.
 - The wake-word module is **incomplete**: it has no Settings controls, its audio-energy function is a placeholder, and phrase detection is not implemented. Do not treat the presence of the module or its historical commit message as evidence that "Hey Spark" works.

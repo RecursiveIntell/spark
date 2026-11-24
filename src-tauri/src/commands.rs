@@ -345,6 +345,16 @@ pub struct SummarizeInput {
     pub run_id: Option<String>,
 }
 
+struct RunRegistration<'a> {
+    runs: &'a std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
+    id: String,
+}
+impl Drop for RunRegistration<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut runs) = self.runs.lock() { runs.remove(&self.id); }
+    }
+}
+
 #[tauri::command]
 pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: SummarizeInput) -> CmdResult<String> {
     if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
@@ -386,12 +396,16 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         runs.insert(run_id.clone(), cancel_flag.clone());
     }
 
+    // Keep the registration alive until all persistence and event delivery
+    // finish, including early returns and dropped futures.
+    let _registration = RunRegistration { runs: &state.cancels, id: run_id.clone() };
+
     if let Err(err)=crate::secrets::resolve(&mut provider).await {
-        state.cancels.lock().map_err(e)?.remove(&run_id);
+
         return Err(err);
     }
     if let Err(err)=require_inference_permission(&provider.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference) {
-        state.cancels.lock().map_err(e)?.remove(&run_id);
+
         return Err(err);
     }
     if model.is_none() {
@@ -399,7 +413,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         tokio::pin!(list_future);
         let listed = loop {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+
                 let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: "cancelled".into() });
                 return Ok(run_id);
             }
@@ -409,9 +423,10 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
             }
         };
         match listed {
-            Ok(models) => model = models.first().map(|m| m.id.clone()),
+            Ok(models) if models.len() == 1 => model = models.first().map(|m| m.id.clone()),
+            Ok(_) => return Err("select a model explicitly in Settings".into()),
             Err(err) => {
-                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+
                 return Err(err.to_string());
             }
         }
@@ -419,7 +434,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
     let model = match model {
         Some(m) => m,
         None => {
-            state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+
             return Err("no model available — install one in Ollama or set a model".into());
         }
     };
@@ -448,11 +463,14 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         let _ = app2.emit("spark://token", StreamToken { run_id: rid.clone(), idea_id: token_idea_id.clone(), delta: delta.to_string() });
     }, || cancel_flag.load(std::sync::atomic::Ordering::Relaxed)).await;
 
-    state.cancels.lock().unwrap().remove(&run_id);
     let latency = start.elapsed().as_millis() as i64;
 
     match result {
         Ok(out) => {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: "cancelled".into() });
+                return Ok(run_id);
+            }
             let summary = Summary {
                 id: uuid::Uuid::new_v4().to_string(),
                 idea_id: input.idea_id,

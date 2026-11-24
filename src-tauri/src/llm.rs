@@ -162,7 +162,7 @@ pub async fn ollama_list_models(base_url: &str) -> Result<Vec<ModelInfo>, LlmErr
         .await
         .map_err(|e| LlmError::Network(network_error(&e)))?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &|| false).await?).into_owned() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: "response body withheld".into() });
     }
     let v: Value = serde_json::from_slice(&bounded_body(resp, &|| false).await?).map_err(|e| LlmError::Parse(e.to_string()))?;
     let mut out = vec![];
@@ -204,7 +204,7 @@ pub async fn ollama_chat(
     let send = client()?.post(&url).json(&ollama_body(req)).send();
     let resp = await_cancellable(send, &cancel).await?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &cancel).await?).into_owned() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: "response body withheld".into() });
     }
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::<u8>::new();
@@ -241,7 +241,8 @@ pub async fn ollama_chat(
                 }
             }
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                return Err(LlmError::Parse(err.to_string()));
+                let _ = err;
+                return Err(LlmError::Parse("provider returned an error event".into()));
             }
             if ollama_done(&v) {
                 saw_done = true;
@@ -269,7 +270,7 @@ pub async fn openai_list_models(base_url: &str, api_key: Option<&str>) -> Result
     }
     let resp = rb.send().await.map_err(|e| LlmError::Network(network_error(&e)))?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &|| false).await?).into_owned() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: "response body withheld".into() });
     }
     let v: Value = serde_json::from_slice(&bounded_body(resp, &|| false).await?).map_err(|e| LlmError::Parse(e.to_string()))?;
     let mut out = vec![];
@@ -314,7 +315,7 @@ pub async fn openai_chat(
     let send = rb.send();
     let resp = await_cancellable(send, &cancel).await?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &cancel).await?).into_owned() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: "response body withheld".into() });
     }
     let mut stream = resp.bytes_stream();
     let mut buf = Vec::<u8>::new();
@@ -342,7 +343,7 @@ pub async fn openai_chat(
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
-                saw_terminal = true;
+                // Transport terminator alone does not establish successful completion.
                 break 'stream;
             }
             let v: Value = serde_json::from_str(data).map_err(|e| LlmError::Parse(e.to_string()))?;
@@ -363,7 +364,8 @@ pub async fn openai_chat(
                 tokens_out = usage.get("completion_tokens").and_then(|x| x.as_i64());
             }
             if let Some(err) = v.pointer("/error/message").and_then(|e| e.as_str()) {
-                return Err(LlmError::Parse(err.to_string()));
+                let _ = err;
+                return Err(LlmError::Parse("provider returned an error event".into()));
             }
         }
         if buf.len() > MAX_FRAME { return Err(LlmError::Parse("stream frame exceeds limit".into())); }
@@ -468,6 +470,13 @@ mod tests {
         let result = openai_fixture(body).await;
         assert_eq!(result.content, "complete");
         assert!(!result.truncated);
+    }
+
+    #[tokio::test]
+    async fn done_without_finish_reason_is_not_complete() {
+        let result = openai_fixture(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: [DONE]\n\n").await;
+        assert_eq!(result.content, "partial");
+        assert!(result.truncated);
     }
 
     #[tokio::test]

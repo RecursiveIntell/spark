@@ -128,7 +128,7 @@ async fn call_model(
     criteria: &BTreeMap<String, String>,
 ) -> Result<ChoiceOutcome, DecisionError> {
     let started = Instant::now();
-    let resp = http
+    let mut resp = http
         .post(ENDPOINT)
         .json(&body(model, state, instructions, criteria))
         .send()
@@ -136,12 +136,16 @@ async fn call_model(
         .map_err(|e| DecisionError::Transport(e.to_string()))?;
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(DecisionError::Http { status, body: text });
+        return Err(DecisionError::Http { status, body: "response body withheld".into() });
     }
-    let raw: RawResponse = resp
-        .json()
-        .await
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| DecisionError::Transport(e.to_string()))? {
+        if chunk.len() > (256usize * 1024).saturating_sub(bytes.len()) {
+            return Err(DecisionError::Parse("decision response exceeds limit".into()));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let raw: RawResponse = serde_json::from_slice(&bytes)
         .map_err(|e| DecisionError::Parse(e.to_string()))?;
     let answer = raw
         .answers
@@ -160,6 +164,7 @@ async fn call_model(
         || answer.probabilities.len() != criteria.len()
         || answer.probabilities.iter().any(|(key, p)| !criteria.contains_key(key) || !p.is_finite() || !(0.0..=1.0).contains(p))
         || (answer.probabilities.values().sum::<f64>() - 1.0).abs() > 0.02
+        || answer.probabilities.values().any(|p| *p > answer.probabilities[&answer.choice] + 1e-9)
     {
         return Err(DecisionError::Parse("invalid confidence or probability distribution".into()));
     }

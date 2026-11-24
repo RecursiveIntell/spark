@@ -45,7 +45,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
     }
     let conn = Connection::open(path)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if existing && version < 3 { backup_before_migration(&conn,path,version)?; }
+    if existing && version < 4 { backup_before_migration(&conn,path,version)?; }
     init(&conn)?;
     // Idea text and provider credentials are private local data. Keep the app's
     // data directory owner-only and the SQLite file unreadable by other users.
@@ -95,7 +95,7 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > 3 { return Err(rusqlite::Error::InvalidQuery); }
+    if version > 4 { return Err(rusqlite::Error::InvalidQuery); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -178,6 +178,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     if version == 0 { migrate_v1(conn)?; }
     if version < 2 { migrate_v2(conn)?; }
     if version < 3 { migrate_v3(conn)?; }
+    if version < 4 { migrate_v4(conn)?; }
+    conn.pragma_update(None, "secure_delete", "ON")?;
     Ok(())
 }
 
@@ -257,6 +259,21 @@ fn migrate_v3(conn: &Connection) -> rusqlite::Result<()> {
         ALTER TABLE idea ADD COLUMN deleted_at TEXT;
         CREATE INDEX idx_idea_trash ON idea(deleted_at);
         PRAGMA user_version=3;
+    ")?;
+    tx.commit()
+}
+
+fn migrate_v4(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(r"
+        ALTER TABLE provider ADD COLUMN secret_slot TEXT;
+        CREATE TABLE secret_cleanup (
+            slot TEXT PRIMARY KEY,
+            provider_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            base_url TEXT NOT NULL
+        );
+        PRAGMA user_version=4;
     ")?;
     tx.commit()
 }
@@ -661,9 +678,9 @@ impl Db {
     // ---- providers ----
     pub fn list_providers(&self) -> rusqlite::Result<Vec<Provider>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT id,kind,name,base_url,api_key,default_model,enabled FROM provider ORDER BY rowid ASC")?;
+        let mut stmt = conn.prepare("SELECT id,kind,name,base_url,api_key,default_model,enabled,secret_slot FROM provider ORDER BY rowid ASC")?;
         let rows = stmt.query_map([], |r| {
-            Ok(Provider { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, base_url: r.get(3)?, api_key: r.get(4)?, default_model: r.get(5)?, enabled: r.get::<_, i64>(6)? != 0 })
+            Ok(Provider { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, base_url: r.get(3)?, api_key: r.get(4)?, default_model: r.get(5)?, enabled: r.get::<_, i64>(6)? != 0, secret_slot: r.get(7)? })
         })?;
         rows.collect()
     }
@@ -671,36 +688,65 @@ impl Db {
     pub fn get_provider(&self, id: &str) -> rusqlite::Result<Option<Provider>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id,kind,name,base_url,api_key,default_model,enabled FROM provider WHERE id=?1",
+            "SELECT id,kind,name,base_url,api_key,default_model,enabled,secret_slot FROM provider WHERE id=?1",
             params![id],
-            |r| Ok(Provider { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, base_url: r.get(3)?, api_key: r.get(4)?, default_model: r.get(5)?, enabled: r.get::<_, i64>(6)? != 0 }),
+            |r| Ok(Provider { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, base_url: r.get(3)?, api_key: r.get(4)?, default_model: r.get(5)?, enabled: r.get::<_, i64>(6)? != 0, secret_slot: r.get(7)? }),
         ).optional()
     }
 
     pub fn upsert_provider(&self, p: &Provider) -> rusqlite::Result<()> {
-        let conn = self.conn();
-        conn.execute(
-            "INSERT INTO provider (id,kind,name,base_url,api_key,default_model,enabled) VALUES (?1,?2,?3,?4,?5,?6,?7)
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO secret_cleanup SELECT secret_slot,id,kind,base_url FROM provider
+            WHERE id=?1 AND secret_slot IS NOT NULL AND (base_url<>?2 OR kind<>?3 OR (?4 IS NOT NULL AND secret_slot<>?4) OR ?5 IS NOT NULL)",
+            params![p.id,p.base_url,p.kind,p.secret_slot,p.api_key])?;
+        tx.execute(
+            "INSERT INTO provider (id,kind,name,base_url,api_key,default_model,enabled,secret_slot) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,base_url=excluded.base_url,
-               api_key=CASE WHEN excluded.base_url=provider.base_url AND excluded.kind=provider.kind THEN COALESCE(excluded.api_key, provider.api_key) ELSE excluded.api_key END, default_model=excluded.default_model, enabled=excluded.enabled",
-            params![p.id, p.kind, p.name, p.base_url, p.api_key, p.default_model, p.enabled as i64],
+               api_key=CASE WHEN excluded.secret_slot IS NOT NULL THEN NULL WHEN excluded.base_url=provider.base_url AND excluded.kind=provider.kind THEN COALESCE(excluded.api_key,provider.api_key) ELSE excluded.api_key END,
+               secret_slot=CASE WHEN excluded.api_key IS NOT NULL THEN NULL WHEN excluded.base_url=provider.base_url AND excluded.kind=provider.kind THEN COALESCE(excluded.secret_slot,provider.secret_slot) ELSE excluded.secret_slot END,
+               default_model=excluded.default_model,enabled=excluded.enabled",
+            params![p.id,p.kind,p.name,p.base_url,p.api_key,p.default_model,p.enabled as i64,p.secret_slot],
         )?;
+        if let Some(slot) = &p.secret_slot {
+            tx.execute("DELETE FROM secret_cleanup WHERE slot=?1",params![slot])?;
+        }
+        tx.commit()
+    }
+
+    pub fn queue_secret_cleanup(&self, p: &Provider, slot: &str) -> rusqlite::Result<()> {
+        self.conn().execute("INSERT INTO secret_cleanup VALUES (?1,?2,?3,?4)",params![slot,p.id,p.kind,p.base_url])?;
+        Ok(())
+    }
+
+    pub fn pending_secret_cleanup(&self) -> rusqlite::Result<Vec<(String,String,String,String)>> {
+        let conn=self.conn();
+        let mut stmt=conn.prepare("SELECT slot,provider_id,kind,base_url FROM secret_cleanup ORDER BY rowid LIMIT 2")?;
+        let rows=stmt.query_map([],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        rows.collect()
+    }
+
+    pub fn finish_secret_cleanup(&self, slot: &str) -> rusqlite::Result<()> {
+        self.conn().execute("DELETE FROM secret_cleanup WHERE slot=?1",params![slot])?;
         Ok(())
     }
 
     pub fn clear_provider_key(&self, id: &str) -> rusqlite::Result<()> {
-        let conn = self.conn();
-        if conn.execute("UPDATE provider SET api_key=NULL WHERE id=?1", params![id])? == 0 {
+        let mut conn=self.conn();
+        let tx=conn.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO secret_cleanup SELECT secret_slot,id,kind,base_url FROM provider WHERE id=?1 AND secret_slot IS NOT NULL",params![id])?;
+        if tx.execute("UPDATE provider SET api_key=NULL,secret_slot=NULL WHERE id=?1",params![id])? != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        Ok(())
+        tx.commit()
     }
 
     pub fn delete_provider(&self, id: &str) -> rusqlite::Result<()> {
         let mut conn = self.0.lock().expect("db mutex poisoned");
         let tx = conn.transaction()?;
         if id != "ollama" {
-            tx.execute("DELETE FROM provider WHERE id=?1", params![id])?;
+            tx.execute("INSERT OR IGNORE INTO secret_cleanup SELECT secret_slot,id,kind,base_url FROM provider WHERE id=?1 AND secret_slot IS NOT NULL",params![id])?;
+            if tx.execute("DELETE FROM provider WHERE id=?1", params![id])? != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
             let active: Option<String> = tx.query_row(
                 "SELECT v FROM settings WHERE k='active_provider_id'",
                 [],
@@ -833,7 +879,7 @@ mod tests {
     #[test]
     fn provider_key_preserved_on_partial_upsert() {
         let db = open_memory().unwrap();
-        let p = Provider { id: "groq".into(), kind: "openai_compat".into(), name: "Groq".into(), base_url: "https://api.groq.com/openai/v1".into(), api_key: Some("secret".into()), default_model: "llama".into(), enabled: true };
+        let p = Provider { id: "groq".into(), kind: "openai_compat".into(), name: "Groq".into(), base_url: "https://api.groq.com/openai/v1".into(), api_key: Some("secret".into()), secret_slot: None, default_model: "llama".into(), enabled: true };
         db.upsert_provider(&p).unwrap();
         // Upsert without a key must NOT wipe the stored key.
         let p2 = Provider { api_key: None, ..p.clone() };
@@ -853,6 +899,7 @@ mod tests {
             name: "NIM test".into(),
             base_url: "https://example.test/v1".into(),
             api_key: None,
+            secret_slot: None,
             default_model: "model-x".into(),
             enabled: true,
         };
@@ -974,12 +1021,34 @@ mod tests {
     #[test]
     fn changing_provider_origin_drops_saved_key() {
         let db = open_memory().unwrap();
-        let mut p = Provider { id: "test".into(), kind: "openai_compat".into(), name: "test".into(), base_url: "https://one.example/v1".into(), api_key: Some("secret".into()), default_model: "".into(), enabled: true };
+        let mut p = Provider { id: "test".into(), kind: "openai_compat".into(), name: "test".into(), base_url: "https://one.example/v1".into(), api_key: Some("secret".into()), secret_slot: None, default_model: "".into(), enabled: true };
         db.upsert_provider(&p).unwrap();
         p.base_url = "https://two.example/v1".into();
         p.api_key = None;
         db.upsert_provider(&p).unwrap();
         assert!(db.get_provider("test").unwrap().unwrap().api_key.is_none());
+    }
+
+    #[test]
+    fn secret_slot_rotation_removes_legacy_and_queues_retirement() {
+        let db = open_memory().unwrap();
+        let mut p = Provider { id:"secure".into(),kind:"openai_compat".into(),name:"test".into(),base_url:"https://one.test".into(),api_key:Some("legacy".into()),secret_slot:None,default_model:"".into(),enabled:true };
+        db.upsert_provider(&p).unwrap();
+        p.api_key=None;
+        db.queue_secret_cleanup(&p,"slot1").unwrap();
+        p.secret_slot=Some("slot1".into());
+        db.upsert_provider(&p).unwrap();
+        let stored=db.get_provider(&p.id).unwrap().unwrap();
+        assert!(stored.api_key.is_none());
+        assert_eq!(stored.secret_slot.as_deref(),Some("slot1"));
+        assert!(db.pending_secret_cleanup().unwrap().is_empty());
+        p.secret_slot=None;
+        db.upsert_provider(&p).unwrap();
+        assert_eq!(db.get_provider(&p.id).unwrap().unwrap().secret_slot.as_deref(),Some("slot1"));
+        p.base_url="https://two.test".into();
+        db.upsert_provider(&p).unwrap();
+        assert!(db.get_provider(&p.id).unwrap().unwrap().secret_slot.is_none());
+        assert_eq!(db.pending_secret_cleanup().unwrap()[0].0,"slot1");
     }
 
     #[test]

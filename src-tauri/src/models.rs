@@ -66,13 +66,14 @@ pub struct SummaryReceipt {
     pub temperature: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Provider {
     pub id: String,
     pub kind: String, // "ollama" | "openai_compat"
     pub name: String,
     pub base_url: String,
-    pub api_key: Option<String>,
+    pub api_key: Option<String>, // legacy DB field or resolved in memory
+    pub secret_slot: Option<String>,
     pub default_model: String,
     pub enabled: bool,
 }
@@ -85,6 +86,7 @@ pub struct ProviderView {
     pub name: String,
     pub base_url: String,
     pub has_key: bool,
+    pub legacy_key: bool,
     pub default_model: String,
     pub enabled: bool,
 }
@@ -96,7 +98,8 @@ impl From<Provider> for ProviderView {
             kind: p.kind,
             name: p.name,
             base_url: p.base_url,
-            has_key: p.api_key.as_deref().map(|k| !k.is_empty()).unwrap_or(false),
+            has_key: p.secret_slot.is_some() || p.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+            legacy_key: p.api_key.is_some() && p.secret_slot.is_none(),
             default_model: p.default_model,
             enabled: p.enabled,
         }

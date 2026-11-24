@@ -856,6 +856,7 @@ async function renderSettings() {
     <div class="provider-card" data-provider="${escapeHtml(p.id)}">
       <div class="p-head">
         <span class="p-name">${escapeHtml(p.name)}</span>
+        ${p.legacy_key ? '<span class="p-kind">Legacy key: Save to migrate</span>' : ""}
         <span class="p-kind">${p.kind === "ollama" ? "local" : "openai-compatible"}</span>
         <span class="spacer"></span>
         ${p.id !== "ollama" ? `<button class="ghost icon p-delete" title="Remove provider">🗑</button>` : ""}
@@ -880,10 +881,11 @@ async function renderSettings() {
       <p style="font-size:11px;color:var(--muted)">Hosted inference can transmit note content and provider credentials to the configured service. This is disabled by default. For local inference use 127.0.0.1 or [::1].</p>
       ${cards}
       <button id="add-provider">+ Add OpenAI-compatible provider</button>
+      <button id="retry-secret-cleanup">Retry retired key cleanup</button>
       <div style="font-size:11px;color:var(--muted);margin-top:8px">
         Presets: NVIDIA NIM (integrate.api.nvidia.com/v1), OpenRouter (openrouter.ai/api/v1, use :free models),
         Groq (api.groq.com/openai/v1), Gemini (generativelanguage.googleapis.com/v1beta/openai).
-        Keys stay in the local DB (file perms 0600) and are only sent to the configured base URL.
+        New keys are stored in Linux Secret Service (install secret-tool and unlock your keyring). Save existing providers to migrate legacy keys. Old backups may still contain historical keys; rotate those keys if necessary.
       </div>
     </div>
     <div class="settings-section">
@@ -1015,6 +1017,10 @@ async function renderSettings() {
     }
   });
 
+  body.querySelector("#retry-secret-cleanup")?.addEventListener("click", async () => {
+    try { toast(await api.retrySecretCleanup() ? "No pending retired keys" : "Some detached keys remain in the keyring; unlock it and retry.", false); }
+    catch (err) { toast("Keyring cleanup failed: "+String(err),true); }
+  });
   // wire provider cards
   body.querySelectorAll(".provider-card").forEach((card) => {
     const id = (card as HTMLElement).dataset.provider!;
@@ -1035,7 +1041,7 @@ async function renderSettings() {
     });
     card.querySelector(".p-clear-key")?.addEventListener("click", async () => {
       if (!confirm("Remove the stored API key?")) return;
-      try { await api.clearProviderKey(id); await refreshProviders(); await renderSettings(); }
+      try { toast(await api.clearProviderKey(id)); await refreshProviders(); await renderSettings(); }
       catch (err) { toast("Could not clear key: " + String(err), true); }
     });
     card.querySelector(".p-test")!.addEventListener("click", async () => {
@@ -1052,7 +1058,7 @@ async function renderSettings() {
     });
     card.querySelector(".p-delete")?.addEventListener("click", async () => {
       if (!confirm(`Remove provider "${p.name}"?`)) return;
-      await api.deleteProvider(id);
+      try { toast(await api.deleteProvider(id)); } catch (err) { toast("Provider removal failed: "+String(err),true); return; }
       await refreshProviders();
       await renderSettings();
     });

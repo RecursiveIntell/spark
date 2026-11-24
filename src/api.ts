@@ -21,7 +21,7 @@ export interface Summary {
 }
 export interface ProviderView {
   id: string; kind: string; name: string; base_url: string;
-  has_key: boolean; default_model: string; enabled: boolean;
+  has_key: boolean; legacy_key: boolean; default_model: string; enabled: boolean;
 }
 export interface Settings {
   allow_remote_inference: boolean;
@@ -92,8 +92,9 @@ export const api = {
   listProviders: () => invoke<ProviderView[]>("list_providers"),
   upsertProvider: (input: { id?: string; kind: string; name: string; base_url: string; api_key?: string | null; default_model?: string; enabled?: boolean }) =>
     invoke<ProviderView>("upsert_provider", { input }),
-  clearProviderKey: (id: string) => invoke<void>("clear_provider_key", { id }),
-  deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
+  clearProviderKey: (id: string) => invoke<string>("clear_provider_key", { id }),
+  retrySecretCleanup: () => invoke<boolean>("retry_secret_cleanup"),
+  deleteProvider: (id: string) => invoke<string>("delete_provider", { id }),
   listModels: (providerId: string) => invoke<ModelInfo[]>("list_models", { providerId }),
   testProvider: (providerId: string, model?: string) => invoke<string>("test_provider", { providerId, model }),
 

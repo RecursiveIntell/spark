@@ -29,6 +29,7 @@ pub struct AppState {
     /// True while the stopped WAV is being transcribed.
     pub dictation_transcribing: std::sync::atomic::AtomicBool,
     pub quit_request: Mutex<Option<QuitRequest>>,
+    pub provider_updates: tokio::sync::Mutex<()>,
     /// Unified global shortcuts manager (quick capture + dictation).
     pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
     /// Wake-word detection with VAD.
@@ -172,7 +173,7 @@ fn validate_base_url(url: &str) -> CmdResult<()> {
         return Err("provider base URL must have a host and no credentials, query, or fragment".into());
     }
     let host = parsed.host_str().unwrap_or("");
-    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]";
+    let loopback = host == "127.0.0.1" || host == "::1" || host == "[::1]";
     match parsed.scheme() {
         "https" => Ok(()),
         "http" if loopback => Ok(()),
@@ -191,35 +192,72 @@ pub struct ProviderInput {
     pub default_model: Option<String>,
     pub enabled: Option<bool>,
 }
+async fn drain_secret_cleanup(db: &Db) -> bool {
+    let Ok(pending)=db.pending_secret_cleanup() else { return false };
+    for (slot,id,kind,endpoint) in pending {
+        if crate::secrets::clear(&id,&kind,&endpoint,&slot).await.is_err() { continue; }
+        if db.finish_secret_cleanup(&slot).is_err() { return false; }
+    }
+    db.pending_secret_cleanup().is_ok_and(|rows| rows.is_empty())
+}
+
 #[tauri::command]
-pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdResult<ProviderView> {
+pub async fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdResult<ProviderView> {
+    let _guard=state.provider_updates.lock().await;
     validate_base_url(&input.base_url)?;
     if !matches!(input.kind.as_str(), "ollama" | "openai_compat") { return Err("unsupported provider kind".into()); }
-    let id = input.id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let p = Provider {
-        id: id.clone(),
-        kind: input.kind,
-        name: input.name,
-        base_url: input.base_url.trim().trim_end_matches('/').to_string(),
-        api_key: input.api_key.filter(|k| !k.is_empty()),
-        default_model: input.default_model.unwrap_or_default(),
-        enabled: input.enabled.unwrap_or(true),
+    let id=input.id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if id.len()>128 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c=='-' || c=='_') {
+        return Err("invalid provider id".into());
+    }
+    let old=state.db.get_provider(&id).map_err(e)?;
+    let mut p=Provider {
+        id:id.clone(), kind:input.kind, name:input.name,
+        base_url:input.base_url.trim().trim_end_matches('/').to_string(),
+        api_key:None,secret_slot:None,default_model:input.default_model.unwrap_or_default(),
+        enabled:input.enabled.unwrap_or(true),
     };
+    let key=input.api_key.filter(|k| !k.is_empty()).or_else(|| old.as_ref()
+        .filter(|o| o.base_url==p.base_url && o.kind==p.kind).and_then(|o| o.api_key.clone()));
+    if let Some(key)=key {
+        crate::secrets::validate_key(&key)?;
+        let slot=uuid::Uuid::new_v4().to_string();
+        // Record cleanup intent before storing. If Spark crashes before the
+        // provider transaction commits, no untracked secret is created.
+        state.db.queue_secret_cleanup(&p,&slot).map_err(e)?;
+        crate::secrets::store(&p,&slot,&key).await?;
+        p.secret_slot=Some(slot);
+    }
     state.db.upsert_provider(&p).map_err(e)?;
-    Ok(state.db.get_provider(&id).map_err(e)?.map(ProviderView::from).ok_or("provider not found after upsert")?)
+    if !drain_secret_cleanup(&state.db).await {
+        eprintln!("Spark: detached Secret Service items pending cleanup");
+    }
+    state.db.get_provider(&id).map_err(e)?.map(ProviderView::from).ok_or("provider not found after upsert".into())
 }
 #[tauri::command]
-pub fn clear_provider_key(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    state.db.clear_provider_key(&id).map_err(e)
+pub async fn clear_provider_key(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let _guard=state.provider_updates.lock().await;
+    state.db.clear_provider_key(&id).map_err(e)?;
+    Ok(if drain_secret_cleanup(&state.db).await { "Credential removed".into() } else { "Credential detached; keyring cleanup pending".into() })
 }
 #[tauri::command]
-pub fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    state.db.delete_provider(&id).map_err(e)
+pub async fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let _guard=state.provider_updates.lock().await;
+    if id=="ollama" { return Err("default local provider cannot be deleted".into()); }
+    state.db.delete_provider(&id).map_err(e)?;
+    Ok(if drain_secret_cleanup(&state.db).await { "Provider removed".into() } else { "Provider removed; keyring cleanup pending".into() })
+}
+#[tauri::command]
+pub async fn retry_secret_cleanup(state: State<'_, AppState>) -> CmdResult<bool> {
+    let _guard=state.provider_updates.lock().await;
+    Ok(drain_secret_cleanup(&state.db).await)
 }
 #[tauri::command]
 pub async fn list_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<ModelInfo>> {
-    let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+    let mut p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
     validate_base_url(&p.base_url)?;
+    require_inference_permission(&p.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference)?;
+    crate::secrets::resolve(&mut p).await?;
     require_inference_permission(&p.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference)?;
     llm::list_models(&p).await.map_err(e)
 }
@@ -266,8 +304,10 @@ pub fn get_theme(state: State<'_, AppState>) -> CmdResult<ThemePalette> {
 // ---- test connection ----
 #[tauri::command]
 pub async fn test_provider(state: State<'_, AppState>, provider_id: String, model: Option<String>) -> CmdResult<String> {
-    let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+    let mut p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
     validate_base_url(&p.base_url)?;
+    require_inference_permission(&p.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference)?;
+    crate::secrets::resolve(&mut p).await?;
     require_inference_permission(&p.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference)?;
     let model = model.filter(|m| !m.is_empty())
         .or_else(|| if p.default_model.is_empty() { None } else { Some(p.default_model.clone()) })
@@ -301,7 +341,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
     }
     let settings = state.db.get_settings().map_err(e)?;
     let provider_id = input.provider_id.unwrap_or_else(|| settings.active_provider_id.clone());
-    let provider = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+    let mut provider = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
     validate_base_url(&provider.base_url)?;
     require_inference_permission(&provider.base_url, settings.allow_remote_inference)?;
     if !provider.enabled { return Err("provider disabled".into()); }
@@ -334,6 +374,14 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         runs.insert(run_id.clone(), cancel_flag.clone());
     }
 
+    if let Err(err)=crate::secrets::resolve(&mut provider).await {
+        state.cancels.lock().map_err(e)?.remove(&run_id);
+        return Err(err);
+    }
+    if let Err(err)=require_inference_permission(&provider.base_url, state.db.get_settings().map_err(e)?.allow_remote_inference) {
+        state.cancels.lock().map_err(e)?.remove(&run_id);
+        return Err(err);
+    }
     if model.is_none() {
         let list_future = llm::list_models(&provider);
         tokio::pin!(list_future);
@@ -446,7 +494,7 @@ mod tests {
         // F-12: https anywhere; http only for loopback; reject the rest.
         assert!(validate_base_url("https://integrate.api.nvidia.com/v1").is_ok());
         assert!(validate_base_url("http://127.0.0.1:11434").is_ok());
-        assert!(validate_base_url("http://localhost:11434").is_ok());
+        assert!(validate_base_url("http://localhost:11434").is_err());
         assert!(validate_base_url("http://evil.example.com/v1").is_err());
         assert!(validate_base_url("ftp://x/y").is_err());
         assert!(validate_base_url("not a url").is_err());

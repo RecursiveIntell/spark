@@ -51,7 +51,7 @@ This launches the source build directly; it does not replace `~/.local/bin/spark
 
 ## Configure providers and dictation
 
-Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider keys are stored in the local Spark database and are sent to the configured endpoint when the provider is used. Use HTTPS for remote providers.
+Open **Settings** to configure Ollama or an OpenAI-compatible provider. New provider keys are stored through Linux Secret Service (`secret-tool`); existing keys must be migrated by saving their provider in Settings. Spark refuses to use legacy plaintext credentials. Retired key cleanup is retriable. Pre-migration backups can contain old keys; rotate them if necessary. Use HTTPS for remote providers.
 
 Click the microphone button to record, then click again to stop and transcribe. The cleanup code path removes temporary audio files on stop, error, and quit; this is covered by an ignored live test (`cargo test --lib live_drop_recording_stops -- --ignored`) because it needs a real microphone, so live verification on your machine is still required. This host's configuration selects local Parakeet inference through Vulkan; verify your own voxtype installation before relying on dictation.
 

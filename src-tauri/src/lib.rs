@@ -7,6 +7,7 @@ mod llm;
 mod models;
 mod hotkey;
 mod prompts;
+mod secrets;
 mod stt;
 mod theme;
 mod global_shortcuts;
@@ -68,6 +69,7 @@ pub fn run() -> Result<(), String> {
                 recording: Mutex::new(None),
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
                 quit_request: Mutex::new(None),
+                provider_updates: tokio::sync::Mutex::new(()),
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };
@@ -145,6 +147,7 @@ pub fn run() -> Result<(), String> {
             commands::upsert_provider,
             commands::delete_provider,
             commands::clear_provider_key,
+            commands::retry_secret_cleanup,
             commands::list_models,
             commands::get_settings,
             commands::set_setting,

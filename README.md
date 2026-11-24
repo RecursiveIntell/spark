@@ -6,11 +6,11 @@ This repository is the source-only baseline of the existing work. It is not a cl
 
 ## Current baseline status
 
-The November 23 audit remediation is staged on a repair branch; see `docs/REMEDIATION-2026-11-23.md` for exact scope and verification limitations. Remote provider requests require explicit Settings opt-in. Wake phrase activation is intentionally disabled until real phrase recognition exists.
+The November 23 audit remediation is staged on a repair branch; see `docs/REMEDIATION-2026-11-23.md` for exact scope and verification limitations. Remote provider requests require explicit Settings opt-in. Wake capture is an optional one-shot local keyword model integration; it requires an operator-supplied, validated Hey Spark ONNX model. No trained model is bundled.
 
 - Notes, clusters, summaries, provider configuration, local dictation, and capture interfaces are implemented in the source.
 - The 2026-11-22 controller check passed the frontend build, 12 frontend tests, and 50 Rust tests; six additional Rust tests are ignored live/host-integration tests (real microphone, transcriber, and Ollama required). The frontend build emitted a CSS warning.
-- The wake-word module is **incomplete**: it has no Settings controls, its audio-energy function is a placeholder, and phrase detection is not implemented. Do not treat the presence of the module or its historical commit message as evidence that "Hey Spark" works.
+- The wake-word source now uses a local openWakeWord keyword model instead of energy as the trigger. A trained Hey Spark model and live accuracy/microphone validation remain required.
 - An installed AppImage on the development host was older than the latest wake-word source commit at the start of this reconciliation. Repository publication alone does not update an installed app.
 - Mouse/overlay behavior, installation parity, and wake-word behavior need focused follow-up changes and live verification.
 - Historical audits and design documents under `docs/` are evidence of their stated scope and time, not proof that every proposed feature or fix is currently installed.

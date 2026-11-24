@@ -17,7 +17,7 @@ pub use capture::capture_ping;
 pub use decisions::{triage_capture, CascadeResult};
 pub use global_shortcuts::{GlobalShortcuts, ShortcutAction};
 pub use hotkey::Mode;
-pub use wake_word::{WakeWordConfig, WakeWordManager, WakeWordState};
+pub use wake_word::{WakeWordManager, WakeWordState};
 
 // build.rs hashes ../dist into this env var so frontend-only edits recompile
 // the crate and re-embed the current assets (Tauri's macro has no Cargo dep-info).
@@ -73,17 +73,8 @@ pub fn run() -> Result<(), String> {
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };
-            // Restore persisted wake-word config into the manager.
-            {
-                let s = db_arc.get_settings().map_err(|e| format!("settings: {e}"))?;
-                let cfg = crate::wake_word::WakeWordConfig::default();
-                if s.wake_word_enabled {
-                    db_arc.set_setting("wake_word_enabled", "0").map_err(|e| format!("settings: {e}"))?;
-                }
-                let model = s.wake_word_model_path.map(std::path::PathBuf::from);
-                state.wake_word.set_config(cfg);
-                state.wake_word.set_model_path(model);
-            }
+            // Never resume ambient listening automatically after restart.
+            db_arc.set_setting("wake_word_enabled", "0").map_err(|e| format!("settings: {e}"))?;
             let recovered = db_arc.recover_pending_dictations().map_err(|e| format!("dictation recovery: {e}"))?;
             if recovered > 0 { log::info!("Recovered {recovered} pending dictation sessions into Inbox"); }
             app.manage(state);
@@ -107,6 +98,7 @@ pub fn run() -> Result<(), String> {
                     .map(|s| {
                         s.recording.lock().map(|g| g.is_some()).unwrap_or(false)
                             || s.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+                            || s.wake_word.busy()
                     })
                     .unwrap_or(false);
                 if dictation_busy {
@@ -171,9 +163,6 @@ pub fn run() -> Result<(), String> {
             commands::wake_word_start,
             commands::wake_word_stop,
             commands::wake_word_status,
-            commands::wake_word_set_config,
-            commands::wake_word_enroll,
-            commands::wake_word_enroll_record,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("error while running spark: {}", e))

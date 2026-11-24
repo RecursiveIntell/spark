@@ -2,8 +2,7 @@
 //!
 //! Design (evidence-led, no parallel STT):
 //!   record  -> `pw-record --rate 16000 --channels 1 --format s16 <file.wav>`
-//!              Runs until the user presses stop (NO duration cap here; voxtype's
-//!              60s limit applies only to its own hotkey flow, not file transcribe).
+//!              Runs until the user presses stop, capped at 5 minutes.
 //!   stop    -> SIGINT pw-record so it finalizes the WAV header, then
 //!              `voxtype transcribe <file.wav>` which uses the configured engine
 //!              (parakeet-ultra-Q4_K_M.gguf) on the Vulkan GPU exactly as set up.
@@ -20,19 +19,9 @@ pub struct Recording {
     /// Set once the recording has been intentionally finalized (stop/cancel),
     /// so Drop does not double-kill or delete an already-handled file.
     finalized: bool,
-    retain_file: bool,
 }
 
 impl Recording {
-    /// Finalize the WAV header (SIGINT) but keep the file — used when recording
-    /// wake-word enrollment samples.
-    pub fn stop_keep(mut self) -> PathBuf {
-        self.kill_and_reap();
-        self.finalized = true;
-        self.retain_file = true;
-        self.path.clone()
-    }
-
     /// Explicitly discard an active recording (used by the Cancel button).
     pub fn discard(mut self) {
         self.kill_and_reap();
@@ -76,9 +65,7 @@ impl Drop for Recording {
             // App quit / dropped mid-recording: never leave the microphone hot.
             self.kill_and_reap();
         }
-        if !self.retain_file {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -106,10 +93,40 @@ fn recordings_dir() -> Result<PathBuf, SttError> {
     Ok(base)
 }
 
+/// Reserve a private file in the app-owned audio directory.
+pub fn reserve_wav() -> Result<PathBuf,SttError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path=recordings_dir()?.join(format!("spark-{}.wav",uuid::Uuid::new_v4()));
+    std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|e|SttError::Io(e.to_string()))?;
+    Ok(path)
+}
+
+// Linux parent-death signal: prevent an orphaned microphone or transcriber
+// process when the app is killed. Only async-signal-safe syscalls in pre_exec.
+pub fn kill_child_on_parent_exit(command:&mut tokio::process::Command) {
+    let parent=std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0 { return Err(std::io::Error::last_os_error()); }
+            if libc::getppid()!=parent { return Err(std::io::Error::from_raw_os_error(libc::ECHILD)); }
+            Ok(())
+        });
+    }
+}
 /// Start recording to a fresh WAV file. Returns the file path.
 pub fn start() -> Result<Recording, SttError> {
-    let path = recordings_dir()?.join(format!("spark-{}.wav", uuid::Uuid::new_v4()));
-    let mut child = Command::new("pw-record")
+    use std::os::unix::process::CommandExt;
+    let path=reserve_wav()?;
+    let mut command=Command::new("pw-record");
+    let parent=std::process::id() as libc::pid_t;
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG,libc::SIGKILL)!=0 { return Err(std::io::Error::last_os_error()); }
+            if libc::getppid()!=parent { return Err(std::io::Error::from_raw_os_error(libc::ECHILD)); }
+            Ok(())
+        });
+    }
+    let mut child = command
         .arg("--rate")
         .arg("16000")
         .arg("--channels")
@@ -121,7 +138,7 @@ pub fn start() -> Result<Recording, SttError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
+        .map_err(|e| { let _=std::fs::remove_file(&path); SttError::Recorder(format!("pw-record: {e}")) })?;
     std::thread::sleep(std::time::Duration::from_millis(100));
     if let Some(status) = child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))? {
         let _ = std::fs::remove_file(&path);
@@ -149,7 +166,7 @@ pub fn start() -> Result<Recording, SttError> {
             }
         }
     });
-    Ok(Recording { child, path, started, finalized: false, retain_file: false })
+    Ok(Recording { child, path, started, finalized: false })
 }
 
 /// Stop the recorder, finalize the WAV, and transcribe with voxtype.
@@ -190,14 +207,27 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
     }
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
 
-    if !rec.path.exists() {
+    let text=transcribe_wav(&rec.path).await?;
+    Ok((text,duration))
+}
+
+pub async fn transcribe_wav(path: &std::path::Path) -> Result<String,SttError> {
+    if !path.exists() {
         return Err(SttError::Io("recording file missing".into()));
     }
-    let meta = std::fs::metadata(&rec.path).map_err(|e| SttError::Io(e.to_string()))?;
+    let meta = std::fs::metadata(path).map_err(|e| SttError::Io(e.to_string()))?;
     // A 16kHz mono s16 WAV header is 44 bytes; anything barely larger is silence/empty.
     if meta.len() < 2048 {
-        let _ = std::fs::remove_file(&rec.path);
-        return Ok((String::new(), duration));
+        let _ = std::fs::remove_file(path);
+        return Ok(String::new());
+    }
+
+    {
+        let wav=hound::WavReader::open(path).map_err(|e|SttError::Io(format!("invalid WAV: {e}")))?;
+        let spec=wav.spec();
+        if spec.channels!=1 || spec.sample_rate!=16000 || spec.bits_per_sample!=16 || spec.sample_format!=hound::SampleFormat::Int || wav.duration()>16_000*301 {
+            return Err(SttError::Io("invalid or oversized recording format".into()));
+        }
     }
 
     // The `voxtype` PATH symlink can point at an AVX2 build even while the
@@ -215,7 +245,7 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
         .or_else(|| if wants_vulkan && vulkan_bin.is_file() { Some(vulkan_bin) } else { None })
         .unwrap_or_else(|| PathBuf::from("voxtype"));
 
-    let out = transcribe_and_cleanup(&bin, &rec.path).await?;
+    let out = transcribe_and_cleanup(&bin, path).await?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -229,13 +259,14 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
     } else {
         stdout.into_owned()
     }.trim().to_string();
-    Ok((transcript, duration))
+    Ok(transcript)
 }
 
 /// Run voxtype and remove the plaintext audio on both success and spawn failure.
 async fn transcribe_and_cleanup(bin: &std::path::Path, wav: &std::path::Path) -> Result<std::process::Output, SttError> {
     let mut command = tokio::process::Command::new(bin);
     command.kill_on_drop(true);
+    kill_child_on_parent_exit(&mut command);
     let task = command
         .arg("-q")
         .arg("transcribe")

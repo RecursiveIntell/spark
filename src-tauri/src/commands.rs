@@ -4,7 +4,6 @@ use crate::llm::{self, ChatRequest};
 use crate::models::*;
 use crate::prompts;
 use crate::theme;
-use crate::wake_word::WakeWordManager;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -284,15 +283,8 @@ pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Cm
         _ => return Err("unknown or restricted setting".into()),
     }
     if value.len() > 4096 { return Err("setting exceeds size limit".into()); }
-    if key == "wake_word_enabled" && value == "1" { return Err("wake-word activation unavailable: phrase recognition is not implemented".into()); }
+    if key == "wake_word_enabled" && value == "1" { return Err("Use the explicit one-shot wake listener control".into()); }
     state.db.set_setting(&key, &value).map_err(e)?;
-    // Keep the in-memory wake-word manager in sync with the persisted truth.
-    if key == "wake_word_enabled" {
-        let mut cfg = state.wake_word.config();
-        cfg.enabled = value == "1";
-        state.wake_word.set_config(cfg);
-        state.wake_word.stop()?;
-    }
     Ok(())
 }
 #[tauri::command]
@@ -622,6 +614,7 @@ pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult
 pub fn dictation_is_active(state: &AppState) -> bool {
     state.recording.lock().map(|g| g.is_some()).unwrap_or(false)
         || state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+        || state.wake_word.busy()
 }
 
 #[tauri::command]
@@ -630,6 +623,7 @@ pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Val
     Ok(serde_json::json!({
         "recording": recording,
         "transcribing": state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire),
+        "wake_word_active": state.wake_word.busy(),
         "recorder_available": crate::stt::recorder_available(),
         "transcriber_available": crate::stt::voxtype_available(),
     }))
@@ -645,7 +639,7 @@ pub fn start_dictation_inner(state: &AppState, owner: &str) -> CmdResult<serde_j
     if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
         return Err("dictation transcription is still finishing".into());
     }
-    if guard.is_some() { return Err("already recording".into()); }
+    if guard.is_some() || state.wake_word.busy() { return Err("microphone is already reserved".into()); }
     let rec = crate::stt::start().map_err(e)?;
     let id = uuid::Uuid::new_v4().to_string();
     *guard = Some(ActiveRecording { owner: owner.into(), id: id.clone(), recording: rec });
@@ -799,60 +793,18 @@ pub async fn triage_capture(state: State<'_, AppState>, idea_id: String, expecte
     Ok(result)
 }
 
-// ---- wake-word detection ----
+// ---- one-shot local wake word ----
 #[tauri::command]
 pub async fn wake_word_start(state: State<'_, AppState>, app: AppHandle) -> CmdResult<String> {
-    WakeWordManager::start(app, state.wake_word.clone()).await
+    crate::wake_word::WakeWordManager::start(app,state.wake_word.clone()).await
 }
-
 #[tauri::command]
 pub fn wake_word_stop(state: State<'_, AppState>) -> CmdResult<String> {
     state.wake_word.stop()
 }
-
 #[tauri::command]
 pub fn wake_word_status(state: State<'_, AppState>) -> crate::wake_word::WakeWordStatus {
     state.wake_word.status()
-}
-
-#[tauri::command]
-pub async fn wake_word_set_config(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    config: crate::wake_word::WakeWordConfig,
-) -> CmdResult<String> {
-    if config.enabled { return Err("wake-word activation unavailable: phrase recognition is not implemented".into()); }
-    let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
-    state.wake_word.set_config(config.clone());
-    state.db.set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" }).map_err(e)?;
-    if was_running && !config.enabled {
-        state.wake_word.stop()?;
-    }
-    if config.enabled && !was_running {
-        WakeWordManager::start(app, state.wake_word.clone()).await?;
-    }
-    Ok("Wake-word configuration updated".to_string())
-}
-
-#[tauri::command]
-pub fn wake_word_enroll(
-    model_path: String,
-    wake_word: String,
-    sample_paths: Vec<String>,
-) -> CmdResult<String> {
-    let _ = (model_path, wake_word, sample_paths);
-    Err("wake-word enrollment unavailable until phrase recognition is implemented".into())
-}
-
-/// Record `count` samples of the wake phrase and write the model file.
-#[tauri::command]
-pub async fn wake_word_enroll_record(
-    state: State<'_, AppState>,
-    count: usize,
-    wake_word: String,
-) -> CmdResult<String> {
-    let _ = (state, count, wake_word);
-    Err("wake-word enrollment unavailable until phrase recognition is implemented".into())
 }
 
 #[cfg(test)]

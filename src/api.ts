@@ -76,8 +76,8 @@ export const api = {
   getIdea: (id: string) => invoke<Idea | null>("get_idea", { id }),
   createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string }) =>
     invoke<Idea>("create_idea", { input }),
-  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean }) =>
-    invoke<void>("update_idea", { input }),
+  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string }) =>
+    invoke<string>("update_idea", { input }),
   deleteIdea: (id: string) => invoke<void>("delete_idea", { id }),
   search: (query: string, limit = 30) => invoke<SearchResult[]>("search", { query, limit }),
   countIdeas: () => invoke<number>("count_ideas"),
@@ -116,7 +116,7 @@ export const api = {
   wakeWordStart: () => invoke<string>("wake_word_start"),
   wakeWordStop: () => invoke<string>("wake_word_stop"),
   wakeWordStatus: () => invoke<WakeWordStatus>("wake_word_status"),
-  wakeWordSetConfig: (config: any) => invoke<string>("wake_word_set_config", { config }),
+  wakeWordSetConfig: (config: Pick<WakeWordStatus, "enabled" | "wake_word" | "silence_timeout_secs" | "min_duration_secs" | "max_duration_secs" | "energy_threshold" | "min_trigger_frames">) => invoke<string>("wake_word_set_config", { config }),
   wakeWordEnroll: (modelPath: string, wakeWord: string, samplePaths: string[]) => invoke<string>("wake_word_enroll", { modelPath, wakeWord, samplePaths }),
   wakeWordEnrollRecord: (count: number, wakeWord: string) => invoke<string>("wake_word_enroll_record", { count, wakeWord }),
 
@@ -132,7 +132,7 @@ export const api = {
   triageCapture: (text: string) => invoke<TriageResult>("triage_capture", { text }),
 };
 
-export interface StreamToken { run_id: string; delta: string; }
+export interface StreamToken { run_id: string; idea_id: string; delta: string; }
 export interface StreamDone { run_id: string; summary: Summary; }
 export interface StreamError { run_id: string; message: string; }
 

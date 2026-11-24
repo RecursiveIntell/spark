@@ -84,14 +84,11 @@ pub struct UpdateIdea {
     pub tags: Vec<String>,
     pub cluster_id: Option<String>,
     pub pinned: bool,
+    pub expected_updated_at: String,
 }
 #[tauri::command]
-pub fn update_idea(state: State<'_, AppState>, input: UpdateIdea) -> CmdResult<()> {
-    state.db.update_idea(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned)
-        .map_err(|err| match err {
-            rusqlite::Error::QueryReturnedNoRows => "idea not found — it may have been deleted".to_string(),
-            other => other.to_string(),
-        })
+pub fn update_idea(state: State<'_, AppState>, input: UpdateIdea) -> CmdResult<String> {
+    state.db.update_idea(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned, &input.expected_updated_at)
 }
 #[tauri::command]
 pub fn delete_idea(state: State<'_, AppState>, id: String) -> CmdResult<()> {
@@ -327,9 +324,10 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
 
     let app2 = app.clone();
     let rid = run_id.clone();
+    let token_idea_id = input.idea_id.clone();
     let start = std::time::Instant::now();
     let result = llm::chat(&provider, &req, move |delta| {
-        let _ = app2.emit("spark://token", StreamToken { run_id: rid.clone(), delta: delta.to_string() });
+        let _ = app2.emit("spark://token", StreamToken { run_id: rid.clone(), idea_id: token_idea_id.clone(), delta: delta.to_string() });
     }, || cancel_flag.load(std::sync::atomic::Ordering::Relaxed)).await;
 
     state.cancels.lock().unwrap().remove(&run_id);

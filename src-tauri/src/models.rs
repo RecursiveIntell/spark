@@ -118,6 +118,7 @@ pub struct SearchResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamToken {
     pub run_id: String,
+    pub idea_id: String,
     pub delta: String,
 }
 

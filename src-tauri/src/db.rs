@@ -261,6 +261,10 @@ impl Db {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
         let conn = self.conn();
+        if let Some(cluster) = cluster_id {
+            let valid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster WHERE id=?1 AND archived=0)", params![cluster], |r| r.get(0))?;
+            if !valid { return Err(rusqlite::Error::InvalidParameterName("missing or archived cluster".into())); }
+        }
         conn.execute(
             "INSERT INTO idea (id,cluster_id,title,body,tags,pinned,created_at,updated_at,source) VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7)",
             params![id, cluster_id, title, body, tags_to_json(tags), t, source],
@@ -277,18 +281,28 @@ impl Db {
         ).optional()
     }
 
-    pub fn update_idea(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool) -> rusqlite::Result<()> {
+    pub fn update_idea(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str) -> Result<String, String> {
         let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7",
-            params![title, body, tags_to_json(tags), cluster_id, pinned as i64, now(), id],
-        )?;
-        if changed == 0 {
-            // The row is gone (deleted elsewhere). Surface it instead of
-            // silently reporting success — the UI must recover, not lie "saved".
-            return Err(rusqlite::Error::QueryReturnedNoRows);
+        let previous: Option<(String, Option<String>)> = conn.query_row(
+            "SELECT updated_at, cluster_id FROM idea WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))
+        ).optional().map_err(|e| e.to_string())?;
+        let (revision, previous_cluster) = previous.ok_or("idea not found — it may have been deleted")?;
+        if revision != expected_updated_at { return Err("idea revision conflict; reload or preserve your draft".into()); }
+        if let Some(cluster) = cluster_id.filter(|id| Some(*id) != previous_cluster.as_deref()) {
+            let valid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster WHERE id=?1 AND archived=0)", params![cluster], |r| r.get(0)).map_err(|e| e.to_string())?;
+            if !valid { return Err("missing or archived cluster".into()); }
         }
-        Ok(())
+        let mut revision_time = time::OffsetDateTime::now_utc();
+        if let Ok(previous_time) = time::OffsetDateTime::parse(&revision, &time::format_description::well_known::Rfc3339) {
+            if revision_time <= previous_time { revision_time = previous_time + time::Duration::nanoseconds(1); }
+        }
+        let updated = revision_time.format(&time::format_description::well_known::Rfc3339).map_err(|e| e.to_string())?;
+        let changed = conn.execute(
+            "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7 AND updated_at=?8",
+            params![title, body, tags_to_json(tags), cluster_id, pinned as i64, updated, id, expected_updated_at],
+        ).map_err(|e| e.to_string())?;
+        if changed != 1 { return Err("idea revision conflict; reload or preserve your draft".into()); }
+        Ok(updated)
     }
 
     pub fn delete_idea(&self, id: &str) -> rusqlite::Result<()> {
@@ -509,7 +523,7 @@ mod tests {
         let got = db.get_idea(&idea.id).unwrap().unwrap();
         assert_eq!(got.title, "LSTM on S3");
         assert_eq!(got.tags.len(), 2);
-        db.update_idea(&idea.id, "LSTM on S3 v2", "updated body", &["esp32".into()], Some(&c.id), true).unwrap();
+        db.update_idea(&idea.id, "LSTM on S3 v2", "updated body", &["esp32".into()], Some(&c.id), true, &idea.updated_at).unwrap();
         let got2 = db.get_idea(&idea.id).unwrap().unwrap();
         assert!(got2.pinned);
         assert_eq!(got2.title, "LSTM on S3 v2");
@@ -635,8 +649,29 @@ mod tests {
         let db = open_memory().unwrap();
         let idea = db.create_idea(Some("inbox"), "t", "b", &[], "app").unwrap();
         db.delete_idea(&idea.id).unwrap();
-        let res = db.update_idea(&idea.id, "t2", "b2", &[], Some("inbox"), false);
-        assert!(matches!(res, Err(rusqlite::Error::QueryReturnedNoRows)));
+        let res = db.update_idea(&idea.id, "t2", "b2", &[], Some("inbox"), false, &idea.updated_at);
+        assert!(res.unwrap_err().contains("idea not found"));
+    }
+
+    #[test]
+    fn stale_revision_cannot_overwrite_newer_text() {
+        let db = open_memory().unwrap();
+        let idea = db.create_idea(Some("inbox"), "t", "original", &[], "app").unwrap();
+        let revision = db.update_idea(&idea.id, "t", "first", &[], Some("inbox"), false, &idea.updated_at).unwrap();
+        assert_ne!(revision, idea.updated_at);
+        assert!(db.update_idea(&idea.id, "t", "stale", &[], Some("inbox"), false, &idea.updated_at).unwrap_err().contains("revision conflict"));
+        assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body, "first");
+    }
+
+    #[test]
+    fn changing_provider_origin_drops_saved_key() {
+        let db = open_memory().unwrap();
+        let mut p = Provider { id: "test".into(), kind: "openai_compat".into(), name: "test".into(), base_url: "https://one.example/v1".into(), api_key: Some("secret".into()), default_model: "".into(), enabled: true };
+        db.upsert_provider(&p).unwrap();
+        p.base_url = "https://two.example/v1".into();
+        p.api_key = None;
+        db.upsert_provider(&p).unwrap();
+        assert!(db.get_provider("test").unwrap().unwrap().api_key.is_none());
     }
 
     #[test]

@@ -106,8 +106,23 @@ pub fn update_idea(state: State<'_, AppState>, window: tauri::WebviewWindow, inp
     state.db.update_idea_with_dictation(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned, &input.expected_updated_at,window.label(),&input.dictation_sessions)
 }
 #[tauri::command]
-pub fn delete_idea(state: State<'_, AppState>, id: String) -> CmdResult<()> {
-    state.db.delete_idea(&id).map_err(e)
+pub fn delete_idea(state: State<'_, AppState>, id: String, expected_revision: String) -> CmdResult<()> {
+    state.db.trash_idea(&id,&expected_revision).map_err(|err| match err {
+        rusqlite::Error::QueryReturnedNoRows => "idea changed or is already in Trash".into(),
+        other => other.to_string()
+    })
+}
+#[tauri::command]
+pub fn list_trash(state: State<'_, AppState>) -> CmdResult<Vec<(String,String,String)>> {
+    state.db.list_trash().map_err(e)
+}
+#[tauri::command]
+pub fn restore_idea(state: State<'_, AppState>,id:String) -> CmdResult<()> {
+    state.db.restore_idea(&id).map_err(e)
+}
+#[tauri::command]
+pub fn purge_idea(state: State<'_, AppState>,id:String) -> CmdResult<()> {
+    state.db.purge_idea(&id).map_err(e)
 }
 #[tauri::command]
 pub fn search(state: State<'_, AppState>, query: String, limit: Option<i64>) -> CmdResult<Vec<SearchResult>> {

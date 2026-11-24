@@ -39,9 +39,6 @@ pub fn run() -> Result<(), String> {
         .ok_or("user data directory unavailable")?
         .join("spark")
         .join("spark.db");
-    let database = db::open(&db_path).map_err(|e| format!("failed to open spark database: {}", e))?;
-    let db_arc = Arc::new(database);
-
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // Second launch: focus main window, or show capture for --capture.
@@ -63,6 +60,7 @@ pub fn run() -> Result<(), String> {
             }
         }))
         .setup(move |app| {
+            let db_arc = Arc::new(db::open(&db_path).map_err(|e| format!("failed to open Spark database: {e}"))?);
             let handle = app.handle().clone();
             let state = AppState {
                 db: db_arc.as_ref().clone(),
@@ -135,6 +133,9 @@ pub fn run() -> Result<(), String> {
             commands::create_idea,
             commands::update_idea,
             commands::delete_idea,
+            commands::list_trash,
+            commands::restore_idea,
+            commands::purge_idea,
             commands::search,
             commands::count_ideas,
             commands::list_summaries,

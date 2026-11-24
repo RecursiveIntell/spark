@@ -77,7 +77,10 @@ export const api = {
     invoke<Idea>("create_idea", { input }),
   updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string; dictation_sessions?: string[] }) =>
     invoke<string>("update_idea", { input }),
-  deleteIdea: (id: string) => invoke<void>("delete_idea", { id }),
+  deleteIdea: (id: string, expectedRevision: string) => invoke<void>("delete_idea", { id, expectedRevision }),
+  listTrash: () => invoke<[string,string,string][]>("list_trash"),
+  restoreIdea: (id:string) => invoke<void>("restore_idea",{id}),
+  purgeIdea: (id:string) => invoke<void>("purge_idea",{id}),
   search: (query: string, limit = 30) => invoke<SearchResult[]>("search", { query, limit }),
   countIdeas: () => invoke<number>("count_ideas"),
 

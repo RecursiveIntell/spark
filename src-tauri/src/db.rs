@@ -23,6 +23,7 @@ fn tags_from_json(s: &str) -> Vec<String> {
 }
 
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
+    let existing = std::fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false);
     let io_error = |err: std::io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(err));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(io_error)?;
@@ -43,6 +44,8 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
         file.set_permissions(std::fs::Permissions::from_mode(0o600)).map_err(io_error)?;
     }
     let conn = Connection::open(path)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if existing && version < 3 { backup_before_migration(&conn,path,version)?; }
     init(&conn)?;
     // Idea text and provider credentials are private local data. Keep the app's
     // data directory owner-only and the SQLite file unreadable by other users.
@@ -59,6 +62,30 @@ pub fn open(path: &Path) -> rusqlite::Result<Db> {
     Ok(Db(std::sync::Arc::new(Mutex::new(conn))))
 }
 
+fn backup_before_migration(conn: &Connection, path: &Path, version: i64) -> rusqlite::Result<()> {
+    let io_error = |err: std::io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(err));
+    let dir = path.parent().ok_or(rusqlite::Error::InvalidQuery)?.join("backups");
+    std::fs::create_dir_all(&dir).map_err(io_error)?;
+    if std::fs::symlink_metadata(&dir).map_err(io_error)?.file_type().is_symlink() {
+        return Err(io_error(std::io::Error::other("backup directory must not be a symlink")));
+    }
+    let backup = dir.join(format!("before-v{version}-{}.db",uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, OpenOptionsExt};
+        std::fs::set_permissions(&dir,std::fs::Permissions::from_mode(0o700)).map_err(io_error)?;
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&backup).map_err(io_error)?;
+    }
+    conn.execute("VACUUM INTO ?1",params![backup.to_string_lossy().as_ref()])?;
+    let check = Connection::open_with_flags(&backup,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let integrity: String = check.pragma_query_value(None,"integrity_check",|row| row.get(0))?;
+    if integrity != "ok" { return Err(rusqlite::Error::InvalidQuery); }
+    drop(check);
+    std::fs::File::open(&backup).and_then(|file| file.sync_all()).map_err(io_error)?;
+    std::fs::File::open(&dir).and_then(|file| file.sync_all()).map_err(io_error)?;
+    Ok(())
+}
+
 #[cfg(test)]
 pub fn open_memory() -> rusqlite::Result<Db> {
     let conn = Connection::open_in_memory()?;
@@ -68,7 +95,7 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version > 2 { return Err(rusqlite::Error::InvalidQuery); }
+    if version > 3 { return Err(rusqlite::Error::InvalidQuery); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -150,6 +177,7 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
     seed_defaults(conn)?;
     if version == 0 { migrate_v1(conn)?; }
     if version < 2 { migrate_v2(conn)?; }
+    if version < 3 { migrate_v3(conn)?; }
     Ok(())
 }
 
@@ -223,6 +251,16 @@ fn migrate_v2(conn: &Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+fn migrate_v3(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(r"
+        ALTER TABLE idea ADD COLUMN deleted_at TEXT;
+        CREATE INDEX idx_idea_trash ON idea(deleted_at);
+        PRAGMA user_version=3;
+    ")?;
+    tx.commit()
+}
+
 fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
     // Default inbox cluster.
     let has_inbox: bool = conn
@@ -290,7 +328,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id,c.name,c.color,c.description,c.created_at,c.archived,
-                    (SELECT COUNT(*) FROM idea i WHERE i.cluster_id=c.id) AS cnt
+                    (SELECT COUNT(*) FROM idea i WHERE i.cluster_id=c.id AND i.deleted_at IS NULL) AS cnt
              FROM cluster c WHERE c.archived=0 ORDER BY c.created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -325,12 +363,18 @@ impl Db {
     }
 
     pub fn archive_cluster(&self, id: &str) -> rusqlite::Result<()> {
-        let conn = self.conn();
-        conn.execute("UPDATE cluster SET archived=1 WHERE id=?1 AND id<>'inbox'", params![id])?;
-        Ok(())
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if tx.execute("UPDATE cluster SET archived=1 WHERE id=?1 AND id<>'inbox' AND archived=0",params![id])? == 0 {
+            if id == "inbox" { return Ok(()); }
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute("UPDATE settings SET v='' WHERE k='active_cluster_id' AND v=?1",params![id])?;
+        tx.commit()
     }
 
     // ---- ideas ----
+    #[cfg(test)]
     pub fn create_idea(&self, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str) -> rusqlite::Result<Idea> {
         Self::write_idea(&self.conn(),cluster_id,title,body,tags,source)
     }
@@ -367,7 +411,10 @@ impl Db {
         ).optional().map_err(|e| e.to_string())?;
         if let Some((hash,idea_id)) = existing {
             if hash != input_hash { return Err("capture request id reused with different content".into()); }
-            return idea_id.map(|id| (id,false)).ok_or("capture was previously committed but later deleted".into());
+            let id = idea_id.ok_or("capture was previously committed but later purged")?;
+            let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM idea WHERE id=?1 AND deleted_at IS NULL)",params![id],|r| r.get(0)).map_err(|e| e.to_string())?;
+            if !active { return Err("capture was previously committed and is now in Trash".into()); }
+            return Ok((id,false));
         }
         let idea = Self::write_idea(&tx,Some("inbox"),"",body,&[],"cli").map_err(|e| e.to_string())?;
         tx.execute("INSERT INTO capture_receipt VALUES(?1,?2,?3,?4)",params![request_id,input_hash,idea.id,now()]).map_err(|e| e.to_string())?;
@@ -408,7 +455,7 @@ impl Db {
     pub fn get_idea(&self, id: &str) -> rusqlite::Result<Option<Idea>> {
         let conn = self.conn();
         conn.query_row(
-            "SELECT id,cluster_id,title,body,tags,pinned,created_at,updated_at,source FROM idea WHERE id=?1",
+            "SELECT id,cluster_id,title,body,tags,pinned,created_at,updated_at,source FROM idea WHERE id=?1 AND deleted_at IS NULL",
             params![id],
             |r| Ok(Idea { id: r.get(0)?, cluster_id: r.get(1)?, title: r.get(2)?, body: r.get(3)?, tags: tags_from_json(&r.get::<_, String>(4)?), pinned: r.get::<_, i64>(5)? != 0, created_at: r.get(6)?, updated_at: r.get(7)?, source: r.get(8)? }),
         ).optional()
@@ -424,9 +471,15 @@ impl Db {
         let mut guard = self.conn();
         let conn = guard.transaction().map_err(|e| e.to_string())?;
         let previous: Option<(String, Option<String>)> = conn.query_row(
-            "SELECT updated_at, cluster_id FROM idea WHERE id=?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))
+            "SELECT updated_at, cluster_id FROM idea WHERE id=?1 AND deleted_at IS NULL", params![id], |r| Ok((r.get(0)?, r.get(1)?))
         ).optional().map_err(|e| e.to_string())?;
-        let (revision, previous_cluster) = previous.ok_or("idea not found — it may have been deleted")?;
+        let (revision, previous_cluster) = match previous {
+            Some(value) => value,
+            None => {
+                let deleted: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM idea WHERE id=?1 AND deleted_at IS NOT NULL)",params![id],|r| r.get(0)).map_err(|e| e.to_string())?;
+                return Err(if deleted { "idea is in Trash; restore it before saving" } else { "idea not found — it may have been purged" }.into());
+            }
+        };
         if revision != expected_updated_at { return Err("idea revision conflict; reload or preserve your draft".into()); }
         if let Some(cluster) = cluster_id.filter(|id| Some(*id) != previous_cluster.as_deref()) {
             let valid: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM cluster WHERE id=?1 AND archived=0)", params![cluster], |r| r.get(0)).map_err(|e| e.to_string())?;
@@ -438,7 +491,7 @@ impl Db {
         }
         let updated = revision_time.format(&time::format_description::well_known::Rfc3339).map_err(|e| e.to_string())?;
         let changed = conn.execute(
-            "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7 AND updated_at=?8",
+            "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7 AND updated_at=?8 AND deleted_at IS NULL",
             params![title, body, tags_to_json(tags), cluster_id, pinned as i64, updated, id, expected_updated_at],
         ).map_err(|e| e.to_string())?;
         if changed != 1 { return Err("idea revision conflict; reload or preserve your draft".into()); }
@@ -447,10 +500,31 @@ impl Db {
         Ok(updated)
     }
 
-    pub fn delete_idea(&self, id: &str) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    pub fn delete_idea(&self,id:&str) -> rusqlite::Result<()> {
+        let revision = self.get_idea(id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?.updated_at;
+        self.trash_idea(id,&revision)
+    }
+    pub fn trash_idea(&self, id: &str, expected_revision: &str) -> rusqlite::Result<()> {
         let conn = self.conn();
-        conn.execute("DELETE FROM idea WHERE id=?1", params![id])?;
+        if conn.execute("UPDATE idea SET deleted_at=?1 WHERE id=?2 AND updated_at=?3 AND deleted_at IS NULL",params![now(),id,expected_revision])? != 1 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
         Ok(())
+    }
+    pub fn restore_idea(&self,id:&str) -> rusqlite::Result<()> {
+        if self.conn().execute("UPDATE idea SET deleted_at=NULL WHERE id=?1 AND deleted_at IS NOT NULL",params![id])? != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+        Ok(())
+    }
+    pub fn purge_idea(&self,id:&str) -> rusqlite::Result<()> {
+        if self.conn().execute("DELETE FROM idea WHERE id=?1 AND deleted_at IS NOT NULL",params![id])? != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
+        Ok(())
+    }
+    pub fn list_trash(&self) -> rusqlite::Result<Vec<(String,String,String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT id,title,deleted_at FROM idea WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC LIMIT 500")?;
+        let rows = stmt.query_map([],|r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        rows.collect()
     }
 
     pub fn list_ideas(&self, cluster_id: Option<&str>, limit: i64) -> rusqlite::Result<Vec<IdeaListItem>> {
@@ -460,8 +534,8 @@ impl Db {
                         (SELECT COUNT(*) FROM summary s WHERE s.idea_id=i.id) AS sc
                  FROM idea i ";
         let sql = match cluster_id {
-            Some(_) => format!("{base} WHERE i.cluster_id=?1 ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?2"),
-            None => format!("{base} ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?1"),
+            Some(_) => format!("{base} WHERE i.cluster_id=?1 AND i.deleted_at IS NULL ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?2"),
+            None => format!("{base} WHERE i.deleted_at IS NULL ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?1"),
         };
         let mut stmt = conn.prepare(&sql)?;
         let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<IdeaListItem> {
@@ -486,7 +560,7 @@ impl Db {
 
     pub fn count_ideas(&self) -> rusqlite::Result<i64> {
         let conn = self.conn();
-        conn.query_row("SELECT COUNT(*) FROM idea", [], |r| r.get(0))
+        conn.query_row("SELECT COUNT(*) FROM idea WHERE deleted_at IS NULL", [], |r| r.get(0))
     }
 
     pub fn search(&self, query: &str, limit: i64) -> rusqlite::Result<Vec<SearchResult>> {
@@ -506,7 +580,7 @@ impl Db {
                     (SELECT COUNT(*) FROM summary s WHERE s.idea_id=i.id) AS sc,
                     snippet(idea_fts, 1, '⸢', '⸥', '…', 12) AS snip
              FROM idea_fts JOIN idea i ON i.rowid=idea_fts.rowid
-             WHERE idea_fts MATCH ?1
+             WHERE idea_fts MATCH ?1 AND i.deleted_at IS NULL
              ORDER BY rank LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![fts_q, limit], |r| {
@@ -541,6 +615,8 @@ impl Db {
     pub fn insert_summary_receipt(&self, s: &Summary, receipt: &SummaryReceipt) -> rusqlite::Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let active: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM idea WHERE id=?1 AND deleted_at IS NULL)",params![s.idea_id],|r| r.get(0))?;
+        if !active { return Err(rusqlite::Error::QueryReturnedNoRows); }
         Self::write_summary(&tx, s)?;
         tx.execute(
             "INSERT INTO summary_receipt (summary_id,run_id,idea_id,input_revision,input_hash,prompt_hash_full,system_prompt,provider_id,provider_kind,base_url,temperature) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
@@ -567,7 +643,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT id,idea_id,mode,provider,model,prompt_hash,content,tokens_in,tokens_out,latency_ms,created_at,status
-             FROM summary WHERE idea_id=?1 ORDER BY created_at DESC",
+             FROM summary WHERE idea_id=?1 AND EXISTS(SELECT 1 FROM idea WHERE idea.id=summary.idea_id AND deleted_at IS NULL) ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map(params![idea_id], |r| {
             Ok(Summary { id: r.get(0)?, idea_id: r.get(1)?, mode: r.get(2)?, provider: r.get(3)?, model: r.get(4)?, prompt_hash: r.get(5)?, content: r.get(6)?, tokens_in: r.get(7)?, tokens_out: r.get(8)?, latency_ms: r.get(9)?, created_at: r.get(10)?, status: r.get(11)? })
@@ -577,7 +653,7 @@ impl Db {
 
     pub fn delete_summary(&self, id: &str) -> rusqlite::Result<()> {
         let conn = self.conn();
-        conn.execute("DELETE FROM summary WHERE id=?1", params![id])?;
+        if conn.execute("DELETE FROM summary WHERE id=?1",params![id])? != 1 { return Err(rusqlite::Error::QueryReturnedNoRows); }
         Ok(())
     }
 
@@ -821,7 +897,7 @@ mod tests {
         let idea = db.create_idea(Some("inbox"), "t", "b", &[], "app").unwrap();
         db.delete_idea(&idea.id).unwrap();
         let res = db.update_idea(&idea.id, "t2", "b2", &[], Some("inbox"), false, &idea.updated_at);
-        assert!(res.unwrap_err().contains("idea not found"));
+        assert!(res.unwrap_err().contains("Trash"));
     }
 
     #[test]
@@ -848,6 +924,22 @@ mod tests {
         receipt.input_revision = idea.updated_at;
         db.insert_summary_receipt(&summary,&receipt).unwrap();
         assert_eq!(db.get_summary_receipt(&summary.id).unwrap().unwrap().input_revision,receipt.input_revision);
+    }
+
+    #[test]
+    fn trash_restore_and_purge_preserve_boundaries() {
+        let db = open_memory().unwrap();
+        let idea = db.create_idea(Some("inbox"),"title","unique-needle",&[],"app").unwrap();
+        db.trash_idea(&idea.id,&idea.updated_at).unwrap();
+        assert!(db.get_idea(&idea.id).unwrap().is_none());
+        assert!(db.search("unique",10).unwrap().is_empty());
+        assert_eq!(db.list_trash().unwrap().len(),1);
+        db.restore_idea(&idea.id).unwrap();
+        assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body,"unique-needle");
+        assert!(db.purge_idea(&idea.id).is_err());
+        db.trash_idea(&idea.id,&idea.updated_at).unwrap();
+        db.purge_idea(&idea.id).unwrap();
+        assert!(db.list_trash().unwrap().is_empty());
     }
 
     #[test]

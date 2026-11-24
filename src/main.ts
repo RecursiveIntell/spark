@@ -20,6 +20,7 @@ const S = {
   modes: [] as [string, string][],
   mode: "distill",
   streaming: false,
+  deleting: false,
   runId: null as string | null,
   ignoredRuns: new Set<string>(),
   streamText: "",
@@ -351,20 +352,20 @@ async function loadIdeas() {
 
 let selectionGeneration = 0;
 async function openIdea(id: string) {
-  if (S.dictationBusy) { toast("Finish dictation before switching ideas.", true); return; }
+  if (S.dictationBusy || S.streaming || S.deleting) { toast("Finish the active operation before switching ideas.", true); return; }
   const generation = ++selectionGeneration;
   invalidateTriageResult();
   const editGeneration = S.editGen;
   await flushSave();
   if (S.dirty || generation !== selectionGeneration) return;
   const idea = await api.getIdea(id);
-  if (generation !== selectionGeneration || S.dirty || S.dictationBusy || editGeneration !== S.editGen) return;
+  if (generation !== selectionGeneration || S.dirty || S.dictationBusy || S.streaming || S.deleting || editGeneration !== S.editGen) return;
   if (!idea) {
     toast("Idea no longer exists; current editor retained.", true);
     return;
   }
   const summaries = await api.listSummaries(idea.id);
-  if (generation !== selectionGeneration || S.dirty || S.dictationBusy || editGeneration !== S.editGen) return;
+  if (generation !== selectionGeneration || S.dirty || S.dictationBusy || S.streaming || S.deleting || editGeneration !== S.editGen) return;
   S.current = idea;
   S.summaries = summaries;
   S.shownSummaryIdx = 0;
@@ -377,7 +378,7 @@ async function openIdea(id: string) {
 }
 
 async function newIdea() {
-  if (S.dictationBusy) { toast("Finish dictation before creating an idea.", true); return; }
+  if (S.dictationBusy || S.streaming || S.deleting) { toast("Finish the active operation before creating an idea.", true); return; }
   await flushSave();
   if (S.dirty) return;
   const idea = await api.createIdea({ cluster_id: S.activeCluster ?? "inbox", source: "app" });
@@ -944,6 +945,11 @@ async function renderSettings() {
       </div>
       <div style="font-size:11px;color:var(--muted)">The desktop portal asks you to choose a key. It is active only while this Spark process runs; click Change again after restarting Spark. Spark does not edit Hyprland bindings.</div>
     </div>
+    <div class="settings-section">
+      <h3>Trash</h3>
+      <p>Restore deleted ideas, or permanently purge their stored revisions and summaries.</p>
+      <div id="trash-list">Loading…</div>
+    </div>
     <div class="settings-section kbd-help">
       <h3>Keyboard</h3>
       <table>
@@ -958,6 +964,34 @@ async function renderSettings() {
         <tr><td><kbd>Super+Alt+D</kbd></td><td>Dictation toggle (portal)</td></tr>
       </table>
     </div>`;
+
+  const trash = body.querySelector("#trash-list") as HTMLElement;
+  try {
+    const entries = await api.listTrash();
+    trash.replaceChildren();
+    if (!entries.length) trash.textContent = "Trash is empty.";
+    for (const [id,title,deletedAt] of entries) {
+      const row = document.createElement("div");
+      row.className = "settings-row";
+      const label = document.createElement("span");
+      label.textContent = (title || "Untitled idea") + " · " + new Date(deletedAt).toLocaleString();
+      const restore = document.createElement("button");
+      restore.textContent = "Restore";
+      restore.onclick = async () => {
+        try { await api.restoreIdea(id); await refreshClusters(); await loadIdeas(); await renderSettings(); }
+        catch (err) { toast("Restore failed: " + String(err),true); }
+      };
+      const purge = document.createElement("button");
+      purge.textContent = "Purge";
+      purge.onclick = async () => {
+        if (!confirm("Permanently purge this idea, revisions and summaries? Existing backup copies are unaffected.")) return;
+        try { await api.purgeIdea(id); await renderSettings(); }
+        catch (err) { toast("Purge failed: " + String(err),true); }
+      };
+      row.append(label,restore,purge);
+      trash.appendChild(row);
+    }
+  } catch (err) { trash.textContent = "Trash unavailable: " + String(err); }
 
   // wire provider cards
   body.querySelectorAll(".provider-card").forEach((card) => {
@@ -1407,6 +1441,11 @@ async function initMain() {
 
   await refreshProviders();
   await refreshClusters();
+  if (S.activeCluster && !S.clusters.some(cluster => cluster.id === S.activeCluster)) {
+    S.activeCluster = null;
+    await api.setSetting("active_cluster_id","");
+    renderClusters();
+  }
   await loadIdeas();
   renderModes();
 
@@ -1602,24 +1641,34 @@ async function initMain() {
     await loadIdeas();
   });
   $("#btn-delete").addEventListener("click", async () => {
-    if (!S.current || S.dictationBusy) return;
-    if (!confirm("Delete this idea and its summaries?")) return;
-    await flushSave();
-    if (!S.current || S.dirty) return;
-    const id = S.current.id;
-    try { await api.deleteIdea(id); }
-    catch (err) { toast("Delete failed: " + String(err), true); return; }
-    if (S.current?.id !== id) return;
-    S.current = null;
-    S.dirty = false;
-    await refreshClusters();
-    await loadIdeas();
-    if (S.ideas.length > 0) await openIdea(S.ideas[0].id);
-    else {
-      // Keep an autosavable draft after deleting the last idea. Leaving active
-      // editors with S.current=null would accept typing without persisting it.
-      await newIdea();
+    if (!S.current || S.dictationBusy || S.streaming || S.deleting) return;
+    const requestedId = S.current.id;
+    if (!confirm("Move this idea and its summaries to Trash?")) return;
+    S.deleting = true;
+    selectionGeneration++;
+    const title = $("#editor-title") as HTMLInputElement;
+    const body = $("#editor-body") as HTMLTextAreaElement;
+    title.readOnly = true; body.readOnly = true;
+    try {
+      await flushSave();
+      if (!S.current || S.dirty || S.current.id !== requestedId) return;
+      await api.deleteIdea(requestedId,S.current.updated_at);
+      S.current = null;
+      S.dirty = false;
+      title.value = ""; body.value = "";
+      S.summaries = [];
+      S.shownSummaryIdx = 0;
+      renderDistill();
+      await refreshClusters();
+      await loadIdeas();
+    } catch (err) {
+      toast("Move to Trash failed: " + String(err),true);
+      return;
+    } finally {
+      title.readOnly = false; body.readOnly = false; S.deleting = false;
     }
+    if (S.ideas.length > 0) await openIdea(S.ideas[0].id);
+    else await newIdea();
   });
 
   $("#mode-select").addEventListener("change", (ev) => {

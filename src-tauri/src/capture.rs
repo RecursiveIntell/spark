@@ -124,7 +124,7 @@ fn handle(mut stream: UnixStream, app: &AppHandle, db: &Db) {
         return;
     }
     use sha2::{Digest,Sha256};
-    let input_hash = hex::encode(Sha256::digest(msg.text.as_bytes()));
+    let input_hash = hex::encode(Sha256::digest(serde_json::to_vec(&(msg.text.as_str(),msg.show,msg.summarize)).unwrap_or_default()));
     match db.create_capture(&request_id,&input_hash,&msg.text) {
         Ok((idea_id,created)) => {
             reply(&mut stream,serde_json::json!({"ok":true,"idea_id":idea_id,"request_id":request_id,"duplicate":!created}));

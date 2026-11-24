@@ -68,9 +68,36 @@ pub struct ChatOutcome {
 pub fn client() -> Result<reqwest::Client, LlmError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|e| LlmError::Network(network_error(&e)))
+}
+
+const MAX_FRAME: usize = 1024 * 1024;
+const MAX_OUTPUT: usize = 8 * 1024 * 1024;
+const MAX_RESPONSE: usize = 4 * 1024 * 1024;
+
+async fn bounded_body(resp: reqwest::Response, cancel: &impl Fn() -> bool) -> Result<Vec<u8>, LlmError> {
+    let mut stream = resp.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = next_chunk(&mut stream, cancel).await? {
+        let chunk = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
+        if chunk.len() > MAX_RESPONSE.saturating_sub(body.len()) {
+            return Err(LlmError::Parse("response body exceeds limit".into()));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn append_delta(content: &mut String, delta: &str) -> Result<(), LlmError> {
+    if delta.len() > MAX_OUTPUT.saturating_sub(content.len()) {
+        return Err(LlmError::Parse("generation exceeds output limit".into()));
+    }
+    content.push_str(delta);
+    Ok(())
 }
 
 fn trim_base(base: &str) -> String {
@@ -135,9 +162,9 @@ pub async fn ollama_list_models(base_url: &str) -> Result<Vec<ModelInfo>, LlmErr
         .await
         .map_err(|e| LlmError::Network(network_error(&e)))?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &|| false).await?).into_owned() });
     }
-    let v: Value = resp.json().await.map_err(|e| LlmError::Parse(e.to_string()))?;
+    let v: Value = serde_json::from_slice(&bounded_body(resp, &|| false).await?).map_err(|e| LlmError::Parse(e.to_string()))?;
     let mut out = vec![];
     if let Some(models) = v.get("models").and_then(|m| m.as_array()) {
         for m in models {
@@ -177,42 +204,57 @@ pub async fn ollama_chat(
     let send = client()?.post(&url).json(&ollama_body(req)).send();
     let resp = await_cancellable(send, &cancel).await?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &cancel).await?).into_owned() });
     }
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut buf = Vec::<u8>::new();
     let mut content = String::new();
     let mut tokens_in = None;
     let mut tokens_out = None;
     let mut saw_done = false;
-    while let Some(chunk) = next_chunk(&mut stream, &cancel).await? {
-        let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
+    let mut hit_length_limit = false;
+    'stream: loop {
+        let next = next_chunk(&mut stream, &cancel).await?;
+        let eof = next.is_none();
+        if let Some(chunk) = next {
+            let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
+            if bytes.len() > MAX_RESPONSE.saturating_sub(buf.len()) {
+                return Err(LlmError::Parse("stream buffer exceeds limit".into()));
+            }
+            buf.extend_from_slice(&bytes);
+        } else if !buf.is_empty() {
+            buf.push(b'\n');
+        }
         // NDJSON: process complete lines.
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            if pos > MAX_FRAME { return Err(LlmError::Parse("stream frame exceeds limit".into())); }
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let line = std::str::from_utf8(&line).map_err(|e| LlmError::Parse(e.to_string()))?.trim();
             if line.is_empty() {
                 continue;
             }
             let v: Value = serde_json::from_str(line).map_err(|e| LlmError::Parse(e.to_string()))?;
             if let Some(delta) = v.pointer("/message/content").and_then(|c| c.as_str()) {
                 if !delta.is_empty() {
-                    content.push_str(delta);
+                    append_delta(&mut content, delta)?;
                     on_token(delta);
                 }
-            }
-            if ollama_done(&v) {
-                saw_done = true;
-                tokens_in = v.get("prompt_eval_count").and_then(|x| x.as_i64());
-                tokens_out = v.get("eval_count").and_then(|x| x.as_i64());
             }
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                 return Err(LlmError::Parse(err.to_string()));
             }
+            if ollama_done(&v) {
+                saw_done = true;
+                hit_length_limit = v.get("done_reason").and_then(Value::as_str).is_some_and(|reason| reason != "stop");
+                tokens_in = v.get("prompt_eval_count").and_then(|x| x.as_i64());
+                tokens_out = v.get("eval_count").and_then(|x| x.as_i64());
+                break 'stream;
+            }
         }
+        if buf.len() > MAX_FRAME { return Err(LlmError::Parse("stream frame exceeds limit".into())); }
+        if eof { break; }
     }
-    Ok(ChatOutcome { content, tokens_in, tokens_out, truncated: !saw_done })
+    Ok(ChatOutcome { content, tokens_in, tokens_out, truncated: !saw_done || hit_length_limit })
 }
 
 // ---------------------------------------------------------------------------
@@ -227,9 +269,9 @@ pub async fn openai_list_models(base_url: &str, api_key: Option<&str>) -> Result
     }
     let resp = rb.send().await.map_err(|e| LlmError::Network(network_error(&e)))?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &|| false).await?).into_owned() });
     }
-    let v: Value = resp.json().await.map_err(|e| LlmError::Parse(e.to_string()))?;
+    let v: Value = serde_json::from_slice(&bounded_body(resp, &|| false).await?).map_err(|e| LlmError::Parse(e.to_string()))?;
     let mut out = vec![];
     if let Some(data) = v.get("data").and_then(|m| m.as_array()) {
         for m in data {
@@ -272,43 +314,49 @@ pub async fn openai_chat(
     let send = rb.send();
     let resp = await_cancellable(send, &cancel).await?;
     if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
+        return Err(LlmError::Http { status: resp.status().as_u16(), body: String::from_utf8_lossy(&bounded_body(resp, &cancel).await?).into_owned() });
     }
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut buf = Vec::<u8>::new();
     let mut content = String::new();
     let mut tokens_in = None;
     let mut tokens_out = None;
     let mut saw_terminal = false;
     let mut hit_length_limit = false;
-    while let Some(chunk) = next_chunk(&mut stream, &cancel).await? {
-        let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
+    'stream: loop {
+        let next = next_chunk(&mut stream, &cancel).await?;
+        let eof = next.is_none();
+        if let Some(chunk) = next {
+            let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
+            if bytes.len() > MAX_RESPONSE.saturating_sub(buf.len()) {
+                return Err(LlmError::Parse("stream buffer exceeds limit".into()));
+            }
+            buf.extend_from_slice(&bytes);
+        } else if !buf.is_empty() {
+            buf.push(b'\n');
+        }
+        while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            if pos > MAX_FRAME { return Err(LlmError::Parse("stream frame exceeds limit".into())); }
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let line = std::str::from_utf8(&line).map_err(|e| LlmError::Parse(e.to_string()))?.trim();
             let Some(data) = line.strip_prefix("data:") else { continue };
             let data = data.trim();
             if data == "[DONE]" {
                 saw_terminal = true;
-                continue;
+                break 'stream;
             }
-            let v: Value = match serde_json::from_str(data) {
-                Ok(v) => v,
-                Err(_) => continue, // ignore keep-alive / partial noise
-            };
+            let v: Value = serde_json::from_str(data).map_err(|e| LlmError::Parse(e.to_string()))?;
             if let Some(delta) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
                 if !delta.is_empty() {
-                    content.push_str(delta);
+                    append_delta(&mut content, delta)?;
                     on_token(delta);
                 }
             }
             if let Some(reason) = openai_finish_reason(&v) {
-                if reason == "length" {
+                if reason != "stop" {
                     hit_length_limit = true;
-                } else {
-                    saw_terminal = true;
                 }
+                saw_terminal = true;
             }
             if let Some(usage) = v.get("usage") {
                 tokens_in = usage.get("prompt_tokens").and_then(|x| x.as_i64());
@@ -318,6 +366,8 @@ pub async fn openai_chat(
                 return Err(LlmError::Parse(err.to_string()));
             }
         }
+        if buf.len() > MAX_FRAME { return Err(LlmError::Parse("stream frame exceeds limit".into())); }
+        if eof { break; }
     }
     Ok(ChatOutcome { content, tokens_in, tokens_out, truncated: openai_is_truncated(saw_terminal, hit_length_limit) })
 }
@@ -329,16 +379,20 @@ pub async fn chat(
     on_token: impl FnMut(&str),
     cancel: impl Fn() -> bool,
 ) -> Result<ChatOutcome, LlmError> {
+    if !provider.enabled { return Err(LlmError::Parse("provider disabled".into())); }
     match provider.kind.as_str() {
         "ollama" => ollama_chat(&provider.base_url, req, on_token, cancel).await,
-        _ => openai_chat(&provider.base_url, provider.api_key.as_deref(), req, on_token, cancel).await,
+        "openai_compat" => openai_chat(&provider.base_url, provider.api_key.as_deref(), req, on_token, cancel).await,
+        _ => Err(LlmError::Parse("unsupported provider kind".into())),
     }
 }
 
 pub async fn list_models(provider: &Provider) -> Result<Vec<ModelInfo>, LlmError> {
+    if !provider.enabled { return Err(LlmError::Parse("provider disabled".into())); }
     match provider.kind.as_str() {
         "ollama" => ollama_list_models(&provider.base_url).await,
-        _ => openai_list_models(&provider.base_url, provider.api_key.as_deref()).await,
+        "openai_compat" => openai_list_models(&provider.base_url, provider.api_key.as_deref()).await,
+        _ => Err(LlmError::Parse("unsupported provider kind".into())),
     }
 }
 
@@ -412,6 +466,19 @@ mod tests {
     async fn done_sse_is_reported_complete() {
         let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let result = openai_fixture(body).await;
+        assert_eq!(result.content, "complete");
+        assert!(!result.truncated);
+    }
+
+    #[tokio::test]
+    async fn filtered_sse_is_not_complete() {
+        let result = openai_fixture(b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n").await;
+        assert!(result.truncated);
+    }
+
+    #[tokio::test]
+    async fn final_unterminated_line_is_processed() {
+        let result = openai_fixture(b"data: {\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}").await;
         assert_eq!(result.content, "complete");
         assert!(!result.truncated);
     }

@@ -77,6 +77,8 @@ pub struct CascadeResult {
 fn client() -> Result<reqwest::Client, DecisionError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         // 4B cold load plus inference was ~10-15s here; 45s leaves headroom
         // without letting a hung call block forever.
         .timeout(Duration::from_secs(45))
@@ -152,6 +154,13 @@ async fn call_model(
     if !criteria.contains_key(&answer.choice) {
         return Err(DecisionError::UnknownOption(answer.choice.clone()));
     }
+    if !answer.confidence.is_finite() || !(0.0..=1.0).contains(&answer.confidence)
+        || answer.probabilities.len() != criteria.len()
+        || answer.probabilities.iter().any(|(key, p)| !criteria.contains_key(key) || !p.is_finite() || !(0.0..=1.0).contains(p))
+        || (answer.probabilities.values().sum::<f64>() - 1.0).abs() > 0.02
+    {
+        return Err(DecisionError::Parse("invalid confidence or probability distribution".into()));
+    }
     Ok(ChoiceOutcome {
         model: model.to_string(),
         choice: answer.choice.clone(),
@@ -178,6 +187,11 @@ pub async fn classify(
     digest.update(state.as_bytes());
     digest.update(b"\n");
     digest.update(instructions.as_bytes());
+    digest.update(b"\n");
+    digest.update(serde_json::to_vec(criteria).map_err(|e| DecisionError::Parse(e.to_string()))?);
+    digest.update(DEFAULT_MODEL.as_bytes());
+    digest.update(ESCALATION_MODEL.as_bytes());
+    digest.update(AMBIGUITY_THRESHOLD.to_be_bytes());
     let input_hash = hex::encode(digest.finalize());
 
     if first.confidence >= AMBIGUITY_THRESHOLD {
@@ -194,7 +208,23 @@ pub async fn classify(
         });
     }
 
-    let mut second = call_model(&http, ESCALATION_MODEL, state, instructions, criteria).await?;
+    let mut second = match call_model(&http, ESCALATION_MODEL, state, instructions, criteria).await {
+        Ok(second) => second,
+        Err(_) => {
+            first.escalated = true;
+            return Ok(CascadeResult {
+                choice: first.choice.clone(),
+                confidence: first.confidence,
+                probabilities: first.probabilities.clone(),
+                model_used: first.model.clone(),
+                escalated: true,
+                input_hash,
+                threshold: AMBIGUITY_THRESHOLD,
+                first,
+                second: None,
+            });
+        }
+    };
     let use_second = second.confidence > first.confidence;
     // Extract the chosen values BEFORE mutating either outcome, so no borrow
     // of `first`/`second` is live when we write their audit flags below.

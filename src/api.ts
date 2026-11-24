@@ -89,6 +89,7 @@ export const api = {
   listProviders: () => invoke<ProviderView[]>("list_providers"),
   upsertProvider: (input: { id?: string; kind: string; name: string; base_url: string; api_key?: string | null; default_model?: string; enabled?: boolean }) =>
     invoke<ProviderView>("upsert_provider", { input }),
+  clearProviderKey: (id: string) => invoke<void>("clear_provider_key", { id }),
   deleteProvider: (id: string) => invoke<void>("delete_provider", { id }),
   listModels: (providerId: string) => invoke<ModelInfo[]>("list_models", { providerId }),
   testProvider: (providerId: string, model?: string) => invoke<string>("test_provider", { providerId, model }),
@@ -144,8 +145,8 @@ export function onDone(fn: (d: StreamDone) => void): Promise<UnlistenFn> {
 export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
   return listen<StreamError>("spark://error", (e) => fn(e.payload));
 }
-export function onCaptured(fn: (d: { idea_id: string; summarize: boolean }) => void): Promise<UnlistenFn> {
-  return listen<{ idea_id: string; summarize: boolean }>("spark://captured", (e) => fn(e.payload));
+export function onCaptured(fn: (d: { idea_id: string; summarize: boolean; show: boolean }) => void): Promise<UnlistenFn> {
+  return listen<{ idea_id: string; summarize: boolean; show: boolean }>("spark://captured", (e) => fn(e.payload));
 }
 export function onDictationCloseBlocked(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://dictation-close-blocked", () => fn());

@@ -20,6 +20,7 @@ pub struct Recording {
     /// Set once the recording has been intentionally finalized (stop/cancel),
     /// so Drop does not double-kill or delete an already-handled file.
     finalized: bool,
+    retain_file: bool,
 }
 
 impl Recording {
@@ -28,6 +29,7 @@ impl Recording {
     pub fn stop_keep(mut self) -> PathBuf {
         self.kill_and_reap();
         self.finalized = true;
+        self.retain_file = true;
         self.path.clone()
     }
 
@@ -73,9 +75,9 @@ impl Drop for Recording {
             // App quit / dropped mid-recording: never leave the microphone hot.
             self.kill_and_reap();
         }
-        // Remove plaintext audio on every early-return path too (metadata or
-        // transcriber errors), not only after a successful transcription.
-        let _ = std::fs::remove_file(&self.path);
+        if !self.retain_file {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -91,18 +93,21 @@ pub enum SttError {
     Io(String),
 }
 
-fn recordings_dir() -> PathBuf {
-    let base = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("spark")
-        .join("dictation");
-    let _ = std::fs::create_dir_all(&base);
-    base
+fn recordings_dir() -> Result<PathBuf, SttError> {
+    use std::os::unix::fs::PermissionsExt;
+    let base = dirs::data_dir().ok_or_else(|| SttError::Io("user data directory unavailable".into()))?
+        .join("spark").join("dictation");
+    std::fs::create_dir_all(&base).map_err(|e| SttError::Io(e.to_string()))?;
+    if std::fs::symlink_metadata(&base).map_err(|e| SttError::Io(e.to_string()))?.file_type().is_symlink() {
+        return Err(SttError::Io("recording directory must not be a symlink".into()));
+    }
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).map_err(|e| SttError::Io(e.to_string()))?;
+    Ok(base)
 }
 
 /// Start recording to a fresh WAV file. Returns the file path.
 pub fn start() -> Result<Recording, SttError> {
-    let path = recordings_dir().join(format!("spark-{}.wav", uuid::Uuid::new_v4()));
+    let path = recordings_dir()?.join(format!("spark-{}.wav", uuid::Uuid::new_v4()));
     let child = Command::new("pw-record")
         .arg("--rate")
         .arg("16000")
@@ -116,7 +121,7 @@ pub fn start() -> Result<Recording, SttError> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
-    Ok(Recording { child, path, started: Instant::now(), finalized: false })
+    Ok(Recording { child, path, started: Instant::now(), finalized: false, retain_file: false })
 }
 
 /// Stop the recorder, finalize the WAV, and transcribe with voxtype.
@@ -124,8 +129,10 @@ pub fn start() -> Result<Recording, SttError> {
 pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), SttError> {
     let duration = rec.started.elapsed().as_secs_f64();
     // SIGINT lets pw-record finalize the WAV header cleanly (SIGKILL would corrupt it).
-    let pid = rec.child.id();
-    let _ = Command::new("kill").arg("-INT").arg(pid.to_string()).status();
+    if rec.child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))?.is_none() {
+        let pid = rec.child.id();
+        let _ = Command::new("kill").arg("-INT").arg(pid.to_string()).status();
+    }
     // Reap without blocking the async executor indefinitely. If SIGINT does
     // not stop the recorder, force-kill after 3s; Drop still removes the WAV.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -183,33 +190,33 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
     // `voxtype transcribe` prints three file/format/progress lines before the
     // actual transcript. With `-q`, the remaining stdout is transcript text.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let transcript = stdout
-        .lines()
-        .skip_while(|line| !line.starts_with("Processing "))
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
+    let transcript = if stdout.lines().any(|line| line.starts_with("Processing ")) {
+        stdout.lines().skip_while(|line| !line.starts_with("Processing ")).skip(1).collect::<Vec<_>>().join("\n")
+    } else {
+        stdout.into_owned()
+    }.trim().to_string();
     Ok((transcript, duration))
 }
 
 /// Run voxtype and remove the plaintext audio on both success and spawn failure.
 async fn transcribe_and_cleanup(bin: &std::path::Path, wav: &std::path::Path) -> Result<std::process::Output, SttError> {
-    let result = tokio::process::Command::new(bin)
+    let mut command = tokio::process::Command::new(bin);
+    command.kill_on_drop(true);
+    let task = command
         .arg("-q")
         .arg("transcribe")
         .arg(wav)
         .stdin(Stdio::null())
-        .output()
-        .await;
+        .output();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(180), task).await;
     let cleanup = std::fs::remove_file(wav);
     if let Err(err) = cleanup {
         if err.kind() != std::io::ErrorKind::NotFound {
             return Err(SttError::Io(format!("failed to remove temporary audio: {err}")));
         }
     }
-    result.map_err(|e| SttError::Transcriber(format!("voxtype: {e}")))
+    result.map_err(|_| SttError::Transcribe("voxtype timed out".into()))?
+        .map_err(|e| SttError::Transcriber(format!("voxtype: {e}")))
 }
 
 /// Whether the voxtype transcriber is present on PATH.

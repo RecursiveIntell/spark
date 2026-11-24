@@ -1,47 +1,52 @@
-#!/usr/bin/env bash
-# spark-cli — pipe ideas into a running Spark from anywhere (terminal, agents, scripts).
-# Usage:
-#   spark-cli "an idea to capture"
-#   echo "idea text" | spark-cli
-#   spark-cli --summarize "idea that should also be distilled"
-#   spark-cli --no-show "silent capture"
-set -euo pipefail
+#!/usr/bin/env python3
+"""Submit a note to Spark; print success only after a durable commit receipt."""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import sys
 
-SOCK="${XDG_DATA_HOME:-$HOME/.local/share}/spark/capture.sock"
-SHOW=true
-SUMMARIZE=false
-TEXT=""
+MAX = 1024 * 1024
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --summarize) SUMMARIZE=true; shift ;;
-    --no-show) SHOW=false; shift ;;
-    -h|--help)
-      grep '^#' "$0" | head -8 | sed 's/^# \{0,1\}//'
-      exit 0 ;;
-    *) TEXT="${TEXT}${TEXT:+ }$1"; shift ;;
-  esac
-done
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-show", action="store_true")
+    parser.add_argument("--summarize", action="store_true")
+    parser.add_argument("text", nargs="*")
+    args = parser.parse_args()
+    try:
+        if args.text:
+            text = " ".join(args.text)
+        elif not sys.stdin.isatty():
+            raw = sys.stdin.buffer.read(MAX + 1)
+            if len(raw) > MAX:
+                raise ValueError("capture exceeds 1 MiB")
+            text = raw.decode("utf-8")
+        else:
+            text = ""
+        if not text.strip():
+            raise ValueError("nothing to capture")
+        payload = (json.dumps({"text": text, "show": not args.no_show, "summarize": args.summarize}, ensure_ascii=False) + "\n").encode()
+        if len(payload) > MAX:
+            raise ValueError("encoded capture exceeds 1 MiB")
+        sock_path = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "spark/capture.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.settimeout(8)
+            sock.connect(str(sock_path))
+            sock.sendall(payload)
+            with sock.makefile("rb") as response:
+                line = response.readline(4097)
+                if not line or len(line) > 4096:
+                    raise ValueError("missing or invalid commit receipt; capture outcome unknown")
+                receipt = json.loads(line)
+        if receipt.get("ok") is not True or not receipt.get("idea_id"):
+            raise ValueError(receipt.get("error", "capture rejected"))
+        print("captured → Spark Inbox (" + receipt["idea_id"] + ")")
+        return 0
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"spark-cli: {exc}", file=sys.stderr)
+        return 1
 
-if [[ -z "$TEXT" && ! -t 0 ]]; then
-  TEXT="$(cat)"
-fi
-if [[ -z "${TEXT// /}" ]]; then
-  echo "spark-cli: nothing to capture (pass text or pipe stdin)" >&2
-  exit 1
-fi
-if [[ ! -S "$SOCK" ]]; then
-  echo "spark-cli: Spark is not running (no socket at $SOCK). Start Spark first." >&2
-  exit 2
-fi
-
-python3 - "$SOCK" "$TEXT" "$SHOW" "$SUMMARIZE" <<'EOF'
-import json, socket, sys
-sock_path, text, show, summarize = sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.settimeout(5)
-s.connect(sock_path)
-s.sendall((json.dumps({"text": text, "show": show, "summarize": summarize}) + "\n").encode())
-s.close()
-print("captured → Spark Inbox")
-EOF
+if __name__ == "__main__":
+    sys.exit(main())

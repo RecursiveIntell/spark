@@ -1,158 +1,149 @@
-//! Quick-capture intake: a unix socket the CLI / hotkey writes to, plus a
-//! single-instance forwarder. A captured line becomes an Inbox idea and the
-//! capture window is shown (or the idea is saved silently with --no-show).
+//! Bounded local capture protocol. A success receipt is sent only after SQLite commits.
 use crate::db::Db;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-pub fn socket_path() -> PathBuf {
-    let base = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("spark");
-    let _ = std::fs::create_dir_all(&base);
-    base.join("capture.sock")
-}
+const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKERS: usize = 4;
 
-/// Message protocol: a single JSON line
-/// {"text": "...", "show": true, "summarize": false} or {"ping": true}
+pub fn socket_path() -> std::io::Result<PathBuf> {
+    let base = dirs::data_dir().ok_or_else(|| std::io::Error::other("user data directory unavailable"))?.join("spark");
+    Ok(base.join("capture.sock"))
+}
 #[derive(Debug, serde::Deserialize)]
 struct CaptureMsg {
-    #[serde(default)]
-    text: String,
-    #[serde(default = "yes")]
-    show: bool,
-    #[serde(default)]
-    summarize: bool,
-    #[serde(default)]
-    ping: bool,
+    #[serde(default)] text: String,
+    #[serde(default = "yes")] show: bool,
+    #[serde(default)] summarize: bool,
+    #[serde(default)] ping: bool,
 }
 const fn yes() -> bool { true }
 
+fn connect() -> std::io::Result<UnixStream> {
+    let stream = UnixStream::connect(socket_path()?)?;
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
+    Ok(stream)
+}
 pub fn send_capture(text: &str, show: bool, summarize: bool) -> std::io::Result<()> {
-    let path = socket_path();
-    let mut stream = UnixStream::connect(&path)?;
-    let msg = serde_json::json!({"text": text, "show": show, "summarize": summarize});
-    writeln!(stream, "{msg}")?;
+    let mut stream = connect()?;
+    writeln!(stream, "{}", serde_json::json!({"text": text, "show": show, "summarize": summarize}))?;
     stream.flush()?;
-    Ok(())
+    let mut reply = String::new();
+    BufReader::new(stream).take(4096).read_line(&mut reply)?;
+    let v: serde_json::Value = serde_json::from_str(&reply).map_err(std::io::Error::other)?;
+    if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) { Ok(()) }
+    else { Err(std::io::Error::other(v.get("error").and_then(serde_json::Value::as_str).unwrap_or("capture was not acknowledged"))) }
 }
 
-/// Ask a running Spark to show its quick-capture window. Returns true if a
-/// running instance answered (used by `spark --capture` from the global hotkey).
 #[must_use]
 pub fn capture_ping() -> bool {
-    let path = socket_path();
-    let Ok(mut stream) = UnixStream::connect(&path) else { return false };
-    stream.set_read_timeout(Some(std::time::Duration::from_millis(800))).ok();
-    if writeln!(stream, "{{\"ping\":true}}").is_err() {
-        return false;
-    }
-    let _ = stream.flush();
+    let Ok(mut stream) = connect() else { return false };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
+    if writeln!(stream, "{{\"ping\":true}}").is_err() { return false; }
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.contains("pong")
+    BufReader::new(stream).take(4096).read_line(&mut reply).is_ok() && reply.trim() == "pong"
 }
 
-/// Spawn the socket listener thread. Requires a  handle + .
 pub fn spawn_listener(app: AppHandle, db: std::sync::Arc<Db>) {
-    let path = socket_path();
-    // Remove a stale socket from a previous crashed run.
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
-        Err(err) => {
-            log::error!("capture socket bind failed: {err}");
-            return;
+    if let Err(err) = listen(app, db) { log::error!("capture socket setup failed: {err}"); }
+}
+fn listen(app: AppHandle, db: std::sync::Arc<Db>) -> std::io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let path = socket_path()?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if !meta.file_type().is_socket() { return Err(std::io::Error::other("capture path is not a socket")); }
+        match UnixStream::connect(&path) {
+            Ok(_) => return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, "capture socket is active")),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => std::fs::remove_file(&path)?,
+            Err(err) => return Err(err),
         }
-    };
-    // Restrict socket perms to the owner.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    let listener = UnixListener::bind(&path)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<UnixStream>(WORKERS);
+    let rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
+    for _ in 0..WORKERS {
+        let (rx, app, db) = (rx.clone(), app.clone(), db.clone());
+        std::thread::spawn(move || loop {
+            let item = match rx.lock() { Ok(rx) => rx.recv(), Err(_) => break };
+            let Ok(stream) = item else { break };
+            handle(stream, &app, &db);
+        });
     }
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            let app = app.clone();
-            let db = db.clone();
-            std::thread::spawn(move || handle(stream, app, db));
+        for stream in listener.incoming().flatten() {
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            if let Err(std::sync::mpsc::TrySendError::Full(mut stream)) = tx.try_send(stream) {
+                reply(&mut stream, serde_json::json!({"ok":false,"error":"capture queue is full; retry"}));
+            }
         }
     });
+    Ok(())
 }
-
 fn show_capture_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("capture") {
-        let _ = w.show();
-        let _ = w.center();
-        let _ = w.set_focus();
+        let _ = w.show(); let _ = w.center(); let _ = w.set_focus();
     }
 }
-
-/// Cap a single capture message so a runaway local client cannot exhaust
-/// memory via an unbounded line (F-10). 1 MiB is far above any real capture.
-const MAX_CAPTURE_BYTES: u64 = 1024 * 1024;
-
 fn read_capture_msg(reader: impl Read) -> Result<CaptureMsg, String> {
     let mut line = String::new();
     let mut bounded = BufReader::new(reader).take(MAX_CAPTURE_BYTES + 1);
     bounded.read_line(&mut line).map_err(|e| e.to_string())?;
-    if line.len() as u64 > MAX_CAPTURE_BYTES {
-        return Err("capture message exceeds 1 MiB limit".into());
-    }
+    if line.len() as u64 > MAX_CAPTURE_BYTES { return Err("capture message exceeds 1 MiB limit".into()); }
+    if !line.ends_with('\n') { return Err("incomplete capture message".into()); }
     serde_json::from_str::<CaptureMsg>(line.trim()).map_err(|e| e.to_string())
 }
-
-fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
+fn reply(stream: &mut UnixStream, value: serde_json::Value) {
+    let _ = writeln!(stream, "{value}");
+    let _ = stream.flush();
+}
+fn handle(mut stream: UnixStream, app: &AppHandle, db: &Db) {
     let msg = match read_capture_msg(&stream) {
         Ok(msg) => msg,
-        Err(err) => {
-            log::warn!("capture message rejected: {err}");
-            return;
-        }
+        Err(err) => { reply(&mut stream, serde_json::json!({"ok":false,"error":err})); return; }
     };
-
     if msg.ping {
-        show_capture_window(&app);
+        show_capture_window(app);
         let _ = writeln!(stream, "pong");
-        let _ = stream.flush();
         return;
     }
-
     if msg.text.trim().is_empty() {
+        reply(&mut stream, serde_json::json!({"ok":false,"error":"empty capture"}));
         return;
     }
     match db.create_idea(Some("inbox"), "", &msg.text, &[], "cli") {
         Ok(idea) => {
-            let _ = app.emit(
-                "spark://captured",
-                serde_json::json!({"idea_id": idea.id, "summarize": msg.summarize}),
-            );
-            if msg.show {
-                show_capture_window(&app);
-            }
+            reply(&mut stream, serde_json::json!({"ok":true,"idea_id":idea.id}));
+            let _ = app.emit("spark://captured", serde_json::json!({"idea_id": idea.id, "summarize": msg.summarize, "show":msg.show}));
+            if msg.show { show_capture_window(app); }
         }
-        Err(err) => log::error!("capture save failed: {err}"),
+        Err(err) => { reply(&mut stream, serde_json::json!({"ok":false,"error":err.to_string()})); }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
-
     #[test]
     fn bounded_capture_accepts_valid_message() {
-        let msg = read_capture_msg(Cursor::new(br#"{"text":"hello","show":false}"#)).unwrap();
+        let msg = read_capture_msg(Cursor::new(b"{\"text\":\"hello\",\"show\":false}\n")).unwrap();
         assert_eq!(msg.text, "hello");
         assert!(!msg.show);
     }
-
     #[test]
     fn bounded_capture_rejects_oversized_line() {
         let mut bytes = vec![b'a'; MAX_CAPTURE_BYTES as usize + 10];
         bytes.push(b'\n');
-        let result = read_capture_msg(Cursor::new(bytes));
-        assert!(result.unwrap_err().contains("1 MiB limit"));
+        assert!(read_capture_msg(Cursor::new(bytes)).unwrap_err().contains("1 MiB limit"));
+    }
+    #[test]
+    fn incomplete_capture_is_rejected() {
+        assert!(read_capture_msg(Cursor::new(br#"{"text":"hello"}"#)).is_err());
     }
 }

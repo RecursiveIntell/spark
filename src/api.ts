@@ -62,6 +62,7 @@ export interface TriageResult {
   choice: string; confidence: number; probabilities: Record<string, number>;
   model_used: string; escalated: boolean; input_hash: string; threshold: number;
   first: DecisionOutcome; second: DecisionOutcome | null;
+  abstained: boolean; escalation_failed: boolean;
 }
 
 export const api = {
@@ -129,7 +130,7 @@ export const api = {
   focusMain: () => invoke<void>("focus_main"),
 
   // Advisory only: returns a suggested kind; never moves/tags/certifies anything.
-  triageCapture: (text: string) => invoke<TriageResult>("triage_capture", { text }),
+  triageCapture: (ideaId: string, expectedRevision: string) => invoke<TriageResult>("triage_capture", { ideaId, expectedRevision }),
 };
 
 export interface StreamToken { run_id: string; idea_id: string; delta: string; }

@@ -442,7 +442,7 @@ async function suggestCurrentKind() {
     }
 
     result.textContent = "Asking the local decision model…";
-    const suggestion = await api.triageCapture(text);
+    const suggestion = await api.triageCapture(ideaId, saved.updated_at);
     const editorTitle = ($("#editor-title") as HTMLInputElement).value;
     const editorBody = ($("#editor-body") as HTMLTextAreaElement).value;
     if (serial !== triageRequestSerial || S.current?.id !== ideaId) return;
@@ -452,9 +452,9 @@ async function suggestCurrentKind() {
     }
 
     const heading = document.createElement("strong");
-    heading.textContent = `Suggested kind: ${suggestion.choice}`;
+    heading.textContent = suggestion.abstained ? "No reliable suggestion" : `Suggested kind: ${suggestion.choice}`;
     const details = document.createElement("span");
-    details.textContent = `Local advisory · uncalibrated model output · ${suggestion.model_used}${suggestion.escalated ? " (escalated)" : ""}`;
+    details.textContent = suggestion.escalation_failed ? "Local advisory · escalation unavailable" : suggestion.second ? `Local advisory · ${suggestion.first.model}: ${suggestion.first.choice} · ${suggestion.second.model}: ${suggestion.second.choice}` : `Local advisory · uncalibrated model output · ${suggestion.model_used}`;
     const dismiss = document.createElement("button");
     dismiss.type = "button";
     dismiss.className = "ghost icon triage-dismiss";

@@ -67,6 +67,8 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 }
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version > 1 { return Err(rusqlite::Error::InvalidQuery); }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -146,7 +148,54 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
     seed_defaults(conn)?;
+    if version == 0 { migrate_v1(conn)?; }
     Ok(())
+}
+
+fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(r"
+        CREATE TABLE idea_revision (
+            idea_id TEXT NOT NULL REFERENCES idea(id) ON DELETE CASCADE,
+            revision TEXT NOT NULL,
+            cluster_id TEXT,
+            title TEXT NOT NULL, body TEXT NOT NULL, tags TEXT NOT NULL,
+            pinned INTEGER NOT NULL, source TEXT NOT NULL,
+            recorded_at TEXT NOT NULL,
+            PRIMARY KEY (idea_id, revision)
+        );
+        INSERT INTO idea_revision
+            SELECT id,updated_at,cluster_id,title,body,tags,pinned,source,updated_at FROM idea;
+        CREATE TRIGGER idea_revision_insert AFTER INSERT ON idea BEGIN
+            INSERT INTO idea_revision VALUES(new.id,new.updated_at,new.cluster_id,new.title,new.body,new.tags,new.pinned,new.source,new.updated_at);
+        END;
+        CREATE TRIGGER idea_revision_update AFTER UPDATE ON idea
+        WHEN new.updated_at <> old.updated_at BEGIN
+            INSERT INTO idea_revision VALUES(new.id,new.updated_at,new.cluster_id,new.title,new.body,new.tags,new.pinned,new.source,new.updated_at);
+        END;
+        CREATE TABLE summary_receipt (
+            summary_id TEXT PRIMARY KEY REFERENCES summary(id) ON DELETE CASCADE,
+            run_id TEXT NOT NULL UNIQUE,
+            idea_id TEXT NOT NULL, input_revision TEXT NOT NULL,
+            input_hash TEXT NOT NULL, prompt_hash_full TEXT NOT NULL,
+            system_prompt TEXT NOT NULL,
+            provider_id TEXT NOT NULL, provider_kind TEXT NOT NULL, base_url TEXT NOT NULL,
+            temperature REAL NOT NULL,
+            FOREIGN KEY (idea_id,input_revision) REFERENCES idea_revision(idea_id,revision) ON DELETE CASCADE
+        );
+        CREATE TABLE decision_receipt (
+            id TEXT PRIMARY KEY,
+            idea_id TEXT NOT NULL,
+            input_revision TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            FOREIGN KEY (idea_id,input_revision) REFERENCES idea_revision(idea_id,revision) ON DELETE CASCADE
+        );
+        CREATE INDEX idx_decision_idea ON decision_receipt(idea_id,created_at);
+        INSERT INTO idea_fts(idea_fts) VALUES('rebuild');
+        PRAGMA user_version=1;
+    ")?;
+    tx.commit()
 }
 
 fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
@@ -281,6 +330,7 @@ impl Db {
         ).optional()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_idea(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool, expected_updated_at: &str) -> Result<String, String> {
         let conn = self.conn();
         let previous: Option<(String, Option<String>)> = conn.query_row(
@@ -382,13 +432,42 @@ impl Db {
     }
 
     // ---- summaries ----
+    #[cfg(test)]
     pub fn insert_summary(&self, s: &Summary) -> rusqlite::Result<()> {
-        let conn = self.conn();
+        Self::write_summary(&self.conn(), s)
+    }
+
+    fn write_summary(conn: &Connection, s: &Summary) -> rusqlite::Result<()> {
         conn.execute(
             "INSERT INTO summary (id,idea_id,mode,provider,model,prompt_hash,content,tokens_in,tokens_out,latency_ms,created_at,status)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
             params![s.id, s.idea_id, s.mode, s.provider, s.model, s.prompt_hash, s.content, s.tokens_in, s.tokens_out, s.latency_ms, s.created_at, s.status],
         )?;
+        Ok(())
+    }
+
+    pub fn insert_summary_receipt(&self, s: &Summary, receipt: &SummaryReceipt) -> rusqlite::Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::write_summary(&tx, s)?;
+        tx.execute(
+            "INSERT INTO summary_receipt (summary_id,run_id,idea_id,input_revision,input_hash,prompt_hash_full,system_prompt,provider_id,provider_kind,base_url,temperature) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![s.id,receipt.run_id,s.idea_id,receipt.input_revision,receipt.input_hash,receipt.prompt_hash_full,receipt.system_prompt,receipt.provider_id,receipt.provider_kind,receipt.base_url,receipt.temperature],
+        )?;
+        tx.commit()
+    }
+
+    pub fn get_summary_receipt(&self, summary_id: &str) -> rusqlite::Result<Option<SummaryReceipt>> {
+        self.conn().query_row(
+            "SELECT run_id,input_revision,input_hash,prompt_hash_full,system_prompt,provider_id,provider_kind,base_url,temperature FROM summary_receipt WHERE summary_id=?1",
+            params![summary_id],
+            |r| Ok(SummaryReceipt { run_id:r.get(0)?, input_revision:r.get(1)?, input_hash:r.get(2)?, prompt_hash_full:r.get(3)?, system_prompt:r.get(4)?, provider_id:r.get(5)?, provider_kind:r.get(6)?, base_url:r.get(7)?, temperature:r.get(8)? })
+        ).optional()
+    }
+
+    pub fn insert_decision_receipt(&self, idea_id: &str, revision: &str, result: &crate::decisions::CascadeResult) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(result).map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
+        self.conn().execute("INSERT INTO decision_receipt VALUES(?1,?2,?3,?4,?5)", params![uuid::Uuid::new_v4().to_string(),idea_id,revision,now(),json])?;
         Ok(())
     }
 
@@ -661,6 +740,22 @@ mod tests {
         assert_ne!(revision, idea.updated_at);
         assert!(db.update_idea(&idea.id, "t", "stale", &[], Some("inbox"), false, &idea.updated_at).unwrap_err().contains("revision conflict"));
         assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body, "first");
+    }
+
+    #[test]
+    fn revisions_preserve_input_and_receipt_commits_atomically() {
+        let db = open_memory().unwrap();
+        let idea = db.create_idea(Some("inbox"), "t", "original", &[], "app").unwrap();
+        let _ = db.update_idea(&idea.id, "t", "edited", &[], Some("inbox"), false, &idea.updated_at).unwrap();
+        let old: String = db.conn().query_row("SELECT body FROM idea_revision WHERE idea_id=?1 AND revision=?2", params![idea.id,idea.updated_at], |r| r.get(0)).unwrap();
+        assert_eq!(old,"original");
+        let summary = Summary { id:"receipt-test".into(), idea_id:idea.id.clone(), mode:"distill".into(), provider:"local".into(), model:"test".into(), prompt_hash:"old-format".into(), content:"summary".into(), tokens_in:None, tokens_out:None, latency_ms:0, created_at:now(), status:"ok".into() };
+        let mut receipt = SummaryReceipt { run_id:"run".into(), input_revision:"missing".into(), input_hash:"hash".into(), prompt_hash_full:"prompt".into(), system_prompt:"system".into(), provider_id:"local".into(), provider_kind:"ollama".into(), base_url:"http://127.0.0.1:11434".into(), temperature:0.3 };
+        assert!(db.insert_summary_receipt(&summary,&receipt).is_err());
+        assert!(db.list_summaries(&idea.id).unwrap().is_empty());
+        receipt.input_revision = idea.updated_at;
+        db.insert_summary_receipt(&summary,&receipt).unwrap();
+        assert_eq!(db.get_summary_receipt(&summary.id).unwrap().unwrap().input_revision,receipt.input_revision);
     }
 
     #[test]

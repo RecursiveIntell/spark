@@ -54,6 +54,19 @@ pub struct Summary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummaryReceipt {
+    pub run_id: String,
+    pub input_revision: String,
+    pub input_hash: String,
+    pub prompt_hash_full: String,
+    pub system_prompt: String,
+    pub provider_id: String,
+    pub provider_kind: String,
+    pub base_url: String,
+    pub temperature: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Provider {
     pub id: String,
     pub kind: String, // "ollama" | "openai_compat"

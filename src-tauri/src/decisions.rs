@@ -72,6 +72,8 @@ pub struct CascadeResult {
     pub threshold: f64,
     pub first: ChoiceOutcome,
     pub second: Option<ChoiceOutcome>,
+    pub abstained: bool,
+    pub escalation_failed: bool,
 }
 
 fn client() -> Result<reqwest::Client, DecisionError> {
@@ -172,9 +174,8 @@ async fn call_model(
 }
 
 /// Run the cascade. Escalates only when the fast model's confidence is below
-/// `threshold`. If the escalation is *less* decisive than the first answer,
-/// keep the first — "clear up ambiguity" means do not replace a decision with
-/// a less certain one. Both outcomes are always returned for audit.
+/// `threshold`. A second model can corroborate the first, but its raw score
+/// is not comparable. Disagreement or escalation failure causes abstention.
 pub async fn classify(
     state: &str,
     instructions: &str,
@@ -205,6 +206,8 @@ pub async fn classify(
             threshold: AMBIGUITY_THRESHOLD,
             first,
             second: None,
+            abstained: false,
+            escalation_failed: false,
         });
     }
 
@@ -222,39 +225,28 @@ pub async fn classify(
                 threshold: AMBIGUITY_THRESHOLD,
                 first,
                 second: None,
+                abstained: true,
+                escalation_failed: true,
             });
         }
     };
-    let use_second = second.confidence > first.confidence;
-    // Extract the chosen values BEFORE mutating either outcome, so no borrow
-    // of `first`/`second` is live when we write their audit flags below.
-    let (chosen_choice, chosen_conf, chosen_probs, model_used) = if use_second {
-        (
-            second.choice.clone(),
-            second.confidence,
-            second.probabilities.clone(),
-            ESCALATION_MODEL.to_string(),
-        )
-    } else {
-        (
-            first.choice.clone(),
-            first.confidence,
-            first.probabilities.clone(),
-            DEFAULT_MODEL.to_string(),
-        )
-    };
+    // Raw scores are not calibrated across model families. Treat agreement as
+    // corroboration; on disagreement preserve both and abstain from a label.
+    let disagreement = first.choice != second.choice;
     first.escalated = true;
-    second.escalated = use_second;
+    second.escalated = true;
     Ok(CascadeResult {
-        choice: chosen_choice,
-        confidence: chosen_conf,
-        probabilities: chosen_probs,
-        model_used,
+        choice: first.choice.clone(),
+        confidence: first.confidence,
+        probabilities: first.probabilities.clone(),
+        model_used: first.model.clone(),
         escalated: true,
         input_hash,
         threshold: AMBIGUITY_THRESHOLD,
         first,
         second: Some(second),
+        abstained: disagreement,
+        escalation_failed: false,
     })
 }
 

@@ -263,9 +263,10 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
 
     // Resolve the text to summarize.
     let idea = state.db.get_idea(&input.idea_id).map_err(e)?.ok_or("idea not found")?;
-    let text = input.text.unwrap_or_else(|| {
-        if idea.title.is_empty() { idea.body.clone() } else { format!("{}\n\n{}", idea.title, idea.body) }
-    });
+    let text = if idea.title.trim().is_empty() { idea.body.clone() } else { format!("{}\n\n{}", idea.title, idea.body) };
+    if input.text.as_ref().is_some_and(|requested| requested != &text) {
+        return Err("idea revision conflict; save the note before summarizing".into());
+    }
     if text.len() > 1024 * 1024 { return Err("summary input exceeds 1 MiB".into()); }
     if text.trim().is_empty() {
         return Err("nothing to summarize — the buffer is empty".into());
@@ -320,6 +321,18 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
 
     let system = prompts::system_prompt(&input.mode);
     let phash = prompts::prompt_hash(&input.mode);
+    use sha2::{Digest, Sha256};
+    let receipt = SummaryReceipt {
+        run_id: run_id.clone(),
+        input_revision: idea.updated_at.clone(),
+        input_hash: hex::encode(Sha256::digest(text.as_bytes())),
+        prompt_hash_full: hex::encode(Sha256::digest(system.as_bytes())),
+        system_prompt: system.clone(),
+        provider_id: provider_id.clone(),
+        provider_kind: provider.kind.clone(),
+        base_url: provider.base_url.clone(),
+        temperature: 0.3,
+    };
     let req = ChatRequest { system, user: text, model: model.clone(), temperature: 0.3 };
 
     let app2 = app.clone();
@@ -351,7 +364,7 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
                     .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
                 status: if out.truncated { "truncated".into() } else { "ok".into() },
             };
-            if let Err(err) = state.db.insert_summary(&summary) {
+            if let Err(err) = state.db.insert_summary_receipt(&summary, &receipt) {
                 let message = err.to_string();
                 let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: message.clone() });
                 return Err(message);
@@ -481,10 +494,18 @@ fn export_idea_markdown_inner(state: &State<'_, AppState>, id: &str) -> CmdResul
     }
     md.push_str(&idea.body);
     md.push_str("\n\n---\n\n");
-    for s in summaries.iter().take(1) {
+    for s in &summaries {
         md.push_str(&format!("## Distillation — {} ({}, {})\n\n", s.mode, s.model, s.created_at));
+        md.push_str(&format!("Status: {}\n\n",s.status));
+        match state.db.get_summary_receipt(&s.id).map_err(e)? {
+            Some(receipt) => {
+                md.push_str(&format!("Run: {} · input revision: {} · input SHA-256: {} · prompt SHA-256: {}\n\n",receipt.run_id,receipt.input_revision,receipt.input_hash,receipt.prompt_hash_full));
+                if receipt.input_revision != idea.updated_at { md.push_str("Generated from an older revision.\n\n"); }
+            }
+            None => md.push_str("Historical summary: exact input provenance unavailable.\n\n"),
+        }
         md.push_str(&s.content);
-        md.push('\n');
+        md.push_str("\n\n");
     }
     Ok(md)
 }
@@ -620,10 +641,14 @@ pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<(String, Strin
 /// attaches or confirms a receipt. The UI must show it as advisory with a
 /// Dismiss action. No state is read from the UI beyond the note text itself.
 #[tauri::command]
-pub async fn triage_capture(text: String) -> CmdResult<crate::decisions::CascadeResult> {
-    crate::decisions::triage_capture(&text)
-        .await
-        .map_err(e)
+pub async fn triage_capture(state: State<'_, AppState>, idea_id: String, expected_revision: String) -> CmdResult<crate::decisions::CascadeResult> {
+    let idea = state.db.get_idea(&idea_id).map_err(e)?.ok_or("idea not found")?;
+    if idea.updated_at != expected_revision { return Err("idea revision conflict".into()); }
+    let text = if idea.title.trim().is_empty() { idea.body } else { format!("{}\n\n{}",idea.title,idea.body) };
+    if text.trim().is_empty() || text.len() > 1024 * 1024 { return Err("invalid triage input size".into()); }
+    let result = crate::decisions::triage_capture(&text).await.map_err(e)?;
+    state.db.insert_decision_receipt(&idea_id,&expected_revision,&result).map_err(e)?;
+    Ok(result)
 }
 
 // ---- wake-word detection ----

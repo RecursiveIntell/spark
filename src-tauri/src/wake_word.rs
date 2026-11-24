@@ -102,11 +102,12 @@ impl WakeWordManager {
         let (cancel_tx,cancel_rx)=watch::channel(false);
         {
             let state=app.state::<AppState>();
+            let quit=state.quit_request.lock().map_err(|_| "quit lock poisoned")?;
+            if quit.is_some() { return Err("quit in progress".into()); }
             let recording=state.recording.lock().map_err(|_| "recording lock poisoned")?;
             if recording.is_some() || state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
                 return Err("dictation already active".into());
             }
-            if state.quit_request.lock().map_err(|_| "quit lock poisoned")?.is_some() { return Err("quit in progress".into()); }
             let mut inner=manager.0.lock().map_err(|_| "wake manager lock poisoned")?;
             if inner.active.is_some() { return Err("wake listener already active".into()); }
             inner.active=Some((id.clone(),cancel_tx));
@@ -116,6 +117,7 @@ impl WakeWordManager {
         }
         let (ready_tx,ready_rx)=oneshot::channel();
         let mgr=manager.clone();
+        let expected_id=id.clone();
         tauri::async_runtime::spawn(async move {
             let result=run_session(&app,&mgr,&id,model,wav,cancel_rx,ready_tx).await;
             if let Ok(mut inner)=mgr.0.lock() {
@@ -131,7 +133,11 @@ impl WakeWordManager {
             Ok(Ok(())) => Ok("Listening for Hey Spark (one capture, up to 10 minutes)".into()),
             _ => {
                 let error=manager.status().last_error.unwrap_or_else(|| "Keyword worker failed to become ready; check installed model and dependencies".into());
-                let _=manager.stop();
+                if let Ok(inner)=manager.0.lock() {
+                    if let Some((active, sender))=&inner.active {
+                        if active==&expected_id { let _=sender.send(true); }
+                    }
+                }
                 Err(error)
             }
         }

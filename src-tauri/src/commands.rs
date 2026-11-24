@@ -29,6 +29,7 @@ pub struct AppState {
     pub dictation_transcribing: std::sync::atomic::AtomicBool,
     pub quit_request: Mutex<Option<QuitRequest>>,
     pub provider_updates: tokio::sync::Mutex<()>,
+    pub triage_slots: tokio::sync::Semaphore,
     /// Unified global shortcuts manager (quick capture + dictation).
     pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
     /// Wake-word detection with VAD.
@@ -223,6 +224,7 @@ async fn drain_secret_cleanup(db: &Db) -> bool {
 #[tauri::command]
 pub async fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdResult<ProviderView> {
     let _guard=state.provider_updates.lock().await;
+    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     validate_base_url(&input.base_url)?;
     if !matches!(input.kind.as_str(), "ollama" | "openai_compat") { return Err("unsupported provider kind".into()); }
     let id=input.id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -256,12 +258,14 @@ pub async fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -
 #[tauri::command]
 pub async fn clear_provider_key(state: State<'_, AppState>, id: String) -> CmdResult<String> {
     let _guard=state.provider_updates.lock().await;
+    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     state.db.clear_provider_key(&id).map_err(e)?;
     Ok(if drain_secret_cleanup(&state.db).await { "Credential removed".into() } else { "Credential detached; keyring cleanup pending".into() })
 }
 #[tauri::command]
 pub async fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<String> {
     let _guard=state.provider_updates.lock().await;
+    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     if id=="ollama" { return Err("default local provider cannot be deleted".into()); }
     state.db.delete_provider(&id).map_err(e)?;
     Ok(if drain_secret_cleanup(&state.db).await { "Provider removed".into() } else { "Provider removed; keyring cleanup pending".into() })
@@ -269,6 +273,7 @@ pub async fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResul
 #[tauri::command]
 pub async fn retry_secret_cleanup(state: State<'_, AppState>) -> CmdResult<bool> {
     let _guard=state.provider_updates.lock().await;
+    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     Ok(drain_secret_cleanup(&state.db).await)
 }
 #[tauri::command]
@@ -305,6 +310,13 @@ pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Cm
     if value.len() > 4096 { return Err("setting exceeds size limit".into()); }
     if key == "wake_word_enabled" && value == "1" { return Err("Use the explicit one-shot wake listener control".into()); }
     state.db.set_setting(&key, &value).map_err(e)?;
+    if key == "allow_remote_inference" && value == "0" {
+        // Conservative revocation: stop outstanding summary requests, including
+        // local requests, rather than leave a previously authorized remote run.
+        for flag in state.cancels.lock().map_err(e)?.values() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
     Ok(())
 }
 #[tauri::command]
@@ -390,6 +402,8 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
+        let quit = state.quit_request.lock().map_err(e)?;
+        if quit.is_some() { return Err("quit in progress".into()); }
         let mut runs = state.cancels.lock().map_err(e)?;
         if runs.contains_key(&run_id) { return Err("duplicate run id".into()); }
         if runs.len() >= 4 { return Err("too many active inference runs".into()); }
@@ -672,8 +686,9 @@ pub fn start_dictation(state: State<'_, AppState>, window: tauri::WebviewWindow)
     start_dictation_inner(&state, window.label())
 }
 pub fn start_dictation_inner(state: &AppState, owner: &str) -> CmdResult<serde_json::Value> {
+    let quit = state.quit_request.lock().map_err(e)?;
+    if quit.is_some() { return Err("quit in progress".into()); }
     let mut guard = state.recording.lock().map_err(e)?;
-    if state.quit_request.lock().map_err(e)?.is_some() { return Err("quit in progress".into()); }
     if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
         return Err("dictation transcription is still finishing".into());
     }
@@ -724,13 +739,17 @@ pub fn cancel_dictation(state: State<'_, AppState>, window: tauri::WebviewWindow
 
 pub fn request_quit(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else { return };
-    if dictation_is_active(&state) || state.cancels.lock().map(|runs| !runs.is_empty()).unwrap_or(true) {
-        let _ = app.emit("spark://dictation-close-blocked", ());
-        return;
-    }
     let id = uuid::Uuid::new_v4().to_string();
     if let Ok(mut request) = state.quit_request.lock() {
         if request.is_some() { return; }
+        if dictation_is_active(&state)
+            || state.cancels.lock().map(|runs| !runs.is_empty()).unwrap_or(true)
+            || state.triage_slots.available_permits() == 0
+            || state.provider_updates.try_lock().is_err()
+        {
+            let _ = app.emit("spark://dictation-close-blocked", ());
+            return;
+        }
         *request = Some(QuitRequest { id:id.clone(), main_ready:false, capture_ready:false });
     } else { return; }
     let _ = app.emit("spark://quit-requested", id.clone());
@@ -739,7 +758,7 @@ pub fn request_quit(app: &AppHandle) {
         tokio::time::sleep(std::time::Duration::from_secs(15)).await;
         if let Some(state) = app.try_state::<AppState>() {
             if let Ok(mut request) = state.quit_request.lock() {
-                if request.as_ref().is_some_and(|q| q.id == id) {
+                if request.as_ref().is_some_and(|q| q.id == id && !(q.main_ready && q.capture_ready)) {
                     *request = None;
                     let _ = app.emit("spark://quit-cancelled", id);
                 }
@@ -822,6 +841,11 @@ pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<(String, Strin
 /// Dismiss action. No state is read from the UI beyond the note text itself.
 #[tauri::command]
 pub async fn triage_capture(state: State<'_, AppState>, idea_id: String, expected_revision: String) -> CmdResult<crate::decisions::CascadeResult> {
+    let _permit = {
+        let quit = state.quit_request.lock().map_err(e)?;
+        if quit.is_some() { return Err("quit in progress".into()); }
+        state.triage_slots.try_acquire().map_err(|_| "another triage is active")?
+    };
     let idea = state.db.get_idea(&idea_id).map_err(e)?.ok_or("idea not found")?;
     if idea.updated_at != expected_revision { return Err("idea revision conflict".into()); }
     let text = if idea.title.trim().is_empty() { idea.body } else { format!("{}\n\n{}",idea.title,idea.body) };

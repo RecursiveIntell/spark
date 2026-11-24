@@ -70,6 +70,7 @@ pub fn run() -> Result<(), String> {
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
                 quit_request: Mutex::new(None),
                 provider_updates: tokio::sync::Mutex::new(()),
+                triage_slots: tokio::sync::Semaphore::new(1),
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };

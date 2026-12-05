@@ -32,12 +32,19 @@ fn connect() -> std::io::Result<UnixStream> {
 }
 pub fn send_capture(text: &str, show: bool, summarize: bool) -> std::io::Result<()> {
     let mut stream = connect()?;
-    writeln!(stream, "{}", serde_json::json!({"request_id": uuid::Uuid::new_v4().to_string(),"text": text, "show": show, "summarize": summarize}))?;
+    let request_id = uuid::Uuid::new_v4().to_string();
+    writeln!(stream, "{}", serde_json::json!({"request_id": request_id,"text": text, "show": show, "summarize": summarize}))?;
     stream.flush()?;
     let mut reply = String::new();
-    BufReader::new(stream).take(4096).read_line(&mut reply)?;
+    BufReader::new(stream).take(4097).read_line(&mut reply)?;
+    if reply.len() > 4096 || !reply.ends_with('\n') {
+        return Err(std::io::Error::other("invalid commit receipt; capture outcome unknown"));
+    }
     let v: serde_json::Value = serde_json::from_str(&reply).map_err(std::io::Error::other)?;
-    if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) { Ok(()) }
+    if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+        && v["request_id"].as_str() == Some(request_id.as_str())
+        && v["idea_id"].as_str().is_some_and(|id| !id.trim().is_empty())
+    { Ok(()) }
     else { Err(std::io::Error::other(v.get("error").and_then(serde_json::Value::as_str).unwrap_or("capture was not acknowledged"))) }
 }
 

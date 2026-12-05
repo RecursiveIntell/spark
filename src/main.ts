@@ -1,5 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, onWakeWordEnrollProgress, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -873,13 +873,17 @@ async function renderSettings() {
         <span id="ww-model" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
       </div>
       <div class="settings-row">
-        <button class="ghost" id="ww-enroll">Enroll phrase (5 × 2.5s)</button>
+        <label for="ww-phrase">Phrase</label>
+        <input id="ww-phrase" maxlength="40" value="${escapeHtml(S.settings?.wake_word_phrase || "Hey Spark")}" />
+      </div>
+      <div class="settings-row">
+        <button class="ghost" id="ww-enroll">Record phrase (5 × 2.5s)</button>
       </div>
       <div class="settings-row">
         <button class="ghost" id="ww-start">Start listener</button>
         <button class="ghost" id="ww-stop">Stop listener</button>
       </div>
-      <div style="font-size:11px;color:var(--muted)">Records a spectral template from five samples of the phrase you say. The listener starts a capture only when live audio matches that template — not on any speech. This is not a neural keyword model; a similar sound can still match. A hit is saved as a new Inbox idea. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
+      <div style="font-size:11px;color:var(--muted)">Type the phrase, then Record phrase. Spark records from the microphone directly. voxtype and pw-record are not required to enroll or to listen. A match is always saved to Inbox. If voxtype can transcribe, the idea is the transcript; if it cannot, the idea is still saved and the audio file is kept. This is a spectral template, not a neural keyword model — a similar sound can still match.</div>
     </div>
     <div class="settings-section">
       <h3>Global shortcuts</h3>
@@ -1054,16 +1058,16 @@ async function renderSettings() {
 
   // Wake word UI wiring
   const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
+  const phraseInput = () => ((body.querySelector("#ww-phrase") as HTMLInputElement | null)?.value || "Hey Spark").trim() || "Hey Spark";
   wwEnabled.addEventListener("change", async () => {
     try {
-      // Persist via the plain settings key AND sync the live manager.
+      await api.setSetting("wake_word_phrase", phraseInput());
       await api.setSetting("wake_word_enabled", wwEnabled.checked ? "1" : "0");
       const current = await api.wakeWordStatus();
-      await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
-      // Re-read from DB so the checkbox reflects persisted truth, not hope.
+      const msg = await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked, wake_word: phraseInput() });
       S.settings = await api.getSettings();
       wwEnabled.checked = !!S.settings.wake_word_enabled;
-      toast(`wake word ${S.settings.wake_word_enabled ? "enabled" : "disabled"}`);
+      toast(msg);
       await updateWakeWordStatus();
     } catch (err) {
       S.settings = await api.getSettings().catch(() => S.settings);
@@ -1076,8 +1080,9 @@ async function renderSettings() {
     const btn = body.querySelector("#ww-enroll") as HTMLButtonElement;
     btn.disabled = true;
     try {
-      toast("Recording 5 samples (2.5s each). Say the phrase once per sample.");
-      const msg = await api.wakeWordEnrollRecord(5, "Hey Spark");
+      const phrase = phraseInput();
+      toast(`Recording 5 samples of “${phrase}”. Say it once each time the status changes.`);
+      const msg = await api.wakeWordEnrollRecord(5, phrase);
       toast(msg);
       S.settings = await api.getSettings();
       await updateWakeWordStatus();
@@ -1090,8 +1095,10 @@ async function renderSettings() {
     const btn = body.querySelector("#ww-start") as HTMLButtonElement;
     btn.disabled = true;
     try {
+      await api.setSetting("wake_word_phrase", phraseInput());
       const msg = await api.wakeWordStart();
       toast(msg);
+      S.settings = await api.getSettings();
       await updateWakeWordStatus();
     } catch (err) {
       toast(`start failed: ${err}`, true);
@@ -1405,6 +1412,11 @@ async function initMain() {
   void onWakeWordError((message) => {
     $("#status-dictation").textContent = "";
     toast(`wake word: ${message}`, true);
+  });
+  void onWakeWordEnrollProgress((p) => {
+    const status = document.querySelector("#ww-status");
+    if (status) status.textContent = `say it — sample ${p.sample} of ${p.total}`;
+    toast(`Say “${p.wake_word}” — sample ${p.sample} of ${p.total}`);
   });
 
   // streaming events

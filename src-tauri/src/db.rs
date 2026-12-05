@@ -184,6 +184,7 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("follow_omarchy_theme", "1"),
         ("dictation_hotkey_mode", "hold"),
         ("wake_word_enabled", "0"),
+        ("wake_word_phrase", "Hey Spark"),
         ("wake_word_model_path", ""),
     ];
     for (k, v) in defaults {
@@ -455,6 +456,10 @@ impl Db {
             follow_omarchy_theme: get("follow_omarchy_theme", "1")? == "1",
             dictation_hotkey_mode: get("dictation_hotkey_mode", "hold")?,
             wake_word_enabled: get("wake_word_enabled", "0")? == "1",
+            wake_word_phrase: {
+                let phrase = get("wake_word_phrase", "Hey Spark")?;
+                if phrase.trim().is_empty() { "Hey Spark".into() } else { phrase }
+            },
             wake_word_model_path: get("wake_word_model_path", "").ok().filter(|s| !s.is_empty()),
         })
     }
@@ -596,6 +601,9 @@ mod tests {
         assert_eq!(s.active_provider_id, "ollama");
         assert_eq!(s.summarize_mode_default, "distill");
         assert_eq!(s.dictation_hotkey_mode, "hold");
+        assert_eq!(s.wake_word_phrase, "Hey Spark");
+        db.set_setting("wake_word_phrase", "ok spark").unwrap();
+        assert_eq!(db.get_settings().unwrap().wake_word_phrase, "ok spark");
         db.set_setting("dictation_hotkey_mode", "toggle").unwrap();
         assert_eq!(db.get_settings().unwrap().dictation_hotkey_mode, "toggle");
         db.set_setting("active_model", "qwen3.5:0.8b").unwrap();

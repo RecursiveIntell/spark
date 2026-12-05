@@ -92,7 +92,11 @@ pub fn run() -> Result<(), String> {
             // Restore persisted wake-word config into the manager.
             {
                 let s = db_arc.get_settings().map_err(|e| format!("settings: {e}"))?;
-                let cfg = crate::wake_word::WakeWordConfig { enabled: s.wake_word_enabled, ..Default::default() };
+                let cfg = crate::wake_word::WakeWordConfig {
+                    enabled: s.wake_word_enabled,
+                    wake_word: s.wake_word_phrase,
+                    ..Default::default()
+                };
                 let model = s.wake_word_model_path.map(std::path::PathBuf::from);
                 state.wake_word.set_config(cfg);
                 state.wake_word.set_model_path(model);

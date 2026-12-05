@@ -208,6 +208,14 @@ pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> Cm
             std::path::Path::new(&value),
         )?;
     }
+    if key == "wake_word_phrase" {
+        let phrase = crate::wake_word::normalize_phrase(&value)?;
+        state.db.set_setting(&key, &phrase).map_err(e)?;
+        let mut cfg = state.wake_word.config();
+        cfg.wake_word = phrase;
+        state.wake_word.set_config(cfg);
+        return Ok(());
+    }
     state.db.set_setting(&key, &value).map_err(e)?;
     // Keep the in-memory wake-word manager in sync with the persisted truth.
     if key == "wake_word_enabled" {
@@ -672,7 +680,9 @@ pub async fn triage_capture(text: String) -> CmdResult<crate::decisions::Cascade
 // ---- wake-word detection ----
 #[tauri::command]
 pub async fn wake_word_start(state: State<'_, AppState>, app: AppHandle) -> CmdResult<String> {
-    WakeWordManager::start(app, state.wake_word.clone()).await
+    let msg = WakeWordManager::start(app, state.wake_word.clone()).await?;
+    state.db.set_setting("wake_word_enabled", "1").map_err(e)?;
+    Ok(msg)
 }
 
 #[tauri::command]
@@ -691,16 +701,29 @@ pub async fn wake_word_set_config(
     app: AppHandle,
     config: crate::wake_word::WakeWordConfig,
 ) -> CmdResult<String> {
+    let phrase = crate::wake_word::normalize_phrase(&config.wake_word).unwrap_or_else(|_| "Hey Spark".into());
+    let mut config = config;
+    config.wake_word = phrase.clone();
     let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
     state.wake_word.set_config(config.clone());
     state.db.set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" }).map_err(e)?;
-    if was_running && !config.enabled {
-        state.wake_word.stop()?;
+    state.db.set_setting("wake_word_phrase", &phrase).map_err(e)?;
+    if !config.enabled {
+        if was_running {
+            state.wake_word.stop()?;
+        }
+        return Ok("Enrolled-voice trigger off".into());
     }
-    if config.enabled && !was_running {
-        WakeWordManager::start(app, state.wake_word.clone()).await?;
+    if was_running {
+        return Ok("Enrolled-voice trigger on".into());
     }
-    Ok("Wake-word configuration updated".to_string())
+    match WakeWordManager::start(app, state.wake_word.clone()).await {
+        Ok(msg) => Ok(msg),
+        Err(err) if err.starts_with("No enrolled voice template") => {
+            Ok("Saved. Record the phrase before the listener can start.".into())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[tauri::command]
@@ -723,12 +746,26 @@ pub fn wake_word_enroll(
 #[tauri::command]
 pub async fn wake_word_enroll_record(
     state: State<'_, AppState>,
+    app: AppHandle,
     count: usize,
     wake_word: String,
 ) -> CmdResult<String> {
-    let (path, msg) = state.wake_word.enroll_record(count, &wake_word).await?;
+    let phrase = crate::wake_word::normalize_phrase(&wake_word)?;
+    state.db.set_setting("wake_word_phrase", &phrase).map_err(e)?;
+    let mut cfg = state.wake_word.config();
+    cfg.wake_word = phrase.clone();
+    state.wake_word.set_config(cfg);
+    let (path, mut msg) = state.wake_word.enroll_record(&app, count, &phrase).await?;
     state.wake_word.set_model_path(Some(path.clone()));
     state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;
+    if state.wake_word.config().enabled && state.wake_word.state() == crate::wake_word::WakeWordState::Idle {
+        match WakeWordManager::start(app, state.wake_word.clone()).await {
+            Ok(started) => msg = format!("{msg} {started}"),
+            Err(err) => msg = format!("{msg} Listener did not start: {err}"),
+        }
+    } else if !state.wake_word.config().enabled {
+        msg = format!("{msg} Click Start listener when you want it armed.");
+    }
     Ok(msg)
 }
 

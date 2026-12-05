@@ -11,7 +11,7 @@ Checked against source, not against an installed AppImage or a live microphone.
 - Notes, clusters, summaries, provider configuration, local dictation, and capture are implemented.
 - `scripts/spark-cli` waits for a JSON receipt (`ok` and `idea_id`) and exits non-zero if Spark does not confirm the save.
 - Provider API keys are stored in the local SQLite file (`~/.local/share/spark/spark.db`, directory `0700`, file `0600`). They are not in a system keyring. They are sent only to the configured base URL. Plain `http` is allowed only for loopback; other URLs must be `https`. Cross-origin redirects are refused.
-- The enrolled-voice listener is a spectral template of samples you record (Goertzel band energies, threshold in the `rpw2` file). It does not fire on arbitrary loud audio, and it is not a neural "Hey Spark" model. A similar sound can still match. A match is saved as a new Inbox idea. CI does not prove microphone or phrase accuracy.
+- The enrolled-voice listener is a spectral template of samples you record (Goertzel band energies, threshold in the `rpw2` file). Enrollment and listening use the microphone directly. They do not need voxtype or pw-record. A match is always saved as an Inbox idea. voxtype fills in a transcript when it works; when it does not, the idea is still saved and the WAV is kept. It is not a neural "Hey Spark" model. A similar sound can still match. CI does not prove microphone or phrase accuracy.
 - WebKit compositing is disabled at startup because this development host's WebKitGPU process SIGBUSes. Set `SPARK_WEBKIT_COMPOSITING=1` before launch to keep the GPU process.
 - `scripts/install-hotkey.sh` is optional and can double-fire with the in-app Super+I portal shortcut. It looks for `SPARK_BIN`, then the release binary next to this repo, then `spark` on `PATH`.
 - Historical audits under `docs/` are evidence of their stated date. They are not a description of this tree.
@@ -60,7 +60,7 @@ Click the microphone button to record, then click again to stop and transcribe. 
 
 ## Enrolled voice
 
-Settings → **Enroll phrase** records five 2.5s samples and writes `~/.local/share/spark/<phrase>.rpw`. **Start listener** compares live audio to that template. It will not arm without a real `rpw2` template. Old text stubs and raw blobs are rejected. Do not describe this as verified "Hey Spark" keyword spotting.
+Settings → type the phrase → **Record phrase**. That records five 2.5s samples from the microphone and writes `~/.local/share/spark/<phrase>.rpw`. It does not call voxtype. **Start listener** compares live audio to that template and turns the trigger on. It will not arm without a real `rpw2` template. A match is saved to Inbox even when voxtype cannot transcribe; the audio file is kept in that case. Old text stubs and raw blobs are rejected. Do not describe this as verified "Hey Spark" keyword spotting.
 
 ## Capture
 

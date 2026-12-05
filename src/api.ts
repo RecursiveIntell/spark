@@ -27,7 +27,7 @@ export interface Settings {
   active_provider_id: string; active_model: string; active_cluster_id: string | null;
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   dictation_hotkey_mode: "hold" | "toggle";
-  wake_word_enabled: boolean; wake_word_model_path: string | null;
+  wake_word_enabled: boolean; wake_word_phrase: string; wake_word_model_path: string | null;
 }
 
 export interface ShortcutBinding {
@@ -174,4 +174,7 @@ export function onWakeWordTranscribed(fn: (text: string) => void): Promise<Unlis
 }
 export function onWakeWordError(fn: (message: string) => void): Promise<UnlistenFn> {
   return listen<string>("spark://wake-word-error", (e) => fn(e.payload));
+}
+export function onWakeWordEnrollProgress(fn: (p: { sample: number; total: number; wake_word: string }) => void): Promise<UnlistenFn> {
+  return listen<{ sample: number; total: number; wake_word: string }>("spark://wake-word-enroll-progress", (e) => fn(e.payload));
 }

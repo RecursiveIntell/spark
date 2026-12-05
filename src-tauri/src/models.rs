@@ -99,6 +99,7 @@ pub struct Settings {
     pub follow_omarchy_theme: bool,
     pub dictation_hotkey_mode: String,
     pub wake_word_enabled: bool,
+    pub wake_word_phrase: String,
     pub wake_word_model_path: Option<String>,
 }
 

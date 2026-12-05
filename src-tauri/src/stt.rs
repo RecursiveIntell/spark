@@ -26,7 +26,8 @@ pub struct Recording {
 
 impl Recording {
     /// Finalize the WAV header (SIGINT) and keep the file. Drop must not
-    /// delete it — enrollment reads the path after this returns.
+    /// delete it. Enrollment used to need this; the retention test still does.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn stop_keep(mut self) -> PathBuf {
         self.kill_and_reap();
         self.finalized = true;
@@ -191,6 +192,67 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
     Ok((transcript, duration))
 }
 
+/// Transcribe with voxtype when it is installed. Does not delete `path`.
+/// Missing, hung, or failing voxtype is an error so the caller can still keep
+/// the recording.
+pub async fn transcribe_if_available(path: &std::path::Path) -> Result<String, SttError> {
+    let Some(bin) = existing_binary(&voxtype_bin()) else {
+        return Err(SttError::Transcriber("voxtype is not available".into()));
+    };
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::process::Command::new(&bin)
+            .arg("-q")
+            .arg("transcribe")
+            .arg(path)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await;
+    let out = match result {
+        Err(_) => return Err(SttError::Transcriber("voxtype timed out after 30s".into())),
+        Ok(Err(err)) => return Err(SttError::Transcriber(format!("voxtype: {err}"))),
+        Ok(Ok(out)) => out,
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(SttError::Transcribe(if stderr.is_empty() { "voxtype exited non-zero".into() } else { stderr }));
+    }
+    let transcript = transcript_from_stdout(&String::from_utf8_lossy(&out.stdout));
+    if transcript.is_empty() {
+        return Err(SttError::Transcribe("voxtype returned an empty transcript".into()));
+    }
+    Ok(transcript)
+}
+
+fn transcript_from_stdout(stdout: &str) -> String {
+    stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("Processing "))
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn existing_binary(bin: &std::path::Path) -> Option<PathBuf> {
+    if bin.is_file() {
+        return Some(bin.to_path_buf());
+    }
+    if bin.components().count() != 1 {
+        return None;
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Transcribe an existing WAV with the host voxtype binary and delete it
 /// whether transcription succeeds or the binary is missing.
 pub async fn transcribe_file(path: &std::path::Path) -> Result<String, SttError> {
@@ -210,14 +272,7 @@ pub async fn transcribe_file(path: &std::path::Path) -> Result<String, SttError>
     // `voxtype transcribe` prints three file/format/progress lines before the
     // actual transcript. With `-q`, the remaining stdout is transcript text.
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let transcript = stdout
-        .lines()
-        .skip_while(|line| !line.starts_with("Processing "))
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
+    let transcript = transcript_from_stdout(&stdout);
     Ok(transcript)
 }
 
@@ -332,6 +387,15 @@ mod tests {
         std::fs::write(&wav, b"audio").unwrap();
         drop(RemoveFile(&wav));
         assert!(!wav.exists());
+    }
+
+    #[test]
+    fn missing_binary_is_not_a_transcriber() {
+        assert!(existing_binary(std::path::Path::new("/no/such/spark-voxtype")).is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("voxtype");
+        std::fs::write(&bin, b"not a real transcriber").unwrap();
+        assert_eq!(existing_binary(&bin).as_deref(), Some(bin.as_path()));
     }
 
     /// Host-dependent: requires pw-record + voxtype on PATH.

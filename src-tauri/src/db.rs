@@ -473,8 +473,12 @@ impl Db {
         };
         let mut recovered=0;
         for (owner,id,generation,json) in pending {
-            let payload:DraftPayload=serde_json::from_str(&json).map_err(|err|rusqlite::Error::FromSqlConversionFailure(3,rusqlite::types::Type::Text,Box::new(err)))?;
-            if !payload.title.trim().is_empty() || !payload.body.trim().is_empty() {
+            let Ok(payload) = serde_json::from_str::<DraftPayload>(&json) else {
+                // Preserve unreadable data for recovery without blocking other drafts or startup.
+                eprintln!("Spark: retained an unreadable editor draft for manual recovery");
+                continue;
+            };
+            if !payload.title.trim().is_empty() || !payload.body.trim().is_empty() || !payload.tags.is_empty() {
                 let source=format!("draft-recovery:{}",payload.idea_id.as_deref().unwrap_or("new"));
                 let idea=Self::write_idea(&tx,Some("inbox"),&payload.title,&payload.body,&payload.tags,&source)?;
                 for session in &payload.dictation_sessions {
@@ -1036,6 +1040,27 @@ mod tests {
         db.update_idea_with_draft(&idea.id,"t","edited",&[],Some("inbox"),false,&idea.updated_at,"main",&[],Some(&ack)).unwrap();
         db.stage_draft("main",&ack,&payload).unwrap();
         assert_eq!(db.recover_pending_drafts().unwrap(),0);
+    }
+
+    #[test]
+    fn unreadable_draft_does_not_block_other_drafts_or_discard_tags() {
+        let db = open_memory().unwrap();
+        db.conn().execute(
+            "INSERT INTO editor_draft(owner,draft_id,staged_seq,committed_seq,payload) VALUES('main','broken',1,0,'{')",
+            [],
+        ).unwrap();
+        let draft = DraftPayload {
+            idea_id: None, title: String::new(), body: String::new(),
+            tags: vec!["architecture".into()], dictation_sessions: vec![],
+        };
+        db.stage_draft("main", &DraftAck { id: "valid".into(), generation: 1 }, &draft).unwrap();
+        assert_eq!(db.recover_pending_drafts().unwrap(), 1);
+        assert_eq!(db.recover_pending_drafts().unwrap(), 0);
+        let raw: String = db.conn().query_row(
+            "SELECT payload FROM editor_draft WHERE draft_id='broken'", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(raw, "{");
+        assert_eq!(db.search("architecture", 10).unwrap().len(), 1);
     }
 
     #[test]

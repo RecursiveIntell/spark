@@ -35,7 +35,8 @@ jobs:
       - name: Worker protocol and script syntax
         run: |
           /usr/bin/python3 -m unittest discover -s tests -p 'test_*.py' -v
-          bash -n run.sh scripts/install-hotkey.sh
+          bash -n run.sh
+          bash -n scripts/install-hotkey.sh
           python3 -m py_compile scripts/spark-cli scripts/spark-backup src-tauri/src/wake_worker.py
       - name: Rust tests
         working-directory: src-tauri

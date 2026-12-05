@@ -580,11 +580,12 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
   const editGen = S.editGen;
   const title = ($("#editor-title") as HTMLInputElement).value;
   const body = ($("#editor-body") as HTMLTextAreaElement).value;
+  const sessions = [...(S.pendingDictation.get(orphan.id) ?? [])];
   let fresh: Idea;
   try {
     fresh = await api.createIdea({
       cluster_id: "inbox",
-      title, body, tags: orphan.tags, source: "draft-recovery:"+orphan.id, dictation_sessions: [...(S.pendingDictation.get(orphan.id) ?? [])],
+      title, body, tags: orphan.tags, source: "draft-recovery:"+orphan.id, dictation_sessions: sessions,
       draft:{id:S.draftId,generation:editGen},
     });
   } catch (err2) {
@@ -593,6 +594,9 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
     return null;
   }
 
+  const remaining = S.pendingDictation.get(orphan.id);
+  for (const session of sessions) remaining?.delete(session);
+  if (remaining?.size) S.pendingDictation.set(fresh.id, remaining);
   S.pendingDictation.delete(orphan.id);
   const canAdopt = S.current?.id === orphan.id;
   if (canAdopt) {
@@ -1219,14 +1223,16 @@ function buildCaptureLayout() {
   async function saveCapture(andSummarize: boolean) {
     if (captureSaving) return;
     const text = ta.value;
-    if (!text.trim()) { void api.hideCapture(); return; }
     if (capRecording || capTranscribing) { toast("Stop dictation before saving.", true); return; }
+    if (!text.trim()) { void api.hideCapture(); return; }
     captureSaving = true;
     const generation = captureGeneration;
     const sessions = [...pendingCaptureDictation];
     const saveButtons = [$("#cap-save"), $("#cap-save-summarize")] as HTMLButtonElement[];
     saveButtons.forEach(button => button.disabled = true);
+    let committed = false;
     try {
+      let revision: string | undefined;
       let id = ta.dataset.ideaId;
       if (id) {
         const existing = await api.getIdea(id);
@@ -1234,13 +1240,15 @@ function buildCaptureLayout() {
           toast("Captured idea changed; preserving your text as a separate idea.");
           id = undefined;
         } else {
-          await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned, expected_updated_at: existing.updated_at, dictation_sessions:sessions, draft:{id:captureDraftId,generation} });
+          revision = await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned, expected_updated_at: existing.updated_at, dictation_sessions:sessions, draft:{id:captureDraftId,generation} });
         }
       }
       if (!id) {
         const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey", dictation_sessions:sessions, draft:{id:captureDraftId,generation} });
         id = idea.id;
+        revision = idea.updated_at;
       }
+      committed = true;
       for (const session of sessions) pendingCaptureDictation.delete(session);
       if (generation === captureGeneration) {
         ta.value = "";
@@ -1248,8 +1256,9 @@ function buildCaptureLayout() {
         delete ta.dataset.ideaRevision;
         await api.hideCapture();
       } else {
-        delete ta.dataset.ideaId;
-        delete ta.dataset.ideaRevision;
+        ta.dataset.ideaId = id;
+        ta.dataset.ideaRevision = revision;
+        stageCapture();
         toast("Saved previous text; newer edits retained.");
       }
       if (andSummarize) {
@@ -1258,7 +1267,7 @@ function buildCaptureLayout() {
         await api.focusMain();
       }
     } catch (err) {
-      toast("Capture not saved: " + String(err), true);
+      toast((committed ? "Capture saved; follow-up failed: " : "Capture not saved: ") + String(err), true);
     } finally {
       captureSaving = false;
       saveButtons.forEach(button => button.disabled = false);

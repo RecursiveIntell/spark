@@ -40,11 +40,17 @@ def main():
             sock.sendall(payload)
             with sock.makefile("rb") as response:
                 line = response.readline(4097)
-                if not line or len(line) > 4096:
+                if not line.endswith(b"\n") or len(line) > 4096:
                     raise ValueError("missing or invalid commit receipt; capture outcome unknown")
                 receipt = json.loads(line)
-        if receipt.get("ok") is not True or not receipt.get("idea_id"):
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid commit receipt; capture outcome unknown")
+        if receipt.get("ok") is False:
             raise ValueError(receipt.get("error", "capture rejected"))
+        idea_id = receipt.get("idea_id")
+        if (receipt.get("ok") is not True or receipt.get("request_id") != request_id
+                or not isinstance(idea_id, str) or not idea_id.strip()):
+            raise ValueError("invalid commit receipt; capture outcome unknown")
         print("captured → Spark Inbox (" + receipt["idea_id"] + "; request " + request_id + ")")
         return 0
     except (OSError, ValueError, UnicodeError) as exc:

@@ -6,12 +6,15 @@ This repository is the source-only baseline of the existing work. It is not a cl
 
 ## Current baseline status
 
-- Notes, clusters, summaries, provider configuration, local dictation, and capture interfaces are implemented in the source.
-- The 2026-11-22 controller check passed the frontend build, 12 frontend tests, and 50 Rust tests; six additional Rust tests are ignored live/host-integration tests (real microphone, transcriber, and Ollama required). The frontend build emitted a CSS warning.
-- The wake-word module is **incomplete**: it has no Settings controls, its audio-energy function is a placeholder, and phrase detection is not implemented. Do not treat the presence of the module or its historical commit message as evidence that "Hey Spark" works.
-- An installed AppImage on the development host was older than the latest wake-word source commit at the start of this reconciliation. Repository publication alone does not update an installed app.
-- Mouse/overlay behavior, installation parity, and wake-word behavior need focused follow-up changes and live verification.
-- Historical audits and design documents under `docs/` are evidence of their stated scope and time, not proof that every proposed feature or fix is currently installed.
+Checked against source, not against an installed AppImage or a live microphone.
+
+- Notes, clusters, summaries, provider configuration, local dictation, and capture are implemented.
+- `scripts/spark-cli` waits for a JSON receipt (`ok` and `idea_id`) and exits non-zero if Spark does not confirm the save.
+- Provider API keys are stored in the local SQLite file (`~/.local/share/spark/spark.db`, directory `0700`, file `0600`). They are not in a system keyring. They are sent only to the configured base URL. Plain `http` is allowed only for loopback; other URLs must be `https`. Cross-origin redirects are refused.
+- The enrolled-voice listener is a spectral template of samples you record (Goertzel band energies, threshold in the `rpw2` file). It does not fire on arbitrary loud audio, and it is not a neural "Hey Spark" model. A similar sound can still match. A match is saved as a new Inbox idea. CI does not prove microphone or phrase accuracy.
+- WebKit compositing is disabled at startup because this development host's WebKitGPU process SIGBUSes. Set `SPARK_WEBKIT_COMPOSITING=1` before launch to keep the GPU process.
+- `scripts/install-hotkey.sh` is optional and can double-fire with the in-app Super+I portal shortcut. It looks for `SPARK_BIN`, then the release binary next to this repo, then `spark` on `PATH`.
+- Historical audits under `docs/` are evidence of their stated date. They are not a description of this tree.
 
 ## Architecture
 
@@ -31,13 +34,15 @@ This repository is the source-only baseline of the existing work. It is not a cl
 
 ```bash
 npm ci
+npm test
 npm run build
-node --test tests/*.test.ts
 
 cd src-tauri
 RUSTUP_TOOLCHAIN=stable cargo test --lib
 RUSTUP_TOOLCHAIN=stable cargo clippy --all-targets -- -D warnings
 ```
+
+`cargo test --lib` does not run the ignored microphone, voxtype, or live Ollama tests. Those still need this host. GitHub Actions (`.github/workflows/ci.yml`) runs the same offline gates on Ubuntu.
 
 To run the release binary from this checkout:
 
@@ -49,9 +54,13 @@ This launches the source build directly; it does not replace `~/.local/bin/spark
 
 ## Configure providers and dictation
 
-Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider keys are stored in the local Spark database and are sent to the configured endpoint when the provider is used. Use HTTPS for remote providers.
+Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider keys are stored in the local Spark database (not a keyring) and are sent to the configured endpoint when the provider is used. Use HTTPS for remote providers.
 
-Click the microphone button to record, then click again to stop and transcribe. The cleanup code path removes temporary audio files on stop, error, and quit; this is covered by an ignored live test (`cargo test --lib live_drop_recording_stops -- --ignored`) because it needs a real microphone, so live verification on your machine is still required. This host's configuration selects local Parakeet inference through Vulkan; verify your own voxtype installation before relying on dictation.
+Click the microphone button to record, then click again to stop and transcribe. Temporary audio is removed on stop, error, and quit, except enrollment samples, which are kept only until the spectral template is written and then deleted. Live mic behavior is still an ignored test (`cargo test --lib live_drop_recording_stops -- --ignored`).
+
+## Enrolled voice
+
+Settings → **Enroll phrase** records five 2.5s samples and writes `~/.local/share/spark/<phrase>.rpw`. **Start listener** compares live audio to that template. It will not arm without a real `rpw2` template. Old text stubs and raw blobs are rejected. Do not describe this as verified "Hey Spark" keyword spotting.
 
 ## Capture
 

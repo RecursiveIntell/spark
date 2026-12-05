@@ -105,7 +105,7 @@ export const api = {
   saveMarkdownFile: (id: string) => invoke<string>("save_markdown_file", { id }),
 
   dictationStatus: () => invoke<DictationStatus>("dictation_status"),
-  startDictation: () => invoke<{ recording: boolean; file: string }>("start_dictation"),
+  startDictation: () => invoke<{ recording: boolean }>("start_dictation"),
   stopDictation: () => invoke<{ text: string; duration_secs: number }>("stop_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
   configureDictationHotkey: () => invoke<string>("configure_dictation_hotkey"),

@@ -36,9 +36,17 @@ fn e<E: std::fmt::Display>(err: E) -> String {
 pub fn list_clusters(state: State<'_, AppState>) -> CmdResult<Vec<Cluster>> {
     state.db.list_clusters().map_err(e)
 }
+
+fn sanitize_color(color: Option<String>) -> String {
+    match color {
+        Some(c) if c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) => c,
+        _ => "#798186".into(),
+    }
+}
+
 #[tauri::command]
 pub fn create_cluster(state: State<'_, AppState>, name: String, color: Option<String>, description: Option<String>) -> CmdResult<Cluster> {
-    state.db.create_cluster(&name, &color.unwrap_or_else(|| "#798186".into()), &description.unwrap_or_default()).map_err(e)
+    state.db.create_cluster(&name, &sanitize_color(color), &description.unwrap_or_default()).map_err(e)
 }
 #[tauri::command]
 pub fn rename_cluster(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
@@ -297,7 +305,9 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         let _ = app2.emit("spark://token", StreamToken { run_id: rid.clone(), delta: delta.to_string() });
     }, || cancel_flag.load(std::sync::atomic::Ordering::Relaxed)).await;
 
-    state.cancels.lock().unwrap().remove(&run_id);
+    if let Ok(mut cancels) = state.cancels.lock() {
+        cancels.remove(&run_id);
+    }
     let latency = start.elapsed().as_millis() as i64;
 
     match result {
@@ -339,6 +349,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cluster_color_rejects_css_injection() {
+        assert_eq!(sanitize_color(Some("#de6145".into())), "#de6145");
+        assert_eq!(sanitize_color(Some("red;background:url(https://evil)".into())), "#798186");
+        assert_eq!(sanitize_color(None), "#798186");
+    }
+
+    #[test]
     fn base_url_validation() {
         // F-12: https anywhere; http only for loopback; reject the rest.
         assert!(validate_base_url("https://integrate.api.nvidia.com/v1").is_ok());
@@ -363,8 +380,10 @@ mod tests {
 
 #[tauri::command]
 pub fn cancel_summarize(state: State<'_, AppState>, run_id: String) -> CmdResult<()> {
-    if let Some(flag) = state.cancels.lock().unwrap().get(&run_id) {
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(cancels) = state.cancels.lock() {
+        if let Some(flag) = cancels.get(&run_id) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -456,7 +475,7 @@ pub fn dictation_is_active(state: &AppState) -> bool {
 
 #[tauri::command]
 pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
-    let recording = state.recording.lock().unwrap().is_some();
+    let recording = state.recording.lock().map(|guard| guard.is_some()).unwrap_or(false);
     Ok(serde_json::json!({
         "recording": recording,
         "transcribing": state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire),
@@ -471,17 +490,44 @@ pub fn start_dictation(state: State<'_, AppState>) -> CmdResult<serde_json::Valu
 }
 
 pub fn start_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
-    let mut guard = state.recording.lock().map_err(e)?;
+    let guard = state.recording.lock().map_err(e)?;
     if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
         return Err("dictation transcription is still finishing".into());
     }
     if guard.is_some() {
         return Err("already recording".into());
     }
-    let rec = crate::stt::start().map_err(e)?;
-    let path = rec.path.display().to_string();
+    if state.wake_word.is_capturing() {
+        return Err("wake-word capture is in progress — wait until it finishes".into());
+    }
+    if state.wake_word.is_enrolling() {
+        return Err("wake-word enrollment is using the microphone".into());
+    }
+    // Drop the cpal listener before pw-record so the two clients do not share
+    // the device. The audio thread notices the flag within ~50ms; wait long
+    // enough for it to release the stream.
+    state.wake_word.set_yield_mic(true);
+    drop(guard);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut guard = match state.recording.lock() {
+        Ok(guard) => guard,
+        Err(err) => {
+            state.wake_word.set_yield_mic(false);
+            return Err(e(err));
+        }
+    };
+    if guard.is_some() {
+        return Err("already recording".into());
+    }
+    let rec = match crate::stt::start() {
+        Ok(rec) => rec,
+        Err(err) => {
+            state.wake_word.set_yield_mic(false);
+            return Err(err.to_string());
+        }
+    };
     *guard = Some(rec);
-    Ok(serde_json::json!({"recording": true, "file": path}))
+    Ok(serde_json::json!({"recording": true}))
 }
 
 struct TranscribingGuard<'a>(&'a std::sync::atomic::AtomicBool);
@@ -503,6 +549,7 @@ pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Val
         state.dictation_transcribing.store(true, std::sync::atomic::Ordering::Release);
         rec
     };
+    state.wake_word.set_yield_mic(false);
     let _transcribing = TranscribingGuard(&state.dictation_transcribing);
     match crate::stt::stop_and_transcribe(rec).await {
         Ok((text, duration)) => Ok(serde_json::json!({"text": text, "duration_secs": duration})),
@@ -512,8 +559,9 @@ pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Val
 
 #[tauri::command]
 pub fn cancel_dictation(state: State<'_, AppState>) -> CmdResult<()> {
-    let rec = state.recording.lock().unwrap().take();
+    let rec = state.recording.lock().map_err(e)?.take();
     if let Some(rec) = rec {
+        state.wake_word.set_yield_mic(false);
         rec.discard();
     }
     Ok(())
@@ -632,7 +680,7 @@ pub async fn wake_word_enroll_record(
     count: usize,
     wake_word: String,
 ) -> CmdResult<String> {
-    let (path, msg) = crate::wake_word::WakeWordManager::enroll_record(count, &wake_word).await?;
+    let (path, msg) = state.wake_word.enroll_record(count, &wake_word).await?;
     state.wake_word.set_model_path(Some(path.clone()));
     state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;
     Ok(msg)

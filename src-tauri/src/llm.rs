@@ -65,12 +65,30 @@ pub struct ChatOutcome {
 }
 
 /// Build a reqwest client with sane timeouts. Connect fast; read can be long (streaming).
+/// Cross-origin redirects are refused so a provider cannot bounce a bearer token.
 pub fn client() -> Result<reqwest::Client, LlmError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(300))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 3 {
+                return attempt.error("too many redirects");
+            }
+            if let Some(prev) = attempt.previous().last() {
+                if !same_origin(prev, attempt.url()) {
+                    return attempt.error("refusing cross-origin provider redirect");
+                }
+            }
+            attempt.follow()
+        }))
         .build()
         .map_err(|e| LlmError::Network(network_error(&e)))
+}
+
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host() == b.host()
+        && a.port_or_known_default() == b.port_or_known_default()
 }
 
 fn trim_base(base: &str) -> String {
@@ -369,6 +387,40 @@ mod tests {
         let detail = network_error(&err);
         assert!(detail.starts_with("connection failure:"), "{detail}");
         assert_ne!(detail, err.to_string(), "must not discard the underlying cause");
+    }
+
+    #[tokio::test]
+    async fn client_refuses_cross_origin_redirect() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let hit = std::sync::Arc::new(AtomicBool::new(false));
+        let evil = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let evil_addr = evil.local_addr().unwrap();
+        let hop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hop_addr = hop.local_addr().unwrap();
+        let hit_flag = hit.clone();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = evil.accept().await {
+                hit_flag.store(true, Ordering::Relaxed);
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            }
+        });
+        tokio::spawn(async move {
+            let (mut socket, _) = hop.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let body = format!("HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = socket.write_all(body.as_bytes()).await;
+        });
+        let err = client()
+            .unwrap()
+            .get(format!("http://{hop_addr}/v1/models"))
+            .send()
+            .await
+            .expect_err("a loopback hop to a different port must not be followed");
+        assert!(err.to_string().contains("redirect") || err.is_redirect(), "{err}");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!hit.load(Ordering::Relaxed), "the redirect target must not be contacted");
     }
 
     #[test]

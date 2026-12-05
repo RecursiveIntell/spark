@@ -1,17 +1,15 @@
-//! Wake-word detection with energy-based VAD for "Hey Spark".
+//! Enrolled-voice trigger.
 //!
-//! Architecture:
-//!   - Runs continuously in background when enabled (opt-in via settings)
-//!   - Uses cpal for audio capture from microphone in a dedicated thread
-//!   - Energy-based VAD with simple thresholding
-//!   - On detection: starts dictation recording via existing STT pipeline
-//!   - VAD monitors audio stream; stops recording after configurable silence
+//! The listener keeps a single cpal capture. It arms dictation only when the
+//! live window matches the enrolled spectral template (see `voice_template`).
+//! It does not claim neural "Hey Spark" spotting, and it does not open a
+//! second `pw-record` while that capture is running. Manual dictation yields
+//! the cpal stream so PipeWire has one client.
 //!
-//! Note: This is a simplified energy-based detector. For phrase-specific
-//! detection ("Hey Spark" vs any speech), a trained model would be needed.
-//! This implementation detects voice activity and triggers dictation.
+//! A match is saved as a new Inbox idea. It is not appended to whatever note
+//! happens to be open.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -22,9 +20,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::mpsc;
 use tokio::time::interval;
 
-use crate::stt::{Recording, start as stt_start, stop_and_transcribe};
+use crate::voice_template::{self, VoiceTemplate, TEMPLATE_RATE};
 
-/// Configuration for wake-word / VAD system
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WakeWordConfig {
     pub enabled: bool,
@@ -41,16 +38,15 @@ impl Default for WakeWordConfig {
         Self {
             enabled: false,
             wake_word: "Hey Spark".to_string(),
-            silence_timeout_secs: 2.0,
-            min_duration_secs: 0.5,
-            max_duration_secs: 60.0,
+            silence_timeout_secs: 1.2,
+            min_duration_secs: 0.4,
+            max_duration_secs: 20.0,
             energy_threshold: 0.02,
-            min_trigger_frames: 6,
+            min_trigger_frames: 3,
         }
     }
 }
 
-/// State of the wake-word listener
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WakeWordState {
     #[default]
@@ -61,7 +57,6 @@ pub enum WakeWordState {
     Error,
 }
 
-/// Wake-word manager - avoids storing cpal::Stream directly (not Send)
 #[derive(Clone, Default)]
 pub struct WakeWordManager(Arc<Mutex<WakeWordManagerState>>);
 
@@ -71,16 +66,97 @@ struct WakeWordManagerState {
     state: WakeWordState,
     listener_handle: Option<tauri::async_runtime::JoinHandle<()>>,
     shutdown_tx: Option<mpsc::UnboundedSender<()>>,
-    /// Audio thread handle (JoinHandle is Send)
     audio_thread: Option<std::thread::JoinHandle<()>>,
-    /// Set to stop the audio capture thread (replaces thread::park deadlock)
-    audio_stop: Option<Arc<AtomicBool>>,
-    /// Shared energy level (updated by audio thread)
-    current_energy: Arc<Mutex<f32>>,
+    audio_stop: Arc<AtomicBool>,
+    yield_mic: Arc<AtomicBool>,
+    capturing: Arc<AtomicBool>,
+    enrolling: Arc<AtomicBool>,
+    live: Arc<Mutex<LiveAudio>>,
     model_path: Option<PathBuf>,
-    /// VAD state fields
-    in_speech: bool,
-    last_speech_time: Option<Instant>,
+    template: Option<VoiceTemplate>,
+}
+
+struct LiveAudio {
+    sample_rate: u32,
+    energy: f32,
+    samples: Vec<f32>,
+    capturing: bool,
+    last_error: String,
+}
+
+impl Default for LiveAudio {
+    fn default() -> Self {
+        Self { sample_rate: 0, energy: 0.0, samples: Vec::new(), capturing: false, last_error: String::new() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ListenerAction {
+    None,
+    Start,
+    Finish,
+    Abort,
+}
+
+#[derive(Default)]
+struct VadDecision {
+    capturing: bool,
+    trigger_frames: usize,
+    started: Option<Instant>,
+    last_speech: Option<Instant>,
+}
+
+impl VadDecision {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn tick(
+        &mut self,
+        now: Instant,
+        energy: f32,
+        similarity: f32,
+        match_threshold: f32,
+        config: &WakeWordConfig,
+        blocked: bool,
+    ) -> ListenerAction {
+        if blocked {
+            let was = self.capturing;
+            self.reset();
+            return if was { ListenerAction::Abort } else { ListenerAction::None };
+        }
+        let voiced = energy > config.energy_threshold;
+        if !self.capturing {
+            if voiced && similarity >= match_threshold {
+                self.trigger_frames = self.trigger_frames.saturating_add(1);
+            } else {
+                self.trigger_frames = 0;
+            }
+            if self.trigger_frames >= config.min_trigger_frames.max(1) {
+                self.capturing = true;
+                self.started = Some(now);
+                self.last_speech = Some(now);
+                return ListenerAction::Start;
+            }
+            return ListenerAction::None;
+        }
+        if voiced {
+            self.last_speech = Some(now);
+        }
+        let started = self.started.unwrap_or(now);
+        let duration = now.duration_since(started).as_secs_f64();
+        if duration >= config.max_duration_secs {
+            self.reset();
+            return ListenerAction::Finish;
+        }
+        let silent_for = now.duration_since(self.last_speech.unwrap_or(now)).as_secs_f64();
+        if silent_for >= config.silence_timeout_secs {
+            let long_enough = duration >= config.min_duration_secs;
+            self.reset();
+            return if long_enough { ListenerAction::Finish } else { ListenerAction::Abort };
+        }
+        ListenerAction::None
+    }
 }
 
 impl WakeWordManager {
@@ -92,26 +168,9 @@ impl WakeWordManager {
         self.0.lock().map(|s| s.state).unwrap_or(WakeWordState::Error)
     }
 
-    pub fn status(&self) -> WakeWordStatus {
-        let state = self.0.lock().map(|s| (s.config.clone(), s.state, s.model_path.clone())).unwrap_or_default();
-        let has_model = state.2.as_ref().map(|p| p.is_file()).unwrap_or(false);
-        WakeWordStatus {
-            enabled: state.0.enabled,
-            state: format!("{:?}", state.1),
-            wake_word: state.0.wake_word,
-            silence_timeout_secs: state.0.silence_timeout_secs,
-            min_duration_secs: state.0.min_duration_secs,
-            max_duration_secs: state.0.max_duration_secs,
-            energy_threshold: state.0.energy_threshold,
-            min_trigger_frames: state.0.min_trigger_frames,
-            has_model,
-            model_path: state.2,
-        }
-    }
-
-    /// Persist the model path (called after successful enrollment).
     pub fn set_model_path(&self, path: Option<PathBuf>) {
         if let Ok(mut state) = self.0.lock() {
+            state.template = path.as_ref().and_then(|p| VoiceTemplate::load(p).ok());
             state.model_path = path;
         }
     }
@@ -122,381 +181,476 @@ impl WakeWordManager {
         }
     }
 
-    /// Build/enroll a new wakeword reference from WAV files
-    pub fn enroll_from_files(
-        model_path: &PathBuf,
-        wake_word: &str,
-        sample_paths: Vec<PathBuf>,
-    ) -> Result<String, String> {
-        if sample_paths.len() < 3 {
-            return Err("need at least 3 voice samples to enroll".into());
+    pub fn set_yield_mic(&self, yield_mic: bool) {
+        if let Ok(state) = self.0.lock() {
+            state.yield_mic.store(yield_mic, Ordering::Relaxed);
         }
-        for p in &sample_paths {
-            let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            if size < 16000 {
-                return Err(format!("sample {} is empty or too short ({} bytes)", p.display(), size));
-            }
-        }
-        std::fs::create_dir_all(model_path.parent().unwrap_or_else(|| std::path::Path::new(".")))
-            .map_err(|e| format!("Failed to create model directory: {}", e))?;
-        // Real model: header + concatenated raw PCM samples, so the enrolled
-        // phrase has actual reference audio to match against.
-        let mut model_bytes = format!("rpw1:{}\n", wake_word.to_lowercase().replace(' ', "_")).into_bytes();
-        for p in &sample_paths {
-            model_bytes.extend_from_slice(&std::fs::read(p).map_err(|e| format!("read sample {}: {}", p.display(), e))?);
-        }
-        std::fs::write(model_path, &model_bytes)
-            .map_err(|e| format!("Failed to write model file: {}", e))?;
-        Ok(format!("Enrolled '{}' with {} samples to {}", wake_word, sample_paths.len(), model_path.display()))
     }
 
-    /// Record `count` wake-word samples (2.5s each) from the microphone,
-    /// then write the model file. Returns the model path.
-    pub async fn enroll_record(count: usize, wake_word: &str) -> Result<(PathBuf, String), String> {
-        let dir = dirs::data_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("spark").join("wakeword-samples");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create sample dir: {e}"))?;
-        let mut samples = Vec::new();
-        for i in 0..count {
-            let rec = crate::stt::start().map_err(|e| format!("recorder: {e}"))?;
-            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-            samples.push(rec.stop_keep());
-            let _ = i;
+    pub fn is_capturing(&self) -> bool {
+        self.0.lock().map(|s| s.capturing.load(Ordering::Relaxed)).unwrap_or(false)
+    }
+
+    pub fn is_enrolling(&self) -> bool {
+        self.0.lock().map(|s| s.enrolling.load(Ordering::Relaxed)).unwrap_or(false)
+    }
+
+    fn set_enrolling(&self, enrolling: bool) {
+        if let Ok(state) = self.0.lock() {
+            state.enrolling.store(enrolling, Ordering::Relaxed);
         }
-        let model_path = dir.join(format!("{}.rpw", wake_word.to_lowercase().replace(' ', "_")));
-        let msg = Self::enroll_from_files(&model_path, wake_word, samples)?;
-        Ok((model_path, msg))
+    }
+
+    pub fn status(&self) -> WakeWordStatus {
+        let guard = self.0.lock().ok();
+        let (config, phase, path, has_model) = match guard {
+            Some(state) => (
+                state.config.clone(),
+                state.state,
+                state.model_path.clone(),
+                state.template.is_some(),
+            ),
+            None => (WakeWordConfig::default(), WakeWordState::Error, None, false),
+        };
+        WakeWordStatus {
+            enabled: config.enabled,
+            state: format!("{phase:?}"),
+            wake_word: config.wake_word,
+            silence_timeout_secs: config.silence_timeout_secs,
+            min_duration_secs: config.min_duration_secs,
+            max_duration_secs: config.max_duration_secs,
+            energy_threshold: config.energy_threshold,
+            min_trigger_frames: config.min_trigger_frames,
+            has_model,
+            model_path: path,
+        }
+    }
+
+    pub fn enroll_from_files(model_path: &Path, wake_word: &str, sample_paths: Vec<PathBuf>) -> Result<String, String> {
+        let template = voice_template::enroll_from_wavs(wake_word, &sample_paths)?;
+        template.save(model_path)?;
+        Ok(format!(
+            "Enrolled a voice template for '{}' from {} samples at {}",
+            wake_word,
+            sample_paths.len(),
+            model_path.display()
+        ))
+    }
+
+    /// Record `count` samples (2.5s each), build the template, then delete the
+    /// raw WAVs. The mic is yielded first so this does not share the device
+    /// with the cpal listener.
+    pub async fn enroll_record(&self, count: usize, wake_word: &str) -> Result<(PathBuf, String), String> {
+        if !(3..=8).contains(&count) {
+            return Err("enrollment needs 3 to 8 samples".into());
+        }
+        self.set_enrolling(true);
+        self.set_yield_mic(true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let recorded = async {
+            let dir = dirs::data_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("spark")
+                .join("wakeword-samples");
+            std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create sample dir: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let mut samples = Vec::with_capacity(count);
+            for _ in 0..count {
+                let rec = crate::stt::start().map_err(|e| format!("recorder: {e}"))?;
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                samples.push(rec.stop_keep());
+            }
+            let safe_name = wake_word.to_lowercase().replace(' ', "_");
+            let model_path = dirs::data_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("spark")
+                .join(format!("{safe_name}.rpw"));
+            let msg = Self::enroll_from_files(&model_path, wake_word, samples.clone());
+            for path in &samples {
+                let _ = std::fs::remove_file(path);
+            }
+            msg.map(|msg| (model_path, msg))
+        }
+        .await;
+        self.set_yield_mic(false);
+        self.set_enrolling(false);
+        recorded
     }
 
     pub async fn start(app: AppHandle, manager: WakeWordManager) -> Result<String, String> {
-        let energy_arc = {
+        let (live, yield_mic, audio_stop) = {
             let mut state = manager.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
-
             if !state.config.enabled {
-                return Err("Wake-word detection is disabled in settings".into());
+                return Err("enrolled-voice trigger is disabled in settings".into());
             }
-
-            let model_ok = state.model_path.as_ref()
-                .map(|p| p.is_file() && model_file_is_real(p))
-                .unwrap_or(false);
-            if !model_ok {
-                return Err("No enrolled 'Hey Spark' model — click Enroll first".into());
-            }
-
             if state.listener_handle.is_some() {
-                return Err("Wake-word listener already running".into());
+                return Err("listener already running".into());
             }
-
+            let path = state.model_path.clone();
+            let template = match path.as_deref().filter(|p| voice_template::model_file_is_real(p)).and_then(|p| VoiceTemplate::load(p).ok()) {
+                Some(template) => template,
+                None => return Err("No enrolled voice template — use Enroll and say the phrase".into()),
+            };
+            state.template = Some(template);
             state.state = WakeWordState::Listening;
-            state.shutdown_tx = None;
-            state.in_speech = false;
-            state.last_speech_time = None;
-
-            let energy_arc = Arc::new(Mutex::new(0.0f32));
-            state.current_energy = energy_arc.clone();
-
-            // Start audio capture in a dedicated thread (cpal::Stream is not Send)
-            let energy_for_thread = energy_arc.clone();
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            state.audio_stop = Some(stop_flag.clone());
-            let handle = std::thread::spawn(move || {
-                Self::audio_capture_thread(energy_for_thread, stop_flag);
-            });
-            state.audio_thread = Some(handle);
-
-            energy_arc
+            state.audio_stop.store(false, Ordering::Relaxed);
+            state.capturing.store(false, Ordering::Relaxed);
+            if let Ok(mut live) = state.live.lock() {
+                live.samples.clear();
+                live.energy = 0.0;
+                live.capturing = false;
+                live.last_error.clear();
+            }
+            (state.live.clone(), state.yield_mic.clone(), state.audio_stop.clone())
         };
 
+        let handle = std::thread::spawn(move || audio_capture_thread(live, audio_stop, yield_mic));
         let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<()>();
         {
             let mut state = manager.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
+            state.audio_thread = Some(handle);
             state.shutdown_tx = Some(shutdown_tx);
         }
 
         let app_clone = app.clone();
         let manager_clone = manager.clone();
-
-        let handle = tauri::async_runtime::spawn(async move {
-            Self::run_listener(app_clone, manager_clone, energy_arc, &mut shutdown_rx).await;
+        let task = tauri::async_runtime::spawn(async move {
+            run_listener(app_clone, manager_clone, &mut shutdown_rx).await;
         });
-
         {
             let mut state = manager.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
-            state.listener_handle = Some(handle);
+            state.listener_handle = Some(task);
         }
-
-        Ok("Wake-word listener started (energy-based VAD): Say 'Hey Spark' to begin dictation".to_string())
-    }
-
-    /// Audio capture runs in a dedicated thread (cpal::Stream is not Send).
-    /// Exits when `stop_flag` is set and the stream is dropped.
-    fn audio_capture_thread(energy_arc: Arc<Mutex<f32>>, stop_flag: Arc<AtomicBool>) {
-        let host = match cpal::default_host().default_input_device() {
-            Some(d) => d,
-            None => {
-                eprintln!("No default input device found");
-                return;
-            }
-        };
-
-        let stream_config = match host.default_input_config() {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Failed to get default input config: {}", e);
-                return;
-            }
-        };
-
-        let sample_format = stream_config.sample_format();
-        let stream_config = StreamConfig {
-            channels: stream_config.channels(),
-            sample_rate: stream_config.sample_rate(),
-            buffer_size: cpal::BufferSize::Default,
-        };
-
-        let channels = stream_config.channels as usize;
-        let energy_arc = energy_arc.clone();
-
-        let _err_fn = |err: cpal::BuildStreamError| eprintln!("Audio stream error: {}", err);
-
-        let stream_result = match sample_format {
-            SampleFormat::F32 => host.build_input_stream(
-                &stream_config,
-                move |data: &[f32], _: &cpal::InputCallbackInfo| {
-                    let mut energy = 0.0f32;
-                    for chunk in data.chunks(channels) {
-                        if let Some(&sample) = chunk.first() { energy += sample * sample; }
-                    }
-                    energy = (energy / (data.len() / channels) as f32).sqrt();
-                    if let Ok(mut e) = energy_arc.lock() { *e = energy; }
-                },
-                |err| eprintln!("Audio stream error: {}", err),
-                None,
-            ),
-            SampleFormat::I16 => host.build_input_stream(
-                &stream_config,
-                move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                    let mut energy = 0.0f32;
-                    for chunk in data.chunks(channels) {
-                        if let Some(&sample) = chunk.first() {
-                            let f = sample as f32 / i16::MAX as f32;
-                            energy += f * f;
-                        }
-                    }
-                    energy = (energy / (data.len() / channels) as f32).sqrt();
-                    if let Ok(mut e) = energy_arc.lock() { *e = energy; }
-                },
-                |err| eprintln!("Audio stream error: {}", err),
-                None,
-            ),
-            SampleFormat::U16 => host.build_input_stream(
-                &stream_config,
-                move |data: &[u16], _: &cpal::InputCallbackInfo| {
-                    let mut energy = 0.0f32;
-                    for chunk in data.chunks(channels) {
-                        if let Some(&sample) = chunk.first() {
-                            let f = (sample as f32 / u16::MAX as f32) * 2.0 - 1.0;
-                            energy += f * f;
-                        }
-                    }
-                    energy = (energy / (data.len() / channels) as f32).sqrt();
-                    if let Ok(mut e) = energy_arc.lock() { *e = energy; }
-                },
-                |err| eprintln!("Audio stream error: {}", err),
-                None,
-            ),
-            _ => { eprintln!("Unsupported sample format"); return; },
-        };
-
-        let stream = match stream_result {
-            Ok(s) => s,
-            Err(e) => { eprintln!("Failed to build audio stream: {}", e); return; }
-        };
-
-        if let Err(e) = stream.play() { eprintln!("Failed to start audio stream: {}", e); return; }
-
-        // Keep the stream alive until stop() sets the flag; then drop the stream.
-        while !stop_flag.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        drop(stream);
+        Ok("Listening for a match to your enrolled samples. This is not a neural keyword model; similar sounds can still match. A hit is saved as a new Inbox idea.".into())
     }
 
     pub fn stop(&self) -> Result<String, String> {
         let mut state = self.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
-
-        if let Some(tx) = state.shutdown_tx.take() { let _ = tx.send(()); }
-        if let Some(handle) = state.listener_handle.take() { handle.abort(); }
-        if let Some(flag) = state.audio_stop.take() { flag.store(true, Ordering::Relaxed); }
-        if let Some(thread) = state.audio_thread.take() { let _ = thread.join(); }
-
-        state.state = WakeWordState::Idle;
-        state.audio_thread = None;
-        state.in_speech = false;
-        state.last_speech_time = None;
-
-        Ok("Wake-word listener stopped".to_string())
-    }
-
-    async fn run_listener(
-        app: AppHandle,
-        manager: WakeWordManager,
-        energy_arc: Arc<Mutex<f32>>,
-        shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
-    ) {
-        let mut vad_interval = interval(Duration::from_millis(100));
-        let mut recording: Option<Recording> = None;
-        let mut recording_start: Option<Instant> = None;
-        let mut trigger_frames = 0;
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    if let Some(rec) = recording.take() { rec.discard(); }
-                    break;
-                }
-                _ = vad_interval.tick() => {
-                    let config = manager.config();
-                    if !config.enabled { break; }
-
-                    let energy = energy_arc.lock().map(|e| *e).unwrap_or(0.0);
-                    let is_speech = energy > config.energy_threshold;
-                    let now = Instant::now();
-
-                    {
-                        let mut state = manager.0.lock().ok();
-                        if let Some(s) = state.as_mut() {
-                            if is_speech && s.state != WakeWordState::Recording {
-                                trigger_frames += 1;
-                                if trigger_frames >= config.min_trigger_frames {
-                                    s.in_speech = true;
-                                    s.state = WakeWordState::Recording;
-                                    // Never start wake-word dictation while the manual
-                                    // mic is recording — two pw-record processes would
-                                    // fight over the same device.
-                                    if let Some(st) = app.try_state::<crate::commands::AppState>() {
-                                        if crate::commands::dictation_is_active(&st) {
-                                            trigger_frames = 0;
-                                            continue;
-                                        }
-                                    }
-                                    match stt_start() {
-                                        Ok(rec) => {
-                                            recording = Some(rec);
-                                            recording_start = Some(now);
-                                            let _ = app.emit_to("main", "spark://wake-word-recording-started", ());
-                                        }
-                                        Err(e) => {
-                                            s.state = WakeWordState::Error;
-                                            let _ = app.emit_to("main", "spark://wake-word-error", format!("Failed to start recording: {}", e));
-                                        }
-                                    }
-                                }
-                            } else if is_speech && s.in_speech {
-                                trigger_frames = config.min_trigger_frames;
-                                s.last_speech_time = Some(now);
-                            } else if !is_speech && s.in_speech {
-                                if let Some(last_speech) = s.last_speech_time {
-                                    let silence_duration = now.duration_since(last_speech).as_secs_f64();
-                                    if silence_duration >= config.silence_timeout_secs {
-                                        s.in_speech = false;
-                                        trigger_frames = 0;
-                                        s.state = WakeWordState::Transcribing;
-                                        if let Some(rec) = recording.take() {
-                                            let min_dur = config.min_duration_secs;
-                                            let max_dur = config.max_duration_secs;
-                                            let rec_start = recording_start.take().unwrap_or(now);
-                                            let duration = now.duration_since(rec_start).as_secs_f64();
-                                            if duration >= min_dur && duration <= max_dur {
-                                                let app_for_transcribe = app.clone();
-                                                let manager_for_transcribe = manager.clone();
-                                                let rec_clone = rec;
-                                                let task = async move {
-                                                    match stop_and_transcribe(rec_clone).await {
-                                                        Ok((transcript, _)) => {
-                                                            if !transcript.trim().is_empty() {
-                                                                let _ = app_for_transcribe.emit_to("main", "spark://wake-word-transcribed", transcript);
-                                                            }
-                                                            let mut ms = manager_for_transcribe.0.lock().ok();
-                                                            if let Some(s) = ms.as_mut() { s.state = WakeWordState::Listening; }
-                                                        }
-                                                        Err(e) => {
-                                                            let _ = app_for_transcribe.emit_to("main", "spark://wake-word-error", format!("Transcription failed: {}", e));
-                                                            let mut ms = manager_for_transcribe.0.lock().ok();
-                                                            if let Some(s) = ms.as_mut() { s.state = WakeWordState::Error; }
-                                                        }
-                                                    }
-                                                };
-                                                tauri::async_runtime::spawn(task);
-                                            } else {
-                                                rec.discard();
-                                                s.state = WakeWordState::Listening;
-                                            }
-                                        }
-                                        recording_start = None;
-                                    }
-                                }
-                            } else if !is_speech {
-                                trigger_frames = 0;
-                            }
-                        }
-                    }
-
-                    if let Some(start) = recording_start {
-                        let duration = now.duration_since(start).as_secs_f64();
-                        let config = manager.config();
-                        if duration >= config.max_duration_secs {
-                            if let Some(rec) = recording.take() {
-                                let _ = app.emit_to("main", "spark://wake-word-transcribing", ());
-                                let app_for_transcribe = app.clone();
-                                let manager_for_transcribe = manager.clone();
-                                let rec_clone = rec;
-                                let task = async move {
-                                    match stop_and_transcribe(rec_clone).await {
-                                        Ok((transcript, _)) => {
-                                            if !transcript.trim().is_empty() {
-                                                let _ = app_for_transcribe.emit_to("main", "spark://wake-word-transcribed", transcript);
-                                            }
-                                            let mut ms = manager_for_transcribe.0.lock().ok();
-                                            if let Some(s) = ms.as_mut() { s.state = WakeWordState::Listening; }
-                                        }
-                                        Err(e) => {
-                                            let _ = app_for_transcribe.emit_to("main", "spark://wake-word-error", format!("Transcription failed: {}", e));
-                                            let mut ms = manager_for_transcribe.0.lock().ok();
-                                            if let Some(s) = ms.as_mut() { s.state = WakeWordState::Error; }
-                                        }
-                                    }
-                                };
-                                tauri::async_runtime::spawn(task);
-                            }
-                            recording_start = None;
-                            let mut state = manager.0.lock().ok();
-                            if let Some(s) = state.as_mut() { s.in_speech = false; }
-                        }
-                    }
-                }
-            }
+        if let Some(tx) = state.shutdown_tx.take() {
+            let _ = tx.send(());
         }
+        if let Some(handle) = state.listener_handle.take() {
+            handle.abort();
+        }
+        state.audio_stop.store(true, Ordering::Relaxed);
+        state.yield_mic.store(false, Ordering::Relaxed);
+        state.capturing.store(false, Ordering::Relaxed);
+        if let Some(thread) = state.audio_thread.take() {
+            let _ = thread.join();
+        }
+        if let Ok(mut live) = state.live.lock() {
+            live.samples.clear();
+            live.capturing = false;
+            live.energy = 0.0;
+        }
+        state.state = WakeWordState::Idle;
+        Ok("Enrolled-voice listener stopped".into())
+    }
+}
 
-        if let Some(rec) = recording { rec.discard(); }
-        let mut state = manager.0.lock().ok();
-        if let Some(s) = state.as_mut() {
-            s.state = WakeWordState::Idle;
-            s.listener_handle = None;
-            s.shutdown_tx = None;
-            s.audio_thread = None;
-            s.in_speech = false;
-            s.last_speech_time = None;
+fn audio_capture_thread(live: Arc<Mutex<LiveAudio>>, stop_flag: Arc<AtomicBool>, yield_mic: Arc<AtomicBool>) {
+    while !stop_flag.load(Ordering::Relaxed) {
+        if yield_mic.load(Ordering::Relaxed) {
+            if let Ok(mut audio) = live.lock() {
+                audio.energy = 0.0;
+                audio.samples.clear();
+                audio.capturing = false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        match open_input_stream(live.clone()) {
+            Ok(stream) => {
+                while !stop_flag.load(Ordering::Relaxed) && !yield_mic.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                drop(stream);
+            }
+            Err(err) => {
+                if let Ok(mut audio) = live.lock() {
+                    audio.last_error = err;
+                    audio.energy = 0.0;
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
         }
     }
 }
 
-/// A real enrolled model embeds the reference samples; a stub writes only a
-/// text header. Refuse to arm the listener on a stub.
-fn model_file_is_real(p: &std::path::Path) -> bool {
-    match std::fs::read(p) {
-        Ok(bytes) => bytes.len() > 16_000 && !bytes.starts_with(b"wakeword:"),
-        Err(_) => false,
+fn open_input_stream(live: Arc<Mutex<LiveAudio>>) -> Result<cpal::Stream, String> {
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or("no default input device")?;
+    let supported = device.default_input_config().map_err(|e| format!("input config: {e}"))?;
+    let sample_format = supported.sample_format();
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    if channels == 0 || sample_rate == 0 {
+        return Err("input device reported an empty format".into());
+    }
+    {
+        let mut audio = live.lock().map_err(|_| "audio lock poisoned")?;
+        audio.sample_rate = sample_rate;
+        audio.last_error.clear();
+    }
+    let stream_config = StreamConfig {
+        channels: supported.channels(),
+        sample_rate: supported.sample_rate(),
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let err_fn = |err| eprintln!("spark audio stream error: {err}");
+    let stream = match sample_format {
+        SampleFormat::F32 => device
+            .build_input_stream(
+                &stream_config,
+                move |data: &[f32], _| push_interleaved(&live, data, channels, |s| s),
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("build f32 stream: {e}"))?,
+        SampleFormat::I16 => device
+            .build_input_stream(
+                &stream_config,
+                move |data: &[i16], _| {
+                    push_interleaved(&live, data, channels, |s| s as f32 / i16::MAX as f32);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("build i16 stream: {e}"))?,
+        SampleFormat::U16 => device
+            .build_input_stream(
+                &stream_config,
+                move |data: &[u16], _| {
+                    push_interleaved(&live, data, channels, |s| (s as f32 / u16::MAX as f32) * 2.0 - 1.0);
+                },
+                err_fn,
+                None,
+            )
+            .map_err(|e| format!("build u16 stream: {e}"))?,
+        _ => return Err(format!("unsupported sample format {sample_format:?}")),
+    };
+    stream.play().map_err(|e| format!("play input stream: {e}"))?;
+    Ok(stream)
+}
+
+fn push_interleaved<T: Copy>(live: &Arc<Mutex<LiveAudio>>, data: &[T], channels: usize, to_f32: impl Fn(T) -> f32) {
+    if channels == 0 || data.is_empty() {
+        return;
+    }
+    let mut mono = Vec::with_capacity(data.len() / channels);
+    for frame in data.chunks(channels) {
+        if let Some(sample) = frame.first() {
+            mono.push(to_f32(*sample));
+        }
+    }
+    let energy = voice_template::rms(&mono);
+    let Ok(mut audio) = live.lock() else { return };
+    audio.energy = energy;
+    audio.samples.extend_from_slice(&mono);
+    let rate = audio.sample_rate.max(1) as usize;
+    let cap = if audio.capturing { rate.saturating_mul(90) } else { rate };
+    if audio.samples.len() > cap {
+        let drop_n = audio.samples.len() - cap;
+        audio.samples.drain(0..drop_n);
+    }
+}
+
+async fn run_listener(
+    app: AppHandle,
+    manager: WakeWordManager,
+    shutdown_rx: &mut mpsc::UnboundedReceiver<()>,
+) {
+    let mut ticker = interval(Duration::from_millis(100));
+    let mut decision = VadDecision::default();
+    let mut announced_error = false;
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.recv() => {
+                let _ = decision_abort(&manager);
+                break;
+            }
+            _ = ticker.tick() => {
+                let config = manager.config();
+                if !config.enabled {
+                    break;
+                }
+                let Some(snapshot) = listener_snapshot(&manager) else { continue };
+                if !snapshot.error.is_empty() && !announced_error {
+                    announced_error = true;
+                    let _ = app.emit_to("main", "spark://wake-word-error", snapshot.error.clone());
+                }
+                let blocked = snapshot.yielded || manual_dictation_active(&app);
+                let Some(template) = current_template(&manager) else { continue };
+                let pcm = voice_template::resample_linear(&snapshot.tail, snapshot.sample_rate, TEMPLATE_RATE);
+                let window = voice_template::tail(&pcm, TEMPLATE_RATE, 0.8);
+                let similarity = voice_template::cosine(
+                    &voice_template::fingerprint(&window, TEMPLATE_RATE),
+                    &template.mean,
+                );
+                let action = decision.tick(
+                    Instant::now(),
+                    snapshot.energy,
+                    similarity,
+                    template.match_threshold,
+                    &config,
+                    blocked,
+                );
+                match action {
+                    ListenerAction::None => {}
+                    ListenerAction::Start => {
+                        set_capturing(&manager, true);
+                        set_phase(&manager, WakeWordState::Recording);
+                        let _ = app.emit_to("main", "spark://wake-word-recording-started", ());
+                    }
+                    ListenerAction::Abort => {
+                        set_capturing(&manager, false);
+                        clear_live_samples(&manager);
+                        set_phase(&manager, WakeWordState::Listening);
+                    }
+                    ListenerAction::Finish => {
+                        let taken = take_live_samples(&manager);
+                        set_capturing(&manager, false);
+                        set_phase(&manager, WakeWordState::Transcribing);
+                        let _ = app.emit_to("main", "spark://wake-word-transcribing", ());
+                        let app_for = app.clone();
+                        let manager_for = manager.clone();
+                        tauri::async_runtime::spawn(async move {
+                            finish_capture(app_for, manager_for, taken).await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+    set_phase(&manager, WakeWordState::Idle);
+    if let Ok(mut state) = manager.0.lock() {
+        state.listener_handle = None;
+        state.shutdown_tx = None;
+        state.capturing.store(false, Ordering::Relaxed);
+    }
+}
+
+struct Snapshot {
+    sample_rate: u32,
+    energy: f32,
+    tail: Vec<f32>,
+    yielded: bool,
+    error: String,
+}
+
+fn current_template(manager: &WakeWordManager) -> Option<VoiceTemplate> {
+    manager.0.lock().ok().and_then(|state| state.template.clone())
+}
+
+fn listener_snapshot(manager: &WakeWordManager) -> Option<Snapshot> {
+    let state = manager.0.lock().ok()?;
+    let yielded = state.yield_mic.load(Ordering::Relaxed);
+    let audio = state.live.lock().ok()?;
+    let tail = if audio.sample_rate == 0 {
+        Vec::new()
+    } else {
+        voice_template::tail(&audio.samples, audio.sample_rate, 1.0)
+    };
+    Some(Snapshot {
+        sample_rate: audio.sample_rate,
+        energy: audio.energy,
+        tail,
+        yielded,
+        error: audio.last_error.clone(),
+    })
+}
+
+fn manual_dictation_active(app: &AppHandle) -> bool {
+    app.try_state::<crate::commands::AppState>()
+        .map(|state| crate::commands::dictation_is_active(&state))
+        .unwrap_or(false)
+}
+
+fn set_capturing(manager: &WakeWordManager, capturing: bool) {
+    if let Ok(state) = manager.0.lock() {
+        state.capturing.store(capturing, Ordering::Relaxed);
+        if let Ok(mut live) = state.live.lock() {
+            live.capturing = capturing;
+        }
+    }
+}
+
+fn set_phase(manager: &WakeWordManager, phase: WakeWordState) {
+    if let Ok(mut state) = manager.0.lock() {
+        state.state = phase;
+    }
+}
+
+fn clear_live_samples(manager: &WakeWordManager) {
+    if let Ok(state) = manager.0.lock() {
+        if let Ok(mut live) = state.live.lock() {
+            live.samples.clear();
+            live.capturing = false;
+        }
+    }
+}
+
+fn take_live_samples(manager: &WakeWordManager) -> (Vec<f32>, u32) {
+    let Ok(state) = manager.0.lock() else { return (Vec::new(), 0) };
+    let Ok(mut live) = state.live.lock() else { return (Vec::new(), 0) };
+    live.capturing = false;
+    (std::mem::take(&mut live.samples), live.sample_rate)
+}
+
+fn decision_abort(manager: &WakeWordManager) -> ListenerAction {
+    set_capturing(manager, false);
+    clear_live_samples(manager);
+    ListenerAction::Abort
+}
+
+async fn finish_capture(app: AppHandle, manager: WakeWordManager, taken: (Vec<f32>, u32)) {
+    let (samples, rate) = taken;
+    let pcm = voice_template::resample_linear(&samples, rate, TEMPLATE_RATE);
+    if voice_template::rms(&pcm) < 0.005 || pcm.len() < (TEMPLATE_RATE / 5) as usize {
+        let _ = app.emit_to("main", "spark://wake-word-error", "enrolled voice matched, but the capture was empty");
+        set_phase(&manager, WakeWordState::Listening);
+        return;
+    }
+    let path = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("spark")
+        .join("dictation")
+        .join(format!("wake-{}.wav", uuid::Uuid::new_v4()));
+    if let Err(err) = voice_template::write_wav_mono_16k(&path, &pcm) {
+        let _ = app.emit_to("main", "spark://wake-word-error", format!("could not write capture: {err}"));
+        set_phase(&manager, WakeWordState::Listening);
+        return;
+    }
+    match crate::stt::transcribe_file(&path).await {
+        Ok(transcript) if !transcript.trim().is_empty() => {
+            if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                match state.db.create_idea(Some("inbox"), "", transcript.trim(), &[], "wake") {
+                    Ok(idea) => {
+                        let _ = app.emit(
+                            "spark://captured",
+                            serde_json::json!({"idea_id": idea.id, "summarize": false}),
+                        );
+                        let _ = app.emit_to("main", "spark://wake-word-transcribed", transcript.trim().to_string());
+                    }
+                    Err(err) => {
+                        let _ = app.emit_to("main", "spark://wake-word-error", format!("could not save capture: {err}"));
+                    }
+                }
+            }
+            set_phase(&manager, WakeWordState::Listening);
+        }
+        Ok(_) => {
+            let _ = app.emit_to("main", "spark://wake-word-error", "enrolled voice matched, but transcription was empty");
+            set_phase(&manager, WakeWordState::Listening);
+        }
+        Err(err) => {
+            let _ = app.emit_to("main", "spark://wake-word-error", format!("transcription failed: {err}"));
+            set_phase(&manager, WakeWordState::Error);
+        }
     }
 }
 
@@ -517,32 +671,74 @@ pub struct WakeWordStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice_template::{synthetic_voice, write_wav_mono_16k, TEMPLATE_RATE};
 
-    #[test]
-    fn default_config() {
-        let config = WakeWordConfig::default();
-        assert!(!config.enabled);
-        assert_eq!(config.wake_word, "Hey Spark");
-        assert_eq!(config.silence_timeout_secs, 2.0);
+    fn cfg() -> WakeWordConfig {
+        WakeWordConfig { min_trigger_frames: 3, silence_timeout_secs: 1.0, min_duration_secs: 0.4, max_duration_secs: 5.0, energy_threshold: 0.02, ..WakeWordConfig::default() }
     }
 
     #[test]
-    fn stub_model_file_is_rejected_and_real_model_accepted() {
+    fn noise_does_not_arm_and_a_template_match_does() {
+        let mut decision = VadDecision::default();
+        let config = cfg();
+        let t0 = Instant::now();
+        for step in 0..10 {
+            let action = decision.tick(t0 + Duration::from_millis(100 * step), 0.2, 0.1, 0.84, &config, false);
+            assert_eq!(action, ListenerAction::None);
+        }
+        assert!(!decision.capturing);
+        let mut started = ListenerAction::None;
+        for step in 0..3 {
+            started = decision.tick(t0 + Duration::from_millis(2000 + 100 * step), 0.2, 0.95, 0.84, &config, false);
+        }
+        assert_eq!(started, ListenerAction::Start);
+    }
+
+    #[test]
+    fn manual_dictation_blocks_before_state_flips() {
+        let mut decision = VadDecision::default();
+        let config = cfg();
+        let now = Instant::now();
+        let action = decision.tick(now, 0.9, 0.99, 0.84, &config, true);
+        assert_eq!(action, ListenerAction::None);
+        assert!(!decision.capturing);
+    }
+
+    #[test]
+    fn short_blip_aborts_instead_of_saving() {
+        let mut decision = VadDecision::default();
+        let mut config = cfg();
+        // Silence must expire before the minimum keep duration, or the blip
+        // would be saved instead of discarded.
+        config.silence_timeout_secs = 0.15;
+        config.min_duration_secs = 0.5;
+        let t0 = Instant::now();
+        let mut last = ListenerAction::None;
+        for step in 0..3 {
+            last = decision.tick(t0 + Duration::from_millis(100 * step), 0.2, 0.95, 0.84, &config, false);
+        }
+        assert_eq!(last, ListenerAction::Start);
+        let action = decision.tick(t0 + Duration::from_millis(450), 0.0, 0.0, 0.84, &config, false);
+        assert_eq!(action, ListenerAction::Abort);
+    }
+
+    #[test]
+    fn stop_keep_samples_can_be_enrolled() {
         let dir = tempfile::tempdir().unwrap();
-        let stub = dir.path().join("stub.rpw");
-        std::fs::write(&stub, "wakeword:hey_spark:samples:5").unwrap();
-        assert!(!model_file_is_real(&stub), "legacy text-header stub must not arm the listener");
-        let real = dir.path().join("real.rpw");
-        let mut bytes = b"rpw1:hey_spark\n".to_vec();
-        bytes.extend([0xAB_u8; 40_000]);
-        std::fs::write(&real, bytes).unwrap();
-        assert!(model_file_is_real(&real), "sample-embedding model must be accepted");
-    }
-
-    #[test]
-    fn manager_default_state() {
-        let m = WakeWordManager::default();
-        assert_eq!(m.state(), WakeWordState::Idle);
-        assert!(!m.config().enabled);
+        let mut paths = Vec::new();
+        for (name, f0) in [("a.wav", 160.0), ("b.wav", 165.0), ("c.wav", 170.0)] {
+            let path = dir.path().join(name);
+            let mut pcm = vec![0.0; (TEMPLATE_RATE / 4) as usize];
+            pcm.extend(synthetic_voice(TEMPLATE_RATE, 1.0, f0));
+            write_wav_mono_16k(&path, &pcm).unwrap();
+            let rec = crate::stt::recording_holding(path);
+            paths.push(rec.stop_keep());
+        }
+        for path in &paths {
+            assert!(path.exists(), "enrollment samples must survive stop_keep");
+        }
+        let model = dir.path().join("hey.rpw");
+        WakeWordManager::enroll_from_files(&model, "Hey Spark", paths).unwrap();
+        assert!(voice_template::model_file_is_real(&model));
     }
 }

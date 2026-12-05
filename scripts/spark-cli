@@ -40,8 +40,32 @@ import json, socket, sys
 sock_path, text, show, summarize = sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5)
-s.connect(sock_path)
-s.sendall((json.dumps({"text": text, "show": show, "summarize": summarize}) + "\n").encode())
-s.close()
-print("captured → Spark Inbox")
+try:
+    s.connect(sock_path)
+    payload = json.dumps({"text": text, "show": show, "summarize": summarize}) + "\n"
+    s.sendall(payload.encode())
+    s.shutdown(socket.SHUT_WR)
+    chunks = []
+    while True:
+        piece = s.recv(4096)
+        if not piece:
+            break
+        chunks.append(piece)
+        if b"\n" in piece:
+            break
+    line = b"".join(chunks).split(b"\n", 1)[0]
+    if not line:
+        print("spark-cli: Spark closed the capture socket without a receipt", file=sys.stderr)
+        sys.exit(1)
+    try:
+        receipt = json.loads(line.decode())
+    except json.JSONDecodeError as exc:
+        print(f"spark-cli: unreadable capture receipt: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if receipt.get("ok") is not True or not str(receipt.get("idea_id") or "").strip():
+        print(f"spark-cli: capture was not saved: {receipt.get('error') or 'missing idea id'}", file=sys.stderr)
+        sys.exit(1)
+    print(f"captured → Spark Inbox ({receipt['idea_id']})")
+finally:
+    s.close()
 EOF

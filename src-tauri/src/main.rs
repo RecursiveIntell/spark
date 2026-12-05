@@ -18,15 +18,9 @@ fn main() -> Result<(), String> {
 /// 2026-11-21). Force in-process rendering before any thread spawns.
 #[inline(never)]
 fn webkit_env_fix() {
-    eprintln!("SPARK_WEBKIT_ENV_FIX: applying via libc::setenv");
+    // Called at startup before threads are created. Keep explicit host overrides.
     unsafe {
-        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 1);
-        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 1);
-        let p = libc::getenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr());
-        if p.is_null() {
-            eprintln!("SPARK_WEBKIT_ENV_FIX: getenv returned NULL");
-        } else {
-            eprintln!("SPARK_WEBKIT_ENV_FIX: getenv={:?}", std::ffi::CStr::from_ptr(p));
-        }
+        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 0);
+        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 0);
     }
 }

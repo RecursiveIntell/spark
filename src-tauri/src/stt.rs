@@ -49,12 +49,7 @@ impl Recording {
             return;
         }
         let pid = self.child.id();
-        let signaled = Command::new("kill")
-            .arg("-INT")
-            .arg(pid.to_string())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let signaled = interrupt_pid(pid);
         let mut exited = false;
         if signaled {
             for _ in 0..10 {
@@ -101,6 +96,14 @@ fn recordings_dir() -> PathBuf {
         .join("spark")
         .join("dictation");
     let _ = std::fs::create_dir_all(&base);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = base.parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
     base
 }
 
@@ -130,6 +133,14 @@ pub fn start() -> Result<Recording, SttError> {
     Ok(Recording { child, path, started: Instant::now(), finalized: false, keep_file: false })
 }
 
+/// SIGINT a process this app spawned. Does not depend on a `kill` binary.
+pub(crate) fn interrupt_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as i32, libc::SIGINT) == 0 }
+}
+
 fn owner_only(path: &std::path::Path) {
     #[cfg(unix)]
     {
@@ -143,27 +154,32 @@ fn owner_only(path: &std::path::Path) {
 pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), SttError> {
     let duration = rec.started.elapsed().as_secs_f64();
     // SIGINT lets pw-record finalize the WAV header cleanly (SIGKILL would corrupt it).
-    let pid = rec.child.id();
-    let _ = Command::new("kill").arg("-INT").arg(pid.to_string()).status();
-    // Reap without blocking the async executor indefinitely. If SIGINT does
-    // not stop the recorder, force-kill after 3s; Drop still removes the WAV.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        match rec.child.try_wait() {
-            Ok(Some(_)) => {
-                rec.finalized = true;
-                break;
+    // Skip the signal when the child has already exited so a recycled PID is not hit.
+    if matches!(rec.child.try_wait(), Ok(Some(_))) {
+        rec.finalized = true;
+    } else {
+        let pid = rec.child.id();
+        let _ = interrupt_pid(pid);
+        // Reap without blocking the async executor indefinitely. If SIGINT does
+        // not stop the recorder, force-kill after 3s; Drop still removes the WAV.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match rec.child.try_wait() {
+                Ok(Some(_)) => {
+                    rec.finalized = true;
+                    break;
+                }
+                Ok(None) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Ok(None) => {
+                    let _ = rec.child.kill();
+                    let _ = rec.child.wait();
+                    rec.finalized = true;
+                    return Err(SttError::Recorder("pw-record did not stop after SIGINT; force-stopped after 3s".into()));
+                }
+                Err(err) => return Err(SttError::Recorder(err.to_string())),
             }
-            Ok(None) if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
-            Ok(None) => {
-                let _ = rec.child.kill();
-                let _ = rec.child.wait();
-                rec.finalized = true;
-                return Err(SttError::Recorder("pw-record did not stop after SIGINT; force-stopped after 3s".into()));
-            }
-            Err(err) => return Err(SttError::Recorder(err.to_string())),
         }
     }
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
@@ -222,8 +238,18 @@ fn voxtype_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("voxtype"))
 }
 
-/// Run voxtype and remove the plaintext audio on both success and spawn failure.
+/// Run voxtype and remove the plaintext audio on success, spawn failure, and
+/// cancellation. The guard covers an aborted task; the explicit remove still
+/// reports a leftover file.
+struct RemoveFile<'a>(&'a std::path::Path);
+impl Drop for RemoveFile<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 async fn transcribe_and_cleanup(bin: &std::path::Path, wav: &std::path::Path) -> Result<std::process::Output, SttError> {
+    let _remove_on_drop = RemoveFile(wav);
     let result = tokio::process::Command::new(bin)
         .arg("-q")
         .arg("transcribe")
@@ -299,6 +325,15 @@ mod tests {
         assert!(!wav.exists());
     }
 
+    #[test]
+    fn remove_file_guard_deletes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("recording.wav");
+        std::fs::write(&wav, b"audio").unwrap();
+        drop(RemoveFile(&wav));
+        assert!(!wav.exists());
+    }
+
     /// Host-dependent: requires pw-record + voxtype on PATH.
     /// Run explicitly with: cargo test --lib binaries_are_available_on_this_host -- --ignored --nocapture
     #[test]
@@ -319,8 +354,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         drop(rec);
         assert!(!wav.exists(), "Drop must remove temporary WAV");
-        let alive = Command::new("kill").arg("-0").arg(pid.to_string()).status()
-            .map(|s| s.success()).unwrap_or(false);
+        let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
         assert!(!alive, "Drop must stop pw-record");
     }
 

@@ -307,7 +307,7 @@ function renderDistill() {
     return;
   }
   hist.innerHTML = S.summaries.map((s, i) =>
-    `<option value="${i}">${s.mode} · ${new Date(s.created_at).toLocaleString()} </option>`
+    `<option value="${i}">${escapeHtml(s.mode)} · ${escapeHtml(new Date(s.created_at).toLocaleString())}</option>`
   ).join("");
   hist.value = String(S.shownSummaryIdx);
   const s = S.summaries[S.shownSummaryIdx];

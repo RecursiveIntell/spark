@@ -12,6 +12,11 @@ pub fn socket_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("spark");
     let _ = std::fs::create_dir_all(&base);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+    }
     base.join("capture.sock")
 }
 

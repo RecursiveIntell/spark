@@ -130,6 +130,11 @@ pub fn read_wav_mono(path: &std::path::Path) -> Result<(Vec<f32>, u32), String> 
 pub fn write_wav_mono_16k(path: &std::path::Path, samples: &[f32]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let spec = hound::WavSpec {
         channels: 1,

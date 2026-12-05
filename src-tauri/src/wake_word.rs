@@ -77,6 +77,9 @@ struct WakeWordManagerState {
     enrolling: Arc<AtomicBool>,
     /// 0 free, otherwise [`MIC_DICTATION`] or [`MIC_ENROLL`].
     mic_user: Arc<AtomicU8>,
+    /// pid of the enrollment `pw-record`, if one is running. Quit signals it
+    /// directly because process exit does not reap that child.
+    enroll_pid: Arc<std::sync::atomic::AtomicU32>,
     live: Arc<Mutex<LiveAudio>>,
     model_path: Option<PathBuf>,
     template: Option<VoiceTemplate>,
@@ -226,6 +229,15 @@ impl WakeWordManager {
         }
     }
 
+    /// SIGINT the enrollment recorder. Safe to call when nothing is enrolling.
+    pub fn interrupt_enroll_recorder(&self) {
+        let pid = self.0.lock().ok().map(|state| state.enroll_pid.load(Ordering::Acquire)).unwrap_or(0);
+        if pid == 0 {
+            return;
+        }
+        let _ = crate::stt::interrupt_pid(pid);
+    }
+
     pub fn status(&self) -> WakeWordStatus {
         let guard = self.0.lock().ok();
         let (config, phase, path, has_model) = match guard {
@@ -277,7 +289,9 @@ impl WakeWordManager {
         self.set_enrolling(true);
         self.set_yield_mic(true);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let mut samples = Vec::with_capacity(count);
+        // Drop deletes every sample, including when this task is cancelled
+        // after stop_keep and before the template write finishes.
+        let mut samples = DeletePaths(Vec::with_capacity(count));
         let recorded = async {
             let dir = spark_data_dir().join("wakeword-samples");
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create sample dir: {e}"))?;
@@ -288,17 +302,18 @@ impl WakeWordManager {
             }
             for _ in 0..count {
                 let rec = crate::stt::start().map_err(|e| format!("recorder: {e}"))?;
+                if let Ok(state) = self.0.lock() {
+                    state.enroll_pid.store(rec.child.id(), Ordering::Release);
+                }
+                let _clear_pid = EnrollPid { manager: self.clone() };
                 tokio::time::sleep(Duration::from_millis(2500)).await;
-                samples.push(rec.stop_keep());
+                samples.0.push(rec.stop_keep());
             }
             let model_path = spark_data_dir().join(template_file_name(wake_word));
             require_inside_dir(&spark_data_dir(), &model_path)?;
-            Self::enroll_from_files(&model_path, wake_word, samples.clone()).map(|msg| (model_path, msg))
+            Self::enroll_from_files(&model_path, wake_word, samples.0.clone()).map(|msg| (model_path, msg))
         }
         .await;
-        for path in &samples {
-            let _ = std::fs::remove_file(path);
-        }
         recorded
     }
 
@@ -389,6 +404,28 @@ impl Drop for MicHold {
         self.manager.set_yield_mic(false);
         self.manager.set_enrolling(false);
         self.manager.release_mic(self.user);
+    }
+}
+
+struct EnrollPid {
+    manager: WakeWordManager,
+}
+
+impl Drop for EnrollPid {
+    fn drop(&mut self) {
+        if let Ok(state) = self.manager.0.lock() {
+            state.enroll_pid.store(0, Ordering::Release);
+        }
+    }
+}
+
+struct DeletePaths(Vec<PathBuf>);
+
+impl Drop for DeletePaths {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -614,8 +651,12 @@ async fn run_listener(
     set_phase(&manager, WakeWordState::Idle);
     // A settings write can clear `enabled` and make this loop exit without
     // `stop()`. Drop the cpal stream here or the microphone stays open.
+    // A poisoned lock must not skip that; the audio thread is still ours.
     let thread = {
-        let Ok(mut state) = manager.0.lock() else { return };
+        let mut state = match manager.0.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         state.listener_handle = None;
         state.shutdown_tx = None;
         state.capturing.store(false, Ordering::Relaxed);
@@ -866,5 +907,40 @@ mod tests {
         assert!(!manager.try_acquire_mic(MIC_ENROLL), "releasing the wrong owner must not free the mic");
         manager.release_mic(MIC_DICTATION);
         assert!(manager.try_acquire_mic(MIC_ENROLL));
+    }
+
+    #[test]
+    fn kept_enrollment_samples_are_deleted_with_the_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.wav");
+        std::fs::write(&path, b"wav").unwrap();
+        {
+            let mut samples = DeletePaths(Vec::new());
+            samples.0.push(path.clone());
+            assert!(path.exists());
+        }
+        assert!(!path.exists(), "cancelling enrollment must not leave the WAV behind");
+    }
+
+    #[test]
+    fn interrupt_enroll_recorder_signals_the_child() {
+        let manager = WakeWordManager::default();
+        manager.interrupt_enroll_recorder();
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
+        if let Ok(state) = manager.0.lock() {
+            state.enroll_pid.store(child.id(), Ordering::Release);
+        }
+        manager.interrupt_enroll_recorder();
+        let started = Instant::now();
+        loop {
+            if child.try_wait().expect("wait").is_some() {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(2) {
+                let _ = child.kill();
+                panic!("enrollment recorder was not interrupted");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }

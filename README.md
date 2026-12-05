@@ -56,7 +56,7 @@ This launches the source build directly; it does not replace `~/.local/bin/spark
 
 Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider keys are stored in the local Spark database (not a keyring) and are sent to the configured endpoint when the provider is used. Use HTTPS for remote providers.
 
-Click the microphone button to record, then click again to stop and transcribe. Temporary audio is removed on stop, error, and quit, except enrollment samples, which are kept only until the spectral template is written and then deleted. Live mic behavior is still an ignored test (`cargo test --lib live_drop_recording_stops -- --ignored`).
+Click the microphone button to record, then click again to stop and transcribe. Temporary audio is removed on stop, error, cancellation, and quit. Enrollment samples are kept only until the spectral template is written, then deleted, including when a later sample fails or enrollment is cancelled. Live mic behavior is still an ignored test (`cargo test --lib live_drop_recording_stops -- --ignored`).
 
 ## Enrolled voice
 

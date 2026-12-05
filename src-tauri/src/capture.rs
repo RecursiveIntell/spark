@@ -33,10 +33,13 @@ const fn yes() -> bool { true }
 pub fn send_capture(text: &str, show: bool, summarize: bool) -> std::io::Result<()> {
     let path = socket_path();
     let mut stream = UnixStream::connect(&path)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let msg = serde_json::json!({"text": text, "show": show, "summarize": summarize});
     writeln!(stream, "{msg}")?;
     stream.flush()?;
-    Ok(())
+    let mut reply = String::new();
+    BufReader::new(stream).take(8192).read_line(&mut reply)?;
+    parse_capture_receipt(&reply).map(|_| ()).map_err(std::io::Error::other)
 }
 
 /// Ask a running Spark to show its quick-capture window. Returns true if a
@@ -104,11 +107,34 @@ fn read_capture_msg(reader: impl Read) -> Result<CaptureMsg, String> {
     serde_json::from_str::<CaptureMsg>(line.trim()).map_err(|e| e.to_string())
 }
 
+fn capture_receipt(ok: bool, idea_id: Option<&str>, error: Option<&str>) -> String {
+    format!("{}\n", serde_json::json!({"ok": ok, "idea_id": idea_id, "error": error}))
+}
+
+pub fn parse_capture_receipt(line: &str) -> Result<String, String> {
+    let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+    if value.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        value.get("idea_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "capture receipt missing idea_id".into())
+    } else {
+        Err(value.get("error").and_then(|v| v.as_str()).unwrap_or("capture was not saved").to_string())
+    }
+}
+
+fn write_receipt(stream: &mut UnixStream, ok: bool, idea_id: Option<&str>, error: Option<&str>) {
+    let _ = write!(stream, "{}", capture_receipt(ok, idea_id, error));
+    let _ = stream.flush();
+}
+
 fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
     let msg = match read_capture_msg(&stream) {
         Ok(msg) => msg,
         Err(err) => {
             log::warn!("capture message rejected: {err}");
+            write_receipt(&mut stream, false, None, Some(&err));
             return;
         }
     };
@@ -121,6 +147,7 @@ fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
     }
 
     if msg.text.trim().is_empty() {
+        write_receipt(&mut stream, false, None, Some("empty capture"));
         return;
     }
     match db.create_idea(Some("inbox"), "", &msg.text, &[], "cli") {
@@ -132,14 +159,27 @@ fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
             if msg.show {
                 show_capture_window(&app);
             }
+            write_receipt(&mut stream, true, Some(&idea.id), None);
         }
-        Err(err) => log::error!("capture save failed: {err}"),
+        Err(err) => {
+            log::error!("capture save failed: {err}");
+            write_receipt(&mut stream, false, None, Some(&err.to_string()));
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn receipt_requires_ok_and_idea_id() {
+        let id = parse_capture_receipt(r#"{"ok":true,"idea_id":"abc","error":null}"#).unwrap();
+        assert_eq!(id, "abc");
+        assert!(parse_capture_receipt(r#"{"ok":true,"idea_id":"","error":null}"#).is_err());
+        let err = parse_capture_receipt(r#"{"ok":false,"idea_id":null,"error":"db down"}"#).unwrap_err();
+        assert!(err.contains("db down"));
+    }
 
     #[test]
     fn bounded_capture_accepts_valid_message() {

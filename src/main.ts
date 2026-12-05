@@ -167,6 +167,10 @@ function buildMainLayout() {
 // ---------------------------------------------------------------------------
 // rendering
 // ---------------------------------------------------------------------------
+function safeColor(color: string): string {
+  return /^#[0-9a-fA-F]{6}$/.test(color) ? color : "#798186";
+}
+
 function renderClusters() {
   const el = $("#cluster-list");
   const allActive = S.activeCluster === null;
@@ -174,8 +178,8 @@ function renderClusters() {
     <span class="cluster-dot" style="background:var(--accent)"></span>
     <span class="cluster-name">All ideas</span><span class="cluster-count">${S.ideaCount}</span></div>`;
   for (const c of S.clusters) {
-    html += `<div class="cluster-item ${S.activeCluster === c.id ? "active" : ""}" data-cluster="${c.id}" title="${escapeHtml(c.description)}">
-      <span class="cluster-dot" style="background:${escapeHtml(c.color)}"></span>
+    html += `<div class="cluster-item ${S.activeCluster === c.id ? "active" : ""}" data-cluster="${escapeHtml(c.id)}" title="${escapeHtml(c.description)}">
+      <span class="cluster-dot" style="background:${safeColor(c.color)}"></span>
       <span class="cluster-name">${escapeHtml(c.name)}</span>
       <span class="cluster-count">${c.idea_count}</span></div>`;
   }
@@ -260,14 +264,14 @@ function renderTags() {
 
 function renderModes() {
   const sel = $("#mode-select") as HTMLSelectElement;
-  sel.innerHTML = S.modes.map(([id, label]) => `<option value="${id}">${label}</option>`).join("");
+  sel.innerHTML = S.modes.map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`).join("");
   sel.value = S.mode;
 }
 
 function renderProviderPicker() {
   const psel = $("#provider-select") as HTMLSelectElement;
   psel.innerHTML = S.providers.map((p) =>
-    `<option value="${p.id}">${escapeHtml(p.name)}${p.kind === "openai_compat" && !p.has_key ? " (no key)" : ""}</option>`
+    `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}${p.kind === "openai_compat" && !p.has_key ? " (no key)" : ""}</option>`
   ).join("");
   if (S.settings) psel.value = S.settings.active_provider_id;
   renderModelPicker();
@@ -862,20 +866,20 @@ async function renderSettings() {
       </div>
       <div class="settings-row">
         <input type="checkbox" id="ww-enabled" ${S.settings?.wake_word_enabled ? "checked" : ""} />
-        <label for="ww-enabled">Enable "Hey Spark" wake-word detection</label>
+        <label for="ww-enabled">Enable enrolled-voice trigger</label>
       </div>
       <div class="settings-row">
-        <label>Enrolled model</label>
+        <label>Enrolled template</label>
         <span id="ww-model" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
       </div>
       <div class="settings-row">
-        <button class="ghost" id="ww-enroll">Enroll "Hey Spark" (record 3-8 samples)…</button>
+        <button class="ghost" id="ww-enroll">Enroll phrase (5 × 2.5s)</button>
       </div>
       <div class="settings-row">
         <button class="ghost" id="ww-start">Start listener</button>
         <button class="ghost" id="ww-stop">Stop listener</button>
       </div>
-      <div style="font-size:11px;color:var(--muted)">Wake-word detection runs continuously when enabled. Say "Hey Spark" to start dictation; silence stops recording automatically. Requires enrolled model — click Enroll to record samples.</div>
+      <div style="font-size:11px;color:var(--muted)">Records a spectral template from five samples of the phrase you say. The listener starts a capture only when live audio matches that template — not on any speech. This is not a neural keyword model; a similar sound can still match. A hit is saved as a new Inbox idea. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
     </div>
     <div class="settings-section">
       <h3>Global shortcuts</h3>
@@ -1072,7 +1076,7 @@ async function renderSettings() {
     const btn = body.querySelector("#ww-enroll") as HTMLButtonElement;
     btn.disabled = true;
     try {
-      toast("Recording 5 samples of 'Hey Spark' (2.5s each)… say it now!");
+      toast("Recording 5 samples (2.5s each). Say the phrase once per sample.");
       const msg = await api.wakeWordEnrollRecord(5, "Hey Spark");
       toast(msg);
       S.settings = await api.getSettings();
@@ -1309,6 +1313,7 @@ function buildCaptureLayout() {
   // window owns CLI-triggered summarization; doing it here too would duplicate
   // summaries because Tauri broadcasts the event to every window.
   void onCaptured(async (d) => {
+    if (ta.value.trim() && ta.dataset.ideaId !== d.idea_id) return;
     const idea = await api.getIdea(d.idea_id);
     if (idea) {
       ta.value = idea.body;
@@ -1388,23 +1393,14 @@ async function initMain() {
     toast(`dictation shortcut: ${message}`, true);
   });
   void onWakeWordRecordingStarted(() => {
-    toast("wake word heard — recording…");
-    $("#status-dictation").textContent = "● wake-word recording";
+    toast("enrolled voice matched — capturing…");
+    $("#status-dictation").textContent = "● enrolled-voice capture";
   });
   void onWakeWordTranscribing(() => {
     $("#status-dictation").textContent = "transcribing on GPU…";
   });
-  void onWakeWordTranscribed((text) => {
+  void onWakeWordTranscribed(() => {
     $("#status-dictation").textContent = "";
-    if (text.trim() && S.current) {
-      const ta = $("#editor-body") as HTMLTextAreaElement;
-      const sep = ta.value && !ta.value.endsWith("\n") ? "\n" : "";
-      ta.value += sep + text;
-      scheduleSave();
-      toast(`wake-word dictated ${text.length} chars`);
-    } else if (!text.trim()) {
-      toast("wake word heard, but no speech detected");
-    }
   });
   void onWakeWordError((message) => {
     $("#status-dictation").textContent = "";

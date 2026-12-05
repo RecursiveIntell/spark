@@ -226,7 +226,10 @@ async fn configure_inner(app: AppHandle, manager: HotkeyManager) -> Result<Strin
         if reducer.owns_recording() {
             if let Some(state) = app.try_state::<crate::commands::AppState>() {
                 if let Ok(mut guard) = state.recording.lock() {
-                    if let Some(recording) = guard.take() { recording.discard(); }
+                    if let Some(recording) = guard.take() {
+                        state.wake_word.set_yield_mic(false);
+                        recording.discard();
+                    }
                 }
                 emit_error(&app, &recording_target, "shortcut listener stopped; recording discarded for safety");
             }

@@ -129,6 +129,12 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
     seed_defaults(conn)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < 1 {
+        // Schema v1 is the CREATE TABLE IF NOT EXISTS baseline. Later migrations
+        // bump this and run their ALTERs before any new column is read.
+        conn.pragma_update(None, "user_version", 1)?;
+    }
     Ok(())
 }
 
@@ -574,6 +580,13 @@ mod tests {
         assert_eq!(settings.active_provider_id, "ollama");
         assert_eq!(settings.active_model, "");
         assert!(db.get_provider("nim-test").unwrap().is_none());
+    }
+
+    #[test]
+    fn schema_user_version_is_set() {
+        let db = open_memory().unwrap();
+        let version: i64 = db.conn().pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        assert_eq!(version, 1);
     }
 
     #[test]

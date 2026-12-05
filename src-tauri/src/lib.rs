@@ -10,6 +10,7 @@ mod prompts;
 mod stt;
 mod theme;
 mod global_shortcuts;
+mod voice_template;
 mod wake_word;
 
 pub use capture::capture_ping;
@@ -27,13 +28,26 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, WindowEvent};
 
+pub fn apply_webkit_workaround() {
+    // Host-specific: WebKitGTK's GPU process SIGBUSes on this machine.
+    // Set SPARK_WEBKIT_COMPOSITING=1 to keep compositing on other GPUs.
+    if std::env::var("SPARK_WEBKIT_COMPOSITING").ok().as_deref() == Some("1") {
+        eprintln!("SPARK_WEBKIT_ENV_FIX: skipped (SPARK_WEBKIT_COMPOSITING=1)");
+        return;
+    }
+    unsafe {
+        let already = libc::getenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr());
+        if !already.is_null() && libc::strcmp(already, c"1".as_ptr()) == 0 {
+            return;
+        }
+        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 1);
+        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 1);
+    }
+    eprintln!("SPARK_WEBKIT_ENV_FIX: compositing disabled; set SPARK_WEBKIT_COMPOSITING=1 to keep the GPU process");
+}
+
 pub fn run() -> Result<(), String> {
-    // WebKitGTK's bundled WebKitWebProcess SIGBUSes on this host when the GPU
-    // process is enabled (system-wide, also affects non-Spark WebKit apps).
-    // Disable the GPU process so rendering happens in-process; Spark's UI is
-    // plain DOM/CSS and does not need GPU compositing.
-    // SAFETY: called before any threads are spawned, at the top of run().
-    unsafe { std::env::set_var("WEBKIT_DISABLE_COMPOSITING_MODE", "1") };
+    apply_webkit_workaround();
     let start_with_capture = std::env::args().any(|a| a == "--capture");
     let db_path = dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
@@ -59,7 +73,9 @@ pub fn run() -> Result<(), String> {
             }
             let text: String = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
             if !text.trim().is_empty() {
-                let _ = capture::send_capture(&text, true, false);
+                if let Err(err) = capture::send_capture(&text, true, false) {
+                    log::error!("forwarded capture was not saved: {err}");
+                }
             }
         }))
         .setup(move |app| {
@@ -123,6 +139,7 @@ pub fn run() -> Result<(), String> {
                     let app_handle = window.app_handle().clone();
                     if let Some(state) = app_handle.try_state::<AppState>() {
                         let _ = state.wake_word.stop();
+                        state.wake_word.set_yield_mic(false);
                         let rec = state.recording.lock().ok().and_then(|mut g| g.take());
                         if let Some(rec) = rec { drop(rec); }
                     }
@@ -190,8 +207,12 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let capture = MenuItem::with_id(app, "capture", "Quick capture", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &capture, &quit])?;
+    let Some(icon) = app.default_window_icon().cloned() else {
+        log::warn!("spark tray skipped: no default window icon");
+        return Ok(());
+    };
     let _tray = TrayIconBuilder::new()
-        .icon(app.default_window_icon().cloned().unwrap())
+        .icon(icon)
         .menu(&menu)
         .tooltip("Spark — idea capture")
         .on_menu_event(|app, event| match event.id.as_ref() {
@@ -217,6 +238,7 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                         return;
                     }
                     let rec = state.recording.lock().ok().and_then(|mut g| g.take());
+                    state.wake_word.set_yield_mic(false);
                     if let Some(rec) = rec {
                         drop(rec); // Recording::Drop kills pw-record + removes the WAV
                     }

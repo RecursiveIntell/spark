@@ -255,6 +255,16 @@ impl GlobalShortcuts {
                     }
                 }
             }
+            if reducer.owns_recording() {
+                if let Some(state) = app.try_state::<crate::commands::AppState>() {
+                    if let Ok(mut guard) = state.recording.lock() {
+                        if let Some(recording) = guard.take() {
+                            state.wake_word.set_yield_mic(false);
+                            recording.discard();
+                        }
+                    }
+                }
+            }
         });
 
         Ok(format!("Bound {}: {trigger} (active while Spark runs)", action.id()))

@@ -18,16 +18,19 @@ pub struct Recording {
     pub path: PathBuf,
     pub started: Instant,
     /// Set once the recording has been intentionally finalized (stop/cancel),
-    /// so Drop does not double-kill or delete an already-handled file.
+    /// so Drop does not signal the process a second time.
     finalized: bool,
+    /// Enrollment keeps the WAV. Every other path deletes plaintext audio.
+    keep_file: bool,
 }
 
 impl Recording {
-    /// Finalize the WAV header (SIGINT) but keep the file — used when recording
-    /// wake-word enrollment samples.
+    /// Finalize the WAV header (SIGINT) and keep the file. Drop must not
+    /// delete it — enrollment reads the path after this returns.
     pub fn stop_keep(mut self) -> PathBuf {
         self.kill_and_reap();
         self.finalized = true;
+        self.keep_file = true;
         self.path.clone()
     }
 
@@ -73,9 +76,9 @@ impl Drop for Recording {
             // App quit / dropped mid-recording: never leave the microphone hot.
             self.kill_and_reap();
         }
-        // Remove plaintext audio on every early-return path too (metadata or
-        // transcriber errors), not only after a successful transcription.
-        let _ = std::fs::remove_file(&self.path);
+        if !self.keep_file {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -116,7 +119,7 @@ pub fn start() -> Result<Recording, SttError> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
-    Ok(Recording { child, path, started: Instant::now(), finalized: false })
+    Ok(Recording { child, path, started: Instant::now(), finalized: false, keep_file: false })
 }
 
 /// Stop the recorder, finalize the WAV, and transcribe with voxtype.
@@ -152,30 +155,22 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
     if !rec.path.exists() {
         return Err(SttError::Io("recording file missing".into()));
     }
-    let meta = std::fs::metadata(&rec.path).map_err(|e| SttError::Io(e.to_string()))?;
-    // A 16kHz mono s16 WAV header is 44 bytes; anything barely larger is silence/empty.
-    if meta.len() < 2048 {
-        let _ = std::fs::remove_file(&rec.path);
-        return Ok((String::new(), duration));
+    let transcript = transcribe_file(&rec.path).await?;
+    Ok((transcript, duration))
+}
+
+/// Transcribe an existing WAV with the host voxtype binary and delete it
+/// whether transcription succeeds or the binary is missing.
+pub async fn transcribe_file(path: &std::path::Path) -> Result<String, SttError> {
+    if !path.exists() {
+        return Err(SttError::Io("recording file missing".into()));
     }
-
-    // The `voxtype` PATH symlink can point at an AVX2 build even while the
-    // configured daemon is `voxtype-vulkan`. For this user's explicit GGUF
-    // Vulkan config, call the matching Vulkan binary so it finds the Vulkan
-    // GGUF worker. Allow an explicit override for non-standard installations.
-    let config_path = dirs::config_dir().map(|p| p.join("voxtype/config.toml"));
-    let wants_vulkan = config_path
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|s| s.contains("gguf_backend = \"vulkan\""))
-        .unwrap_or(false);
-    let configured = std::env::var_os("SPARK_VOXTYPE_BIN").map(PathBuf::from);
-    let vulkan_bin = PathBuf::from("/usr/lib/voxtype/voxtype-vulkan");
-    let bin = configured
-        .or_else(|| if wants_vulkan && vulkan_bin.is_file() { Some(vulkan_bin) } else { None })
-        .unwrap_or_else(|| PathBuf::from("voxtype"));
-
-    let out = transcribe_and_cleanup(&bin, &rec.path).await?;
-
+    let meta = std::fs::metadata(path).map_err(|e| SttError::Io(e.to_string()))?;
+    if meta.len() < 2048 {
+        let _ = std::fs::remove_file(path);
+        return Ok(String::new());
+    }
+    let out = transcribe_and_cleanup(&voxtype_bin(), path).await?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(SttError::Transcribe(if stderr.is_empty() { "voxtype exited non-zero".into() } else { stderr }));
@@ -191,7 +186,24 @@ pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), St
         .join("\n")
         .trim()
         .to_string();
-    Ok((transcript, duration))
+    Ok(transcript)
+}
+
+fn voxtype_bin() -> PathBuf {
+    // The `voxtype` PATH symlink can point at an AVX2 build even while the
+    // configured daemon is `voxtype-vulkan`. For this user's explicit GGUF
+    // Vulkan config, call the matching Vulkan binary so it finds the Vulkan
+    // GGUF worker. Allow an explicit override for non-standard installations.
+    let config_path = dirs::config_dir().map(|p| p.join("voxtype/config.toml"));
+    let wants_vulkan = config_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.contains("gguf_backend = \"vulkan\""))
+        .unwrap_or(false);
+    let configured = std::env::var_os("SPARK_VOXTYPE_BIN").map(PathBuf::from);
+    let vulkan_bin = PathBuf::from("/usr/lib/voxtype/voxtype-vulkan");
+    configured
+        .or_else(|| if wants_vulkan && vulkan_bin.is_file() { Some(vulkan_bin) } else { None })
+        .unwrap_or_else(|| PathBuf::from("voxtype"))
 }
 
 /// Run voxtype and remove the plaintext audio on both success and spawn failure.
@@ -234,9 +246,31 @@ pub fn recorder_available() -> bool {
         .unwrap_or(false)
 }
 
+
+#[cfg(test)]
+pub fn recording_holding(path: PathBuf) -> Recording {
+    let child = Command::new("true").spawn().expect("spawn true");
+    Recording { child, path, started: Instant::now(), finalized: false, keep_file: false }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_keep_retains_wav_and_drop_deletes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep_path = dir.path().join("keep.wav");
+        std::fs::write(&keep_path, b"keep-me").unwrap();
+        let kept = recording_holding(keep_path.clone()).stop_keep();
+        assert_eq!(kept, keep_path);
+        assert!(keep_path.exists(), "stop_keep must not let Drop delete the sample");
+
+        let drop_path = dir.path().join("drop.wav");
+        std::fs::write(&drop_path, b"drop-me").unwrap();
+        drop(recording_holding(drop_path.clone()));
+        assert!(!drop_path.exists(), "Drop must delete audio that was not kept");
+    }
 
     #[tokio::test]
     async fn spawn_failure_still_removes_plaintext_wav() {

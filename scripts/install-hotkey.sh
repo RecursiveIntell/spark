@@ -5,7 +5,17 @@
 set -euo pipefail
 
 MARK="-- spark-quick-capture"
-SPARK_BIN="${SPARK_BIN:-$HOME/projects/spark/src-tauri/target/release/spark}"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ -n "${SPARK_BIN:-}" ]]; then
+  SPARK_BIN="$SPARK_BIN"
+elif [[ -x "$ROOT/src-tauri/target/release/spark" ]]; then
+  SPARK_BIN="$ROOT/src-tauri/target/release/spark"
+elif command -v spark >/dev/null 2>&1; then
+  SPARK_BIN="$(command -v spark)"
+else
+  echo "No Spark binary found. Build with ./run.sh --rebuild or set SPARK_BIN." >&2
+  exit 1
+fi
 HYPR_DIR="$HOME/.config/hypr"
 
 if [[ -f "$HYPR_DIR/bindings.lua" ]]; then
@@ -32,10 +42,19 @@ if grep -qF "$MARK" "$FILE"; then
 fi
 
 if [[ "$MODE" == "lua" ]]; then
-  # Omarchy Lua DSL: o.bind(keys, description, command)
-  LINE="o.bind(\"SUPER + I\", \"Spark quick capture\", \"$SPARK_BIN --capture\") $MARK"
+  # Omarchy Lua DSL: o.bind(keys, description, command). Quote the binary so
+  # spaces in $HOME do not break the binding.
+  QUOTED=$(printf '%s' "$SPARK_BIN" | sed "s/'/'\\\\''/g")
+  LINE="o.bind(\"SUPER + I\", \"Spark quick capture\", '$QUOTED --capture') $MARK"
 else
-  LINE="bind = SUPER, I, exec, $SPARK_BIN --capture $MARK"
+  # hyprland.conf exec is not a shell. sh -c applies the quotes; the marker
+  # stays a comment so it is not passed to Spark as capture text.
+  QUOTED=$(printf '%s' "$SPARK_BIN" | sed "s/'/'\\\\''/g")
+  LINE="bind = SUPER, I, exec, sh -c '$QUOTED --capture' # spark-quick-capture"
+fi
+
+if grep -Eq 'SUPER, I|SUPER \+ I|Super\+I' "$FILE"; then
+  echo "Warning: $FILE already mentions Super+I. Spark's in-app portal shortcut can also bind Super+I, so both may fire." >&2
 fi
 
 cp "$FILE" "$FILE.bak.spark"

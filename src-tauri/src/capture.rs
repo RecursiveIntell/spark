@@ -130,6 +130,7 @@ fn write_receipt(stream: &mut UnixStream, ok: bool, idea_id: Option<&str>, error
 }
 
 fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
     let msg = match read_capture_msg(&stream) {
         Ok(msg) => msg,
         Err(err) => {

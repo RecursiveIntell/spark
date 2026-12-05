@@ -10,7 +10,7 @@
 //! happens to be open.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,10 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 
 use crate::voice_template::{self, VoiceTemplate, TEMPLATE_RATE};
+
+/// pw-record owners. The cpal listener is not one of these; it yields instead.
+pub const MIC_DICTATION: u8 = 1;
+pub const MIC_ENROLL: u8 = 2;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct WakeWordConfig {
@@ -71,6 +75,8 @@ struct WakeWordManagerState {
     yield_mic: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
     enrolling: Arc<AtomicBool>,
+    /// 0 free, otherwise [`MIC_DICTATION`] or [`MIC_ENROLL`].
+    mic_user: Arc<AtomicU8>,
     live: Arc<Mutex<LiveAudio>>,
     model_path: Option<PathBuf>,
     template: Option<VoiceTemplate>,
@@ -201,6 +207,25 @@ impl WakeWordManager {
         }
     }
 
+    /// One pw-record owner at a time. Returns false if dictation or enrollment
+    /// already holds the microphone.
+    pub fn try_acquire_mic(&self, user: u8) -> bool {
+        if user == 0 {
+            return false;
+        }
+        let Ok(state) = self.0.lock() else { return false };
+        state.mic_user.compare_exchange(0, user, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn release_mic(&self, user: u8) {
+        if user == 0 {
+            return;
+        }
+        if let Ok(state) = self.0.lock() {
+            let _ = state.mic_user.compare_exchange(user, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+
     pub fn status(&self) -> WakeWordStatus {
         let guard = self.0.lock().ok();
         let (config, phase, path, has_model) = match guard {
@@ -239,45 +264,41 @@ impl WakeWordManager {
 
     /// Record `count` samples (2.5s each), build the template, then delete the
     /// raw WAVs. The mic is yielded first so this does not share the device
-    /// with the cpal listener.
+    /// with the cpal listener. Samples are removed even when a later sample
+    /// or the template write fails.
     pub async fn enroll_record(&self, count: usize, wake_word: &str) -> Result<(PathBuf, String), String> {
         if !(3..=8).contains(&count) {
             return Err("enrollment needs 3 to 8 samples".into());
         }
+        if !self.try_acquire_mic(MIC_ENROLL) {
+            return Err("microphone is in use".into());
+        }
+        let _hold = MicHold { manager: self.clone(), user: MIC_ENROLL };
         self.set_enrolling(true);
         self.set_yield_mic(true);
         tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut samples = Vec::with_capacity(count);
         let recorded = async {
-            let dir = dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("spark")
-                .join("wakeword-samples");
+            let dir = spark_data_dir().join("wakeword-samples");
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create sample dir: {e}"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             }
-            let mut samples = Vec::with_capacity(count);
             for _ in 0..count {
                 let rec = crate::stt::start().map_err(|e| format!("recorder: {e}"))?;
                 tokio::time::sleep(Duration::from_millis(2500)).await;
                 samples.push(rec.stop_keep());
             }
-            let safe_name = wake_word.to_lowercase().replace(' ', "_");
-            let model_path = dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("spark")
-                .join(format!("{safe_name}.rpw"));
-            let msg = Self::enroll_from_files(&model_path, wake_word, samples.clone());
-            for path in &samples {
-                let _ = std::fs::remove_file(path);
-            }
-            msg.map(|msg| (model_path, msg))
+            let model_path = spark_data_dir().join(template_file_name(wake_word));
+            require_inside_dir(&spark_data_dir(), &model_path)?;
+            Self::enroll_from_files(&model_path, wake_word, samples.clone()).map(|msg| (model_path, msg))
         }
         .await;
-        self.set_yield_mic(false);
-        self.set_enrolling(false);
+        for path in &samples {
+            let _ = std::fs::remove_file(path);
+        }
         recorded
     }
 
@@ -329,27 +350,91 @@ impl WakeWordManager {
     }
 
     pub fn stop(&self) -> Result<String, String> {
-        let mut state = self.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
-        if let Some(tx) = state.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(handle) = state.listener_handle.take() {
-            handle.abort();
-        }
-        state.audio_stop.store(true, Ordering::Relaxed);
-        state.yield_mic.store(false, Ordering::Relaxed);
-        state.capturing.store(false, Ordering::Relaxed);
-        if let Some(thread) = state.audio_thread.take() {
+        let thread = {
+            let mut state = self.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
+            if let Some(tx) = state.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = state.listener_handle.take() {
+                handle.abort();
+            }
+            state.audio_stop.store(true, Ordering::Relaxed);
+            state.yield_mic.store(false, Ordering::Relaxed);
+            state.capturing.store(false, Ordering::Relaxed);
+            state.state = WakeWordState::Idle;
+            state.audio_thread.take()
+        };
+        // Join outside the manager lock. The audio callback only locks `live`.
+        if let Some(thread) = thread {
             let _ = thread.join();
         }
-        if let Ok(mut live) = state.live.lock() {
-            live.samples.clear();
-            live.capturing = false;
-            live.energy = 0.0;
+        if let Ok(state) = self.0.lock() {
+            if let Ok(mut live) = state.live.lock() {
+                live.samples.clear();
+                live.capturing = false;
+                live.energy = 0.0;
+            }
         }
-        state.state = WakeWordState::Idle;
         Ok("Enrolled-voice listener stopped".into())
     }
+}
+
+struct MicHold {
+    manager: WakeWordManager,
+    user: u8,
+}
+
+impl Drop for MicHold {
+    fn drop(&mut self) {
+        self.manager.set_yield_mic(false);
+        self.manager.set_enrolling(false);
+        self.manager.release_mic(self.user);
+    }
+}
+
+pub(crate) fn spark_data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("spark")
+}
+
+/// Filename only. Slashes and `..` cannot escape [`spark_data_dir`].
+pub(crate) fn template_file_name(wake_word: &str) -> String {
+    let mut raw = String::new();
+    for c in wake_word.chars() {
+        if c.is_ascii_alphanumeric() {
+            raw.push(c.to_ascii_lowercase());
+        } else if !raw.ends_with('_') && !raw.is_empty() {
+            raw.push('_');
+        }
+    }
+    let trimmed = raw.trim_matches('_');
+    if trimmed.is_empty() { "phrase.rpw".into() } else { format!("{trimmed}.rpw") }
+}
+
+/// `path` must stay inside `root` after symlink and `..` resolution.
+/// Missing parents are allowed only when every remaining component is a
+/// normal filename and an existing ancestor is still inside `root`.
+pub(crate) fn require_inside_dir(root: &Path, path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("empty path".into());
+    }
+    std::fs::create_dir_all(root).map_err(|e| format!("spark data dir: {e}"))?;
+    let root = root.canonicalize().map_err(|e| format!("spark data dir: {e}"))?;
+    let candidate = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+    let mut cursor = candidate;
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            return Err("path escapes the Spark data directory".into());
+        };
+        if name == ".." || name == "." || name.to_string_lossy().contains('/') {
+            return Err("path escapes the Spark data directory".into());
+        }
+        cursor = cursor.parent().ok_or("path escapes the Spark data directory")?.to_path_buf();
+    }
+    let cursor = cursor.canonicalize().map_err(|e| e.to_string())?;
+    if !cursor.starts_with(&root) {
+        return Err("path escapes the Spark data directory".into());
+    }
+    Ok(())
 }
 
 fn audio_capture_thread(live: Arc<Mutex<LiveAudio>>, stop_flag: Arc<AtomicBool>, yield_mic: Arc<AtomicBool>) {
@@ -527,10 +612,18 @@ async fn run_listener(
         }
     }
     set_phase(&manager, WakeWordState::Idle);
-    if let Ok(mut state) = manager.0.lock() {
+    // A settings write can clear `enabled` and make this loop exit without
+    // `stop()`. Drop the cpal stream here or the microphone stays open.
+    let thread = {
+        let Ok(mut state) = manager.0.lock() else { return };
         state.listener_handle = None;
         state.shutdown_tx = None;
         state.capturing.store(false, Ordering::Relaxed);
+        state.audio_stop.store(true, Ordering::Relaxed);
+        state.audio_thread.take()
+    };
+    if let Some(thread) = thread {
+        let _ = tokio::task::spawn_blocking(move || thread.join()).await;
     }
 }
 
@@ -740,5 +833,38 @@ mod tests {
         let model = dir.path().join("hey.rpw");
         WakeWordManager::enroll_from_files(&model, "Hey Spark", paths).unwrap();
         assert!(voice_template::model_file_is_real(&model));
+    }
+
+    #[test]
+    fn phrase_filename_cannot_escape_the_data_dir() {
+        assert_eq!(template_file_name("Hey Spark"), "hey_spark.rpw");
+        assert_eq!(template_file_name("../etc/passwd"), "etc_passwd.rpw");
+        assert_eq!(template_file_name(".."), "phrase.rpw");
+        assert!(!template_file_name("a/b").contains('/'));
+    }
+
+    #[test]
+    fn model_path_must_stay_inside_its_root() {
+        let root = tempfile::tempdir().unwrap();
+        let inside = root.path().join("nested").join("hey_spark.rpw");
+        require_inside_dir(root.path(), &inside).unwrap();
+        let outside = root.path().join("..").join("outside.rpw");
+        assert!(require_inside_dir(root.path(), &outside).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc", root.path().join("link")).unwrap();
+            assert!(require_inside_dir(root.path(), &root.path().join("link").join("passwd")).is_err());
+        }
+    }
+
+    #[test]
+    fn dictation_and_enrollment_cannot_both_own_the_mic() {
+        let manager = WakeWordManager::default();
+        assert!(manager.try_acquire_mic(MIC_DICTATION));
+        assert!(!manager.try_acquire_mic(MIC_ENROLL));
+        manager.release_mic(MIC_ENROLL);
+        assert!(!manager.try_acquire_mic(MIC_ENROLL), "releasing the wrong owner must not free the mic");
+        manager.release_mic(MIC_DICTATION);
+        assert!(manager.try_acquire_mic(MIC_ENROLL));
     }
 }

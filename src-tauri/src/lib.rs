@@ -139,6 +139,8 @@ pub fn run() -> Result<(), String> {
                     let app_handle = window.app_handle().clone();
                     if let Some(state) = app_handle.try_state::<AppState>() {
                         let _ = state.wake_word.stop();
+                        state.wake_word.release_mic(crate::wake_word::MIC_DICTATION);
+                        state.wake_word.release_mic(crate::wake_word::MIC_ENROLL);
                         state.wake_word.set_yield_mic(false);
                         let rec = state.recording.lock().ok().and_then(|mut g| g.take());
                         if let Some(rec) = rec { drop(rec); }
@@ -238,6 +240,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                         return;
                     }
                     let rec = state.recording.lock().ok().and_then(|mut g| g.take());
+                    state.wake_word.release_mic(crate::wake_word::MIC_DICTATION);
+                    state.wake_word.release_mic(crate::wake_word::MIC_ENROLL);
                     state.wake_word.set_yield_mic(false);
                     if let Some(rec) = rec {
                         drop(rec); // Recording::Drop kills pw-record + removes the WAV

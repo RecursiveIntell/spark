@@ -227,6 +227,7 @@ async fn configure_inner(app: AppHandle, manager: HotkeyManager) -> Result<Strin
             if let Some(state) = app.try_state::<crate::commands::AppState>() {
                 if let Ok(mut guard) = state.recording.lock() {
                     if let Some(recording) = guard.take() {
+                        state.wake_word.release_mic(crate::wake_word::MIC_DICTATION);
                         state.wake_word.set_yield_mic(false);
                         recording.discard();
                     }

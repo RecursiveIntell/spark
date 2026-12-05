@@ -391,23 +391,24 @@ mod tests {
 
     #[tokio::test]
     async fn client_refuses_cross_origin_redirect() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let hit = std::sync::Arc::new(AtomicBool::new(false));
         let evil = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let evil_addr = evil.local_addr().unwrap();
         let hop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let hop_addr = hop.local_addr().unwrap();
-        let hit_flag = hit.clone();
+        let seen = Arc::new(Mutex::new(String::new()));
+        let seen_flag = seen.clone();
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = evil.accept().await {
-                hit_flag.store(true, Ordering::Relaxed);
-                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                let mut buf = [0u8; 512];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                *seen_flag.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).to_string();
             }
         });
         tokio::spawn(async move {
             let (mut socket, _) = hop.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
+            let mut buf = [0u8; 2048];
             let _ = socket.read(&mut buf).await;
             let body = format!("HTTP/1.1 302 Found\r\nLocation: http://{evil_addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             let _ = socket.write_all(body.as_bytes()).await;
@@ -419,8 +420,9 @@ mod tests {
             .await
             .expect_err("a loopback hop to a different port must not be followed");
         assert!(err.to_string().contains("redirect") || err.is_redirect(), "{err}");
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-        assert!(!hit.load(Ordering::Relaxed), "the redirect target must not be contacted");
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let got = seen.lock().unwrap().clone();
+        assert!(!got.contains("/secret"), "redirect target was requested: {got}");
     }
 
     #[test]

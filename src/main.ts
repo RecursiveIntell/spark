@@ -223,7 +223,7 @@ function renderIdeas() {
     const title = i.title || i.preview.slice(0, 40) || "Untitled";
     const tags = i.tags.slice(0, 3).map((t) => `<span class="tag-mini">${escapeHtml(t)}</span>`).join("");
     const sum = i.summary_count > 0 ? `<span class="sum-badge">✦${i.summary_count}</span>` : "";
-    return `<div class="idea-item ${S.current?.id === i.id ? "active" : ""}" data-idea="${i.id}">
+    return `<div class="idea-item ${S.current?.id === i.id ? "active" : ""}" data-idea="${escapeHtml(i.id)}">
       <div class="idea-title">${i.pinned ? '<span class="pin">📌</span>' : ""}${escapeHtml(title)}</div>
       <div class="idea-preview">${escapeHtml(i.preview)}</div>
       <div class="idea-meta">${tags}${sum}</div>
@@ -816,7 +816,7 @@ async function renderSettings() {
   const providers = await api.listProviders();
   S.providers = providers;
   const cards = providers.map((p) => `
-    <div class="provider-card" data-provider="${p.id}">
+    <div class="provider-card" data-provider="${escapeHtml(p.id)}">
       <div class="p-head">
         <span class="p-name">${escapeHtml(p.name)}</span>
         <span class="p-kind">${p.kind === "ollama" ? "local" : "openai-compatible"}</span>

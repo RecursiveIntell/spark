@@ -31,6 +31,7 @@ impl Recording {
         self.kill_and_reap();
         self.finalized = true;
         self.keep_file = true;
+        owner_only(&self.path);
         self.path.clone()
     }
 
@@ -119,7 +120,22 @@ pub fn start() -> Result<Recording, SttError> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
+    for _ in 0..20 {
+        if path.exists() {
+            owner_only(&path);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     Ok(Recording { child, path, started: Instant::now(), finalized: false, keep_file: false })
+}
+
+fn owner_only(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// Stop the recorder, finalize the WAV, and transcribe with voxtype.

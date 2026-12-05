@@ -136,6 +136,16 @@ pub fn list_providers(state: State<'_, AppState>) -> CmdResult<Vec<ProviderView>
 /// Provider URLs receive the API key as a Bearer token. Require https, or
 /// plain http only for loopback (local Ollama). Reject anything else so a
 /// mistyped/pasted URL cannot silently exfiltrate the key (F-12).
+fn sanitize_provider_id(id: &str) -> Result<String, String> {
+    let token = (1..=64).contains(&id.len())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if id == "ollama" || token {
+        Ok(id.to_string())
+    } else {
+        Err("provider id must be a short token".into())
+    }
+}
+
 fn validate_base_url(url: &str) -> CmdResult<()> {
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| "invalid base URL".to_string())?;
     let host = parsed.host_str().unwrap_or("");
@@ -161,7 +171,10 @@ pub struct ProviderInput {
 #[tauri::command]
 pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdResult<ProviderView> {
     validate_base_url(&input.base_url)?;
-    let id = input.id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let id = match input.id.filter(|s| !s.is_empty()) {
+        Some(id) => sanitize_provider_id(&id)?,
+        None => uuid::Uuid::new_v4().to_string(),
+    };
     let p = Provider {
         id: id.clone(),
         kind: input.kind,
@@ -189,6 +202,12 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
+    if key == "wake_word_model_path" && !value.is_empty() {
+        crate::wake_word::require_inside_dir(
+            &crate::wake_word::spark_data_dir(),
+            std::path::Path::new(&value),
+        )?;
+    }
     state.db.set_setting(&key, &value).map_err(e)?;
     // Keep the in-memory wake-word manager in sync with the persisted truth.
     if key == "wake_word_enabled" {
@@ -362,6 +381,8 @@ mod tests {
         assert!(validate_base_url("http://127.0.0.1:11434").is_ok());
         assert!(validate_base_url("http://localhost:11434").is_ok());
         assert!(validate_base_url("http://evil.example.com/v1").is_err());
+        assert!(validate_base_url("http://127.0.0.1.evil.example/v1").is_err());
+        assert!(validate_base_url("http://134744072").is_err()); // 8.8.8.8
         assert!(validate_base_url("ftp://x/y").is_err());
         assert!(validate_base_url("not a url").is_err());
     }
@@ -375,6 +396,15 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(input.run_id.as_deref(), Some("run-1"));
+    }
+
+    #[test]
+    fn provider_id_rejects_path_characters() {
+        assert!(sanitize_provider_id("ollama").is_ok());
+        assert!(sanitize_provider_id("nim-test_1").is_ok());
+        assert!(sanitize_provider_id("../etc/passwd").is_err());
+        assert!(sanitize_provider_id("a b").is_err());
+        assert!(sanitize_provider_id("").is_err());
     }
 }
 
@@ -500,34 +530,45 @@ pub fn start_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
     if state.wake_word.is_capturing() {
         return Err("wake-word capture is in progress — wait until it finishes".into());
     }
-    if state.wake_word.is_enrolling() {
-        return Err("wake-word enrollment is using the microphone".into());
+    if state.wake_word.is_enrolling() || !state.wake_word.try_acquire_mic(crate::wake_word::MIC_DICTATION) {
+        return Err("microphone is in use".into());
     }
+    drop(guard);
+    // Drop releases the mic if we return before the recording is stored.
+    let mut hold = DictationHold { state, armed: true };
     // Drop the cpal listener before pw-record so the two clients do not share
     // the device. The audio thread notices the flag within ~50ms; wait long
     // enough for it to release the stream.
     state.wake_word.set_yield_mic(true);
-    drop(guard);
     std::thread::sleep(std::time::Duration::from_millis(200));
     let mut guard = match state.recording.lock() {
         Ok(guard) => guard,
-        Err(err) => {
-            state.wake_word.set_yield_mic(false);
-            return Err(e(err));
-        }
+        Err(err) => return Err(e(err)),
     };
-    if guard.is_some() {
-        return Err("already recording".into());
+    if guard.is_some() || state.wake_word.is_capturing() || state.wake_word.is_enrolling() {
+        return Err("microphone is in use".into());
     }
     let rec = match crate::stt::start() {
         Ok(rec) => rec,
-        Err(err) => {
-            state.wake_word.set_yield_mic(false);
-            return Err(err.to_string());
-        }
+        Err(err) => return Err(err.to_string()),
     };
     *guard = Some(rec);
+    hold.armed = false;
     Ok(serde_json::json!({"recording": true}))
+}
+
+struct DictationHold<'a> {
+    state: &'a AppState,
+    armed: bool,
+}
+
+impl Drop for DictationHold<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.wake_word.release_mic(crate::wake_word::MIC_DICTATION);
+            self.state.wake_word.set_yield_mic(false);
+        }
+    }
 }
 
 struct TranscribingGuard<'a>(&'a std::sync::atomic::AtomicBool);
@@ -549,6 +590,7 @@ pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Val
         state.dictation_transcribing.store(true, std::sync::atomic::Ordering::Release);
         rec
     };
+    state.wake_word.release_mic(crate::wake_word::MIC_DICTATION);
     state.wake_word.set_yield_mic(false);
     let _transcribing = TranscribingGuard(&state.dictation_transcribing);
     match crate::stt::stop_and_transcribe(rec).await {
@@ -561,6 +603,7 @@ pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Val
 pub fn cancel_dictation(state: State<'_, AppState>) -> CmdResult<()> {
     let rec = state.recording.lock().map_err(e)?.take();
     if let Some(rec) = rec {
+        state.wake_word.release_mic(crate::wake_word::MIC_DICTATION);
         state.wake_word.set_yield_mic(false);
         rec.discard();
     }
@@ -666,11 +709,14 @@ pub fn wake_word_enroll(
     wake_word: String,
     sample_paths: Vec<String>,
 ) -> CmdResult<String> {
-    crate::wake_word::WakeWordManager::enroll_from_files(
-        &std::path::PathBuf::from(model_path),
-        &wake_word,
-        sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
-    )
+    let model = std::path::PathBuf::from(model_path);
+    let samples: Vec<std::path::PathBuf> = sample_paths.into_iter().map(std::path::PathBuf::from).collect();
+    let root = crate::wake_word::spark_data_dir();
+    crate::wake_word::require_inside_dir(&root, &model)?;
+    for sample in &samples {
+        crate::wake_word::require_inside_dir(&root, sample)?;
+    }
+    crate::wake_word::WakeWordManager::enroll_from_files(&model, &wake_word, samples)
 }
 
 /// Record `count` samples of the wake phrase and write the model file.

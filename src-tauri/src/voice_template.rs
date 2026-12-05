@@ -142,7 +142,13 @@ pub fn write_wav_mono_16k(path: &std::path::Path, samples: &[f32]) -> Result<(),
         let clipped = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
         writer.write_sample(clipped).map_err(|e| format!("write wav: {e}"))?;
     }
-    writer.finalize().map_err(|e| format!("finalize wav: {e}"))
+    writer.finalize().map_err(|e| format!("finalize wav: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 pub fn resample_linear(input: &[f32], from: u32, to: u32) -> Vec<f32> {

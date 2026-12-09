@@ -76,8 +76,8 @@ export const api = {
   getIdea: (id: string) => invoke<Idea | null>("get_idea", { id }),
   createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string }) =>
     invoke<Idea>("create_idea", { input }),
-  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean }) =>
-    invoke<void>("update_idea", { input }),
+  updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string }) =>
+    invoke<string>("update_idea", { input }),
   deleteIdea: (id: string) => invoke<void>("delete_idea", { id }),
   search: (query: string, limit = 30) => invoke<SearchResult[]>("search", { query, limit }),
   countIdeas: () => invoke<number>("count_ideas"),

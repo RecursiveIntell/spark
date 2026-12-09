@@ -180,6 +180,156 @@ pub fn ollama_body(req: &ChatRequest) -> Value {
     })
 }
 
+/// Network chunks are not UTF-8 frames. Hold an incomplete codepoint until the
+/// next chunk instead of inserting U+FFFD at every split.
+struct ByteBuf {
+    text: String,
+    pending: Vec<u8>,
+}
+
+impl ByteBuf {
+    fn new() -> Self {
+        Self { text: String::new(), pending: Vec::new() }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        self.pending.extend_from_slice(chunk);
+        loop {
+            if self.pending.is_empty() {
+                return;
+            }
+            match std::str::from_utf8(&self.pending) {
+                Ok(text) => {
+                    self.text.push_str(text);
+                    self.pending.clear();
+                    return;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        let text = std::str::from_utf8(&self.pending[..valid]).expect("valid_up_to is utf-8");
+                        self.text.push_str(text);
+                        self.pending.drain(..valid);
+                    }
+                    match err.error_len() {
+                        None => return,
+                        Some(len) => {
+                            self.text.push('\u{FFFD}');
+                            let drop_n = len.max(1).min(self.pending.len().max(1));
+                            if drop_n > self.pending.len() {
+                                self.pending.clear();
+                                return;
+                            }
+                            self.pending.drain(..drop_n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn drain_lines(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        while let Some(pos) = self.text.find('\n') {
+            let line: String = self.text.drain(..=pos).collect();
+            let line = line.trim();
+            if !line.is_empty() {
+                lines.push(line.to_string());
+            }
+        }
+        lines
+    }
+
+    /// Bytes left after the stream ends, including a final record with no newline.
+    fn finish_line(&mut self) -> Option<String> {
+        if !self.pending.is_empty() {
+            self.text.push('\u{FFFD}');
+            self.pending.clear();
+        }
+        let rest = std::mem::take(&mut self.text);
+        let rest = rest.trim();
+        if rest.is_empty() { None } else { Some(rest.to_string()) }
+    }
+}
+
+struct OllamaAcc {
+    content: String,
+    tokens_in: Option<i64>,
+    tokens_out: Option<i64>,
+    saw_done: bool,
+}
+
+fn apply_ollama_value(acc: &mut OllamaAcc, v: &Value, on_token: &mut impl FnMut(&str)) -> Result<(), LlmError> {
+    if let Some(delta) = v.pointer("/message/content").and_then(|c| c.as_str()) {
+        if !delta.is_empty() {
+            acc.content.push_str(delta);
+            on_token(delta);
+        }
+    }
+    if ollama_done(v) {
+        acc.saw_done = true;
+        acc.tokens_in = v.get("prompt_eval_count").and_then(|x| x.as_i64());
+        acc.tokens_out = v.get("eval_count").and_then(|x| x.as_i64());
+    }
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        return Err(LlmError::Parse(err.to_string()));
+    }
+    Ok(())
+}
+
+fn apply_ollama_line(acc: &mut OllamaAcc, line: &str, on_token: &mut impl FnMut(&str)) -> Result<(), LlmError> {
+    let v: Value = serde_json::from_str(line).map_err(|e| LlmError::Parse(e.to_string()))?;
+    apply_ollama_value(acc, &v, on_token)
+}
+
+/// A trailing fragment that is not a full JSON value is an incomplete frame,
+/// not a hard provider error. A complete object is applied, including `error`.
+fn apply_trailing_ollama(acc: &mut OllamaAcc, line: &str, on_token: &mut impl FnMut(&str)) -> Result<(), LlmError> {
+    match serde_json::from_str::<Value>(line) {
+        Ok(v) => apply_ollama_value(acc, &v, on_token),
+        Err(_) => Ok(()),
+    }
+}
+
+struct OpenAiAcc {
+    content: String,
+    tokens_in: Option<i64>,
+    tokens_out: Option<i64>,
+    saw_terminal: bool,
+    hit_length_limit: bool,
+}
+
+fn apply_openai_line(acc: &mut OpenAiAcc, line: &str, on_token: &mut impl FnMut(&str)) -> Result<(), LlmError> {
+    let Some(data) = line.trim().strip_prefix("data:") else { return Ok(()) };
+    let data = data.trim();
+    if data == "[DONE]" {
+        acc.saw_terminal = true;
+        return Ok(());
+    }
+    let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+    if let Some(delta) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
+        if !delta.is_empty() {
+            acc.content.push_str(delta);
+            on_token(delta);
+        }
+    }
+    if let Some(reason) = openai_finish_reason(&v) {
+        if reason == "length" {
+            acc.hit_length_limit = true;
+        } else {
+            acc.saw_terminal = true;
+        }
+    }
+    if let Some(usage) = v.get("usage") {
+        acc.tokens_in = usage.get("prompt_tokens").and_then(|x| x.as_i64());
+        acc.tokens_out = usage.get("completion_tokens").and_then(|x| x.as_i64());
+    }
+    if let Some(err) = v.pointer("/error/message").and_then(|e| e.as_str()) {
+        return Err(LlmError::Parse(err.to_string()));
+    }
+    Ok(())
+}
+
 /// Stream an Ollama chat. `on_token` is called for each content delta.
 /// `cancel` is polled between chunks; when it returns true we stop early.
 pub async fn ollama_chat(
@@ -198,39 +348,24 @@ pub async fn ollama_chat(
         return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
     }
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    let mut content = String::new();
-    let mut tokens_in = None;
-    let mut tokens_out = None;
-    let mut saw_done = false;
+    let mut raw = ByteBuf::new();
+    let mut acc = OllamaAcc { content: String::new(), tokens_in: None, tokens_out: None, saw_done: false };
     while let Some(chunk) = next_chunk(&mut stream, &cancel).await? {
         let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        // NDJSON: process complete lines.
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let v: Value = serde_json::from_str(line).map_err(|e| LlmError::Parse(e.to_string()))?;
-            if let Some(delta) = v.pointer("/message/content").and_then(|c| c.as_str()) {
-                if !delta.is_empty() {
-                    content.push_str(delta);
-                    on_token(delta);
-                }
-            }
-            if ollama_done(&v) {
-                saw_done = true;
-                tokens_in = v.get("prompt_eval_count").and_then(|x| x.as_i64());
-                tokens_out = v.get("eval_count").and_then(|x| x.as_i64());
-            }
-            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
-                return Err(LlmError::Parse(err.to_string()));
-            }
+        raw.push(&bytes);
+        for line in raw.drain_lines() {
+            apply_ollama_line(&mut acc, &line, &mut on_token)?;
         }
     }
-    Ok(ChatOutcome { content, tokens_in, tokens_out, truncated: !saw_done })
+    if let Some(line) = raw.finish_line() {
+        apply_trailing_ollama(&mut acc, &line, &mut on_token)?;
+    }
+    Ok(ChatOutcome {
+        content: acc.content,
+        tokens_in: acc.tokens_in,
+        tokens_out: acc.tokens_out,
+        truncated: !acc.saw_done,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -293,51 +428,32 @@ pub async fn openai_chat(
         return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
     }
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
-    let mut content = String::new();
-    let mut tokens_in = None;
-    let mut tokens_out = None;
-    let mut saw_terminal = false;
-    let mut hit_length_limit = false;
+    let mut raw = ByteBuf::new();
+    let mut acc = OpenAiAcc {
+        content: String::new(),
+        tokens_in: None,
+        tokens_out: None,
+        saw_terminal: false,
+        hit_length_limit: false,
+    };
     while let Some(chunk) = next_chunk(&mut stream, &cancel).await? {
         let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
-            if data == "[DONE]" {
-                saw_terminal = true;
-                continue;
-            }
-            let v: Value = match serde_json::from_str(data) {
-                Ok(v) => v,
-                Err(_) => continue, // ignore keep-alive / partial noise
-            };
-            if let Some(delta) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
-                if !delta.is_empty() {
-                    content.push_str(delta);
-                    on_token(delta);
-                }
-            }
-            if let Some(reason) = openai_finish_reason(&v) {
-                if reason == "length" {
-                    hit_length_limit = true;
-                } else {
-                    saw_terminal = true;
-                }
-            }
-            if let Some(usage) = v.get("usage") {
-                tokens_in = usage.get("prompt_tokens").and_then(|x| x.as_i64());
-                tokens_out = usage.get("completion_tokens").and_then(|x| x.as_i64());
-            }
-            if let Some(err) = v.pointer("/error/message").and_then(|e| e.as_str()) {
-                return Err(LlmError::Parse(err.to_string()));
-            }
+        raw.push(&bytes);
+        for line in raw.drain_lines() {
+            apply_openai_line(&mut acc, &line, &mut on_token)?;
         }
     }
-    Ok(ChatOutcome { content, tokens_in, tokens_out, truncated: openai_is_truncated(saw_terminal, hit_length_limit) })
+    if let Some(line) = raw.finish_line() {
+        // Same rule as a mid-stream line: ignore a partial SSE frame, surface
+        // a complete provider error object.
+        apply_openai_line(&mut acc, &line, &mut on_token)?;
+    }
+    Ok(ChatOutcome {
+        content: acc.content,
+        tokens_in: acc.tokens_in,
+        tokens_out: acc.tokens_out,
+        truncated: openai_is_truncated(acc.saw_terminal, acc.hit_length_limit),
+    })
 }
 
 /// Dispatch to the right adapter based on provider kind.
@@ -491,6 +607,70 @@ mod tests {
     fn base_url_trailing_slash_trimmed() {
         assert_eq!(trim_base("http://x:11434/"), "http://x:11434");
         assert_eq!(trim_base("http://x:11434"), "http://x:11434");
+    }
+
+    #[test]
+    fn split_utf8_codepoint_is_not_replaced() {
+        let mut buf = ByteBuf::new();
+        let encoded = "你".as_bytes();
+        assert_eq!(encoded.len(), 3);
+        buf.push(&encoded[..1]);
+        assert!(buf.text.is_empty(), "an incomplete codepoint must stay buffered, got {:?}", buf.text);
+        assert!(!buf.text.contains('\u{FFFD}'));
+        buf.push(&encoded[1..]);
+        buf.push(b"\n");
+        let lines = buf.drain_lines();
+        assert_eq!(lines, vec!["你".to_string()]);
+    }
+
+    #[test]
+    fn final_record_without_newline_is_retained() {
+        let mut buf = ByteBuf::new();
+        buf.push(br#"{"message":{"content":"tail"},"done":true}"#);
+        assert!(buf.drain_lines().is_empty());
+        assert_eq!(
+            buf.finish_line().as_deref(),
+            Some(r#"{"message":{"content":"tail"},"done":true}"#)
+        );
+    }
+
+    async fn serve_exact(body: &'static [u8]) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await.unwrap();
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn ollama_keeps_final_object_when_the_stream_has_no_newline() {
+        let body = r#"{"message":{"content":"你"},"done":true,"prompt_eval_count":3,"eval_count":1}"#;
+        let addr = serve_exact(body.as_bytes()).await;
+        let out = ollama_chat(&format!("http://{addr}"), &req(), |_| {}, || false).await.unwrap();
+        assert_eq!(out.content, "你");
+        assert!(!out.truncated, "done:true on the final object is a complete generation");
+        assert_eq!(out.tokens_in, Some(3));
+        assert_eq!(out.tokens_out, Some(1));
+    }
+
+    #[tokio::test]
+    async fn openai_keeps_final_sse_event_when_the_stream_has_no_newline() {
+        let body = r#"data: {"choices":[{"delta":{"content":"你"},"finish_reason":"stop"}]}"#;
+        let addr = serve_exact(body.as_bytes()).await;
+        let out = openai_chat(&format!("http://{addr}/v1"), None, &req(), |_| {}, || false).await.unwrap();
+        assert_eq!(out.content, "你");
+        assert!(!out.truncated);
     }
 
     #[tokio::test]

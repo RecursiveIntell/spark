@@ -34,6 +34,17 @@ impl Recording {
         self.path.clone()
     }
 
+    #[cfg(test)]
+    pub fn from_child_for_test(child: Child) -> Self {
+        Self {
+            child,
+            path: std::env::temp_dir().join("spark-dictation-test-unused.wav"),
+            started: Instant::now(),
+            finalized: false,
+            keep_file: false,
+        }
+    }
+
     /// Explicitly discard an active recording (used by the Cancel button).
     pub fn discard(mut self) {
         self.kill_and_reap();

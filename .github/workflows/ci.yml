@@ -31,7 +31,10 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Shell syntax
-        run: bash -n run.sh scripts/install-hotkey.sh scripts/spark-cli
+        run: |
+          for script in run.sh scripts/install-hotkey.sh scripts/spark-cli; do
+            bash -n "$script" || exit 1
+          done
       - name: Rust tests and clippy
         working-directory: src-tauri
         run: |

@@ -1257,6 +1257,12 @@ function buildCaptureLayout() {
   let capSaving = false;
   async function saveCapture(andSummarize: boolean) {
     if (capSaving) return;
+    // The transcript is still coming; saving now would drop it or bind it to
+    // an emptied box.
+    if (capRecording || ($("#cap-mic") as HTMLButtonElement).disabled) {
+      toast("Stop dictation before saving.", true);
+      return;
+    }
     const text = ta.value.trim();
     if (!text) { hideEmptyCapture(); return; }
     capSaving = true;

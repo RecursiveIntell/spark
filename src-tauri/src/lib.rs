@@ -97,7 +97,19 @@ pub fn run() -> Result<(), String> {
                 state.wake_word.set_config(cfg);
                 state.wake_word.set_model_path(model);
             }
+            let resume_wake_word = state.wake_word.config().enabled;
+            let wake_manager = state.wake_word.clone();
             app.manage(state);
+            // The setting says "enabled", so listen again after a restart.
+            // start() refuses without an enrolled template; that is logged.
+            if resume_wake_word {
+                let app_for = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = crate::wake_word::WakeWordManager::start(app_for, wake_manager).await {
+                        eprintln!("spark: wake word not resumed: {err}");
+                    }
+                });
+            }
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());
             build_tray(&handle)?;

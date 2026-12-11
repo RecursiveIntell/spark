@@ -538,6 +538,10 @@ async fn run_listener(
             _ = ticker.tick() => {
                 let config = manager.config();
                 if !config.enabled {
+                    // Disabled from settings without stop(): close the
+                    // cpal stream too, or the mic stays open and a later
+                    // start() runs a second capture thread.
+                    stop_audio_thread(&manager).await;
                     break;
                 }
                 let Some(snapshot) = listener_snapshot(&manager) else { continue };
@@ -624,6 +628,22 @@ fn listener_snapshot(manager: &WakeWordManager) -> Option<Snapshot> {
         yielded,
         error: audio.last_error.clone(),
     })
+}
+
+async fn stop_audio_thread(manager: &WakeWordManager) {
+    let thread = match manager.0.lock() {
+        Ok(mut state) => {
+            state.audio_stop.store(true, Ordering::Relaxed);
+            state.audio_thread.take()
+        }
+        Err(_) => None,
+    };
+    if let Some(thread) = thread {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _ = thread.join();
+        })
+        .await;
+    }
 }
 
 fn manual_dictation_active(app: &AppHandle) -> bool {

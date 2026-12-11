@@ -43,14 +43,16 @@ build_release() {
   echo "spark: building frontend..."
   npm run build
   echo "spark: building release binary..."
-  ( cd src-tauri && RUSTUP_TOOLCHAIN=stable "$CARGO" build --release )
+  # Without tauri/custom-protocol, Tauri builds in dev mode: dist/ is not embedded
+  # and the window loads http://localhost:5173, which is blank without Vite.
+  ( cd src-tauri && RUSTUP_TOOLCHAIN=stable "$CARGO" build --release --features tauri/custom-protocol )
 }
 
 # True when the release binary is missing or older than any build input.
 needs_build() {
   [[ -x "$BIN" ]] || return 0
   local newer
-  newer=$(find index.html package.json package-lock.json vite.config.ts tsconfig.json \
+  newer=$(find run.sh index.html package.json package-lock.json vite.config.ts tsconfig.json \
     src src-tauri/src src-tauri/capabilities src-tauri/icons \
     src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/build.rs src-tauri/tauri.conf.json \
     -type f -newer "$BIN" -print -quit 2>/dev/null || true)

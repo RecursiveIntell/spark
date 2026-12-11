@@ -390,11 +390,6 @@ impl WakeWordManager {
         Ok("Listening for a match to your enrolled samples. This is not a neural keyword model; similar sounds can still match. A hit is saved as a new Inbox idea.".into())
     }
 
-    #[cfg(test)]
-    fn is_yielding_mic(&self) -> bool {
-        self.0.lock().map(|state| state.yield_mic.load(Ordering::Relaxed)).unwrap_or(false)
-    }
-
     pub fn stop(&self) -> Result<String, String> {
         let mut state = self.0.lock().map_err(|_| "wake-word manager lock poisoned")?;
         if let Some(tx) = state.shutdown_tx.take() {

@@ -529,6 +529,9 @@ where
         state.wake_word.set_yield_mic(true);
         return Err("already recording".into());
     }
+    // A failed caller may have cleared the flag while we waited for the lock;
+    // assert it again before pw-record opens the device.
+    state.wake_word.set_yield_mic(true);
     let rec = match start_recorder() {
         Ok(rec) => rec,
         Err(err) => {

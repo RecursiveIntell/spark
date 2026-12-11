@@ -1,6 +1,13 @@
 // Typed wrapper over the Tauri command surface + streaming events.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+
+// The backend sends dictation-hotkey events to one window with emit_to. A
+// plain listen() hears every target, so both windows would act on them.
+function thisWindow() {
+  return { target: getCurrentWebviewWindow().label };
+}
 
 export interface Cluster {
   id: string; name: string; color: string; description: string;
@@ -152,16 +159,16 @@ export function onDictationCloseBlocked(fn: () => void): Promise<UnlistenFn> {
 }
 export interface DictationHotkeyResult { text: string; duration_secs: number; }
 export function onDictationHotkeyStarted(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://dictation-hotkey-started", () => fn());
+  return listen("spark://dictation-hotkey-started", () => fn(), thisWindow());
 }
 export function onDictationHotkeyTranscribing(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://dictation-hotkey-transcribing", () => fn());
+  return listen("spark://dictation-hotkey-transcribing", () => fn(), thisWindow());
 }
 export function onDictationHotkeyStopped(fn: (result: DictationHotkeyResult) => void): Promise<UnlistenFn> {
-  return listen<DictationHotkeyResult>("spark://dictation-hotkey-stopped", (e) => fn(e.payload));
+  return listen<DictationHotkeyResult>("spark://dictation-hotkey-stopped", (e) => fn(e.payload), thisWindow());
 }
 export function onDictationHotkeyError(fn: (message: string) => void): Promise<UnlistenFn> {
-  return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload));
+  return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload), thisWindow());
 }
 export function onWakeWordRecordingStarted(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://wake-word-recording-started", () => fn());

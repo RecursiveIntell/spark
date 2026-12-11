@@ -15,11 +15,55 @@ fn now() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// Produce a valid RFC3339 timestamp strictly newer than the version being
+/// replaced, even when the clock repeats or moves backwards. A malformed
+/// legacy timestamp is replaced with a valid wall-clock timestamp.
+fn next_idea_stamp(previous: &str, wall_clock: time::OffsetDateTime) -> rusqlite::Result<String> {
+    use time::format_description::well_known::Rfc3339;
+    let next = match time::OffsetDateTime::parse(previous, &Rfc3339) {
+        Ok(old) if old >= wall_clock => old
+            .checked_add(time::Duration::nanoseconds(1))
+            .ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other("idea timestamp overflow"),
+            )))?,
+        _ => wall_clock,
+    };
+    next.to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
+}
+
 fn tags_to_json(tags: &[String]) -> String {
     serde_json::to_string(tags).unwrap_or_else(|_| "[]".into())
 }
 fn tags_from_json(s: &str) -> Vec<String> {
     serde_json::from_str(s).unwrap_or_default()
+}
+
+/// Why an idea update did not land. Callers must not treat these as success.
+#[derive(Debug)]
+pub enum IdeaWriteError {
+    /// No row with this id.
+    Missing,
+    /// The row exists, but `updated_at` is no longer the version the caller edited.
+    Conflict,
+    Sqlite(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for IdeaWriteError {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Sqlite(err)
+    }
+}
+
+pub struct IdeaUpdate<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub tags: &'a [String],
+    pub cluster_id: Option<&'a str>,
+    pub pinned: bool,
+    pub expected_updated_at: &'a str,
 }
 
 pub fn open(path: &Path) -> rusqlite::Result<Db> {
@@ -266,18 +310,24 @@ impl Db {
         ).optional()
     }
 
-    pub fn update_idea(&self, id: &str, title: &str, body: &str, tags: &[String], cluster_id: Option<&str>, pinned: bool) -> rusqlite::Result<()> {
+    /// Compare-and-swap on `updated_at`. Returns the new timestamp.
+    /// A caller holding a stale timestamp cannot overwrite a newer write.
+    pub fn update_idea(&self, update: IdeaUpdate<'_>) -> Result<String, IdeaWriteError> {
         let conn = self.conn();
+        let stamp = next_idea_stamp(update.expected_updated_at, time::OffsetDateTime::now_utc())?;
         let changed = conn.execute(
-            "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7",
-            params![title, body, tags_to_json(tags), cluster_id, pinned as i64, now(), id],
+            "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7 AND updated_at=?8",
+            params![update.title, update.body, tags_to_json(update.tags), update.cluster_id, update.pinned as i64, stamp, update.id, update.expected_updated_at],
         )?;
-        if changed == 0 {
-            // The row is gone (deleted elsewhere). Surface it instead of
-            // silently reporting success — the UI must recover, not lie "saved".
-            return Err(rusqlite::Error::QueryReturnedNoRows);
+        if changed == 1 {
+            return Ok(stamp);
         }
-        Ok(())
+        let exists: bool = conn.query_row("SELECT 1 FROM idea WHERE id=?1", params![update.id], |_| Ok(true)).optional()?.unwrap_or(false);
+        if exists {
+            Err(IdeaWriteError::Conflict)
+        } else {
+            Err(IdeaWriteError::Missing)
+        }
     }
 
     pub fn delete_idea(&self, id: &str) -> rusqlite::Result<()> {
@@ -488,7 +538,7 @@ mod tests {
         let got = db.get_idea(&idea.id).unwrap().unwrap();
         assert_eq!(got.title, "LSTM on S3");
         assert_eq!(got.tags.len(), 2);
-        db.update_idea(&idea.id, "LSTM on S3 v2", "updated body", &["esp32".into()], Some(&c.id), true).unwrap();
+        db.update_idea(IdeaUpdate { id: &idea.id, title: "LSTM on S3 v2", body: "updated body", tags: &["esp32".into()], cluster_id: Some(&c.id), pinned: true, expected_updated_at: &idea.updated_at }).unwrap();
         let got2 = db.get_idea(&idea.id).unwrap().unwrap();
         assert!(got2.pinned);
         assert_eq!(got2.title, "LSTM on S3 v2");
@@ -621,8 +671,38 @@ mod tests {
         let db = open_memory().unwrap();
         let idea = db.create_idea(Some("inbox"), "t", "b", &[], "app").unwrap();
         db.delete_idea(&idea.id).unwrap();
-        let res = db.update_idea(&idea.id, "t2", "b2", &[], Some("inbox"), false);
-        assert!(matches!(res, Err(rusqlite::Error::QueryReturnedNoRows)));
+        let res = db.update_idea(IdeaUpdate { id: &idea.id, title: "t2", body: "b2", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &idea.updated_at });
+        assert!(matches!(res, Err(IdeaWriteError::Missing)));
+    }
+
+    #[test]
+    fn idea_stamp_never_reuses_a_version_under_repeated_or_reversed_clock() {
+        use time::format_description::well_known::Rfc3339;
+        let clock = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        let initial = clock.format(&Rfc3339).unwrap();
+        let first = next_idea_stamp(&initial, clock).unwrap();
+        let second = next_idea_stamp(&first, clock).unwrap();
+        let third = next_idea_stamp(&second, clock - time::Duration::seconds(1)).unwrap();
+        let times = [initial, first, second, third]
+            .map(|stamp| time::OffsetDateTime::parse(&stamp, &Rfc3339).unwrap());
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(next_idea_stamp("legacy-invalid", clock).unwrap(), clock.format(&Rfc3339).unwrap());
+    }
+
+    #[test]
+    fn stale_update_does_not_overwrite_a_newer_write() {
+        let db = open_memory().unwrap();
+        let idea = db.create_idea(Some("inbox"), "t", "original", &[], "cli").unwrap();
+        let seen = idea.updated_at.clone();
+        let stamp = db.update_idea(IdeaUpdate { id: &idea.id, title: "t", body: "from the capture window", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &seen }).unwrap();
+        let stale = db.update_idea(IdeaUpdate { id: &idea.id, title: "t", body: "stale main editor", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &seen });
+        assert!(matches!(stale, Err(IdeaWriteError::Conflict)));
+        let got = db.get_idea(&idea.id).unwrap().unwrap();
+        assert_eq!(got.body, "from the capture window");
+        assert_eq!(got.updated_at, stamp);
+        let again = db.update_idea(IdeaUpdate { id: &idea.id, title: "t", body: "capture, revised", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &stamp }).unwrap();
+        assert_ne!(again, stamp);
+        assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body, "capture, revised");
     }
 
     #[test]

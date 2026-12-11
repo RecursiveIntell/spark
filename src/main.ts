@@ -3,6 +3,7 @@ import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onD
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
+import { isIdeaConflict, saveConflictAction, type IdeaWrite } from "./save-conflict";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // ---------------------------------------------------------------------------
@@ -30,7 +31,7 @@ const S = {
   saveTimer: 0 as unknown as ReturnType<typeof setTimeout>,
   dirty: false,
   editGen: 0,
-  saveInFlight: null as Promise<void> | null,
+  saveInFlight: null as Promise<string> | null,
   ideaCount: 0,
 };
 
@@ -473,6 +474,74 @@ async function suggestCurrentKind() {
   }
 }
 
+async function keepBothIdeaVersions(
+  snapshot: IdeaWrite & { id: string },
+  gen: number,
+): Promise<string | undefined> {
+  try {
+    const stored = await api.getIdea(snapshot.id);
+    if (!stored) {
+      S.dirty = true;
+      setSaveState("dirty");
+      toast("save failed: idea changed elsewhere, then disappeared", true);
+      return undefined;
+    }
+    if (saveConflictAction(snapshot, stored) === "adopt-stored") {
+      if (S.current?.id === snapshot.id) S.current.updated_at = stored.updated_at;
+      if (S.editGen === gen && S.current?.id === snapshot.id) {
+        S.dirty = false;
+        setSaveState("saved");
+      } else {
+        S.dirty = true;
+        setSaveState("dirty");
+      }
+      return undefined;
+    }
+    const forked = await api.createIdea({
+      cluster_id: snapshot.cluster_id,
+      title: snapshot.title,
+      body: snapshot.body,
+      tags: [...snapshot.tags],
+      source: "app",
+    });
+    let current = forked;
+    if (snapshot.pinned) {
+      try {
+        const updatedAt = await api.updateIdea({
+          id: forked.id,
+          title: snapshot.title,
+          body: snapshot.body,
+          tags: [...snapshot.tags],
+          cluster_id: snapshot.cluster_id,
+          pinned: true,
+          expected_updated_at: forked.updated_at,
+        });
+        current = { ...forked, pinned: true, updated_at: updatedAt };
+      } catch {
+        // The text is already stored on the new idea. Pin can be set later.
+      }
+    }
+    if (S.current?.id === snapshot.id) {
+      S.current = current;
+      if (S.editGen === gen) {
+        S.dirty = false;
+        setSaveState("saved");
+      } else {
+        S.dirty = true;
+        setSaveState("dirty");
+      }
+    }
+    toast("Saved your copy as a separate idea. The other version was left in place.");
+    await loadIdeas();
+    return S.current?.id === current.id ? current.id : undefined;
+  } catch (err) {
+    S.dirty = true;
+    setSaveState("dirty");
+    toast(`save failed: ${String(err)}`, true);
+    return undefined;
+  }
+}
+
 async function flushSave(): Promise<void> {
   // Serialize writes. A caller that needs a stable state (switch/delete/export)
   // waits for the current write, then drains any newer dirty generation.
@@ -498,6 +567,7 @@ async function flushSave(): Promise<void> {
     tags: [...idea.tags],
     cluster_id: idea.cluster_id,
     pinned: idea.pinned,
+    expected_updated_at: idea.updated_at,
   };
   idea.title = snapshot.title;
   idea.body = snapshot.body;
@@ -506,7 +576,8 @@ async function flushSave(): Promise<void> {
   S.saveInFlight = write;
   let recoveredId: string | undefined;
   try {
-    await write;
+    const updatedAt = await write;
+    if (S.current?.id === snapshot.id) S.current.updated_at = updatedAt;
     const idx = S.ideas.findIndex((i) => i.id === snapshot.id);
     if (idx >= 0) {
       S.ideas[idx].title = snapshot.title;
@@ -523,7 +594,9 @@ async function flushSave(): Promise<void> {
     }
   } catch (err) {
     const msg = String(err);
-    if (msg.includes("idea not found")) {
+    if (isIdeaConflict(err)) {
+      recoveredId = await keepBothIdeaVersions(snapshot, gen);
+    } else if (msg.includes("idea not found")) {
       const recovered = await recoverMissingIdea(idea);
       if (recovered && S.current?.id === recovered.id) recoveredId = recovered.id;
     } else {
@@ -1177,6 +1250,7 @@ function buildCaptureLayout() {
   // next capture pointed at an older idea.
   function hideEmptyCapture() {
     delete ta.dataset.ideaId;
+    delete ta.dataset.ideaUpdatedAt;
     void api.hideCapture();
   }
 
@@ -1188,11 +1262,29 @@ function buildCaptureLayout() {
     capSaving = true;
     try {
       let id = ta.dataset.ideaId;
-      if (id) {
+      const expectedUpdatedAt = ta.dataset.ideaUpdatedAt;
+      if (id && expectedUpdatedAt) {
         const existing = await api.getIdea(id);
-        if (existing) {
-          await api.updateIdea({ id, title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned });
-        } else { id = undefined; }
+        if (!existing) {
+          id = undefined;
+        } else {
+          const local = { title: existing.title, body: text, tags: existing.tags, cluster_id: existing.cluster_id, pinned: existing.pinned };
+          try {
+            await api.updateIdea({ id, ...local, expected_updated_at: expectedUpdatedAt });
+          } catch (err) {
+            if (!isIdeaConflict(err)) throw err;
+            const stored = await api.getIdea(id);
+            if (stored && saveConflictAction(local, stored) === "adopt-stored") {
+              // The other window already stored this text.
+            } else {
+              const forked = await api.createIdea({ cluster_id: existing.cluster_id ?? "inbox", title: existing.title, body: text, tags: existing.tags, source: "hotkey" });
+              id = forked.id;
+            }
+          }
+        }
+      } else if (id) {
+        // Bound without a version. Do not overwrite whatever is stored now.
+        id = undefined;
       }
       if (!id) {
         const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey" });
@@ -1212,9 +1304,10 @@ function buildCaptureLayout() {
       }
       ta.value = "";
       delete ta.dataset.ideaId;
+      delete ta.dataset.ideaUpdatedAt;
       void api.hideCapture();
     } catch (err) {
-      toast(`save failed: ${err}`, true);
+      toast(`save failed: ${String(err)}`, true);
     } finally {
       capSaving = false;
     }
@@ -1334,6 +1427,7 @@ function buildCaptureLayout() {
     })) return;
     ta.value = idea.body;
     ta.dataset.ideaId = idea.id;
+    ta.dataset.ideaUpdatedAt = idea.updated_at;
     ta.focus();
   });
 }

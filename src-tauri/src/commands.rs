@@ -92,14 +92,24 @@ pub struct UpdateIdea {
     pub tags: Vec<String>,
     pub cluster_id: Option<String>,
     pub pinned: bool,
+    /// `updated_at` the editor loaded. The write lands only if the row still has it.
+    pub expected_updated_at: String,
 }
 #[tauri::command]
-pub fn update_idea(state: State<'_, AppState>, input: UpdateIdea) -> CmdResult<()> {
-    state.db.update_idea(&input.id, &input.title, &input.body, &input.tags, input.cluster_id.as_deref(), input.pinned)
-        .map_err(|err| match err {
-            rusqlite::Error::QueryReturnedNoRows => "idea not found — it may have been deleted".to_string(),
-            other => other.to_string(),
-        })
+pub fn update_idea(state: State<'_, AppState>, input: UpdateIdea) -> CmdResult<String> {
+    state.db.update_idea(crate::db::IdeaUpdate {
+        id: &input.id,
+        title: &input.title,
+        body: &input.body,
+        tags: &input.tags,
+        cluster_id: input.cluster_id.as_deref(),
+        pinned: input.pinned,
+        expected_updated_at: &input.expected_updated_at,
+    }).map_err(|err| match err {
+        crate::db::IdeaWriteError::Missing => "idea not found — it may have been deleted".to_string(),
+        crate::db::IdeaWriteError::Conflict => "idea changed elsewhere".to_string(),
+        crate::db::IdeaWriteError::Sqlite(other) => other.to_string(),
+    })
 }
 #[tauri::command]
 pub fn delete_idea(state: State<'_, AppState>, id: String) -> CmdResult<()> {

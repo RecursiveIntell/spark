@@ -19,7 +19,7 @@ elif [[ "${1:-}" != "--remove" ]]; then
   echo "No Spark binary found. Build with ./run.sh --rebuild or set SPARK_BIN." >&2
   exit 1
 fi
-HYPR_DIR="$HOME/.config/hypr"
+HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
 
 if [[ -f "$HYPR_DIR/bindings.lua" ]]; then
   MODE=lua; FILE="$HYPR_DIR/bindings.lua"
@@ -38,6 +38,15 @@ if [[ "${1:-}" == "--remove" ]]; then
     echo "No Spark bind present."
   fi
   exit 0
+fi
+
+# Older installers wrote hyprland.conf binds ending in " -- spark-quick-capture".
+# hyprland.conf has no "--" comments, so Spark received the marker as capture
+# text. Drop those lines and write a current bind below.
+if [[ "$MODE" == "conf" ]] && grep -Eq -- '^bind = .* -- spark-quick-capture$' "$FILE"; then
+  cp "$FILE" "$FILE.bak.spark-old-bind"
+  sed -E -i '/^bind = .* -- spark-quick-capture$/d' "$FILE"
+  echo "Removed an outdated Spark bind from $FILE (backup: $FILE.bak.spark-old-bind)."
 fi
 
 if grep -Eq -- "$MARK_RE" "$FILE"; then

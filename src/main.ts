@@ -1173,9 +1173,19 @@ function buildCaptureLayout() {
   const ta = $("#capture-text") as HTMLTextAreaElement;
   ta.focus();
 
+  // An empty box is not bound to any note: closing it must not leave the
+  // next capture pointed at an older idea.
+  function hideEmptyCapture() {
+    delete ta.dataset.ideaId;
+    void api.hideCapture();
+  }
+
+  let capSaving = false;
   async function saveCapture(andSummarize: boolean) {
+    if (capSaving) return;
     const text = ta.value.trim();
-    if (!text) { void api.hideCapture(); return; }
+    if (!text) { hideEmptyCapture(); return; }
+    capSaving = true;
     try {
       let id = ta.dataset.ideaId;
       if (id) {
@@ -1205,6 +1215,8 @@ function buildCaptureLayout() {
       void api.hideCapture();
     } catch (err) {
       toast(`save failed: ${err}`, true);
+    } finally {
+      capSaving = false;
     }
   }
 
@@ -1294,12 +1306,13 @@ function buildCaptureLayout() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (ev.repeat) return;
       const action = captureEscapeAction(ta.value, capRecording);
       if (action === "block-recording") {
         toast("Stop dictation before closing quick capture.", true);
         return;
       }
-      if (action === "hide") void api.hideCapture();
+      if (action === "hide") hideEmptyCapture();
       else void saveCapture(false);
     }
     if (ev.ctrlKey && ev.key === "Enter") { ev.preventDefault(); void saveCapture(true); }

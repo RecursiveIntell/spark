@@ -34,6 +34,17 @@ impl Recording {
         self.path.clone()
     }
 
+    #[cfg(test)]
+    pub fn from_child_for_test(child: Child) -> Self {
+        Self {
+            child,
+            path: std::env::temp_dir().join("spark-dictation-test-unused.wav"),
+            started: Instant::now(),
+            finalized: false,
+            keep_file: false,
+        }
+    }
+
     /// Explicitly discard an active recording (used by the Cancel button).
     pub fn discard(mut self) {
         self.kill_and_reap();
@@ -42,18 +53,10 @@ impl Recording {
     }
 
     fn kill_and_reap(&mut self) {
-        // Do not signal a PID that has already exited (and might theoretically
-        // have been reused).
+        let signaled = interrupt_if_running(&mut self.child);
         if matches!(self.child.try_wait(), Ok(Some(_))) {
             return;
         }
-        let pid = self.child.id();
-        let signaled = Command::new("kill")
-            .arg("-INT")
-            .arg(pid.to_string())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
         let mut exited = false;
         if signaled {
             for _ in 0..10 {
@@ -68,6 +71,21 @@ impl Recording {
             let _ = self.child.wait();
         }
     }
+}
+
+/// SIGINT a recorder that is still running. A child that has already exited
+/// must not be signaled: its PID can belong to another process by then.
+fn interrupt_if_running(child: &mut Child) -> bool {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return false;
+    }
+    let pid = child.id();
+    Command::new("kill")
+        .arg("-INT")
+        .arg(pid.to_string())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 impl Drop for Recording {
@@ -127,8 +145,8 @@ pub fn start() -> Result<Recording, SttError> {
 pub async fn stop_and_transcribe(mut rec: Recording) -> Result<(String, f64), SttError> {
     let duration = rec.started.elapsed().as_secs_f64();
     // SIGINT lets pw-record finalize the WAV header cleanly (SIGKILL would corrupt it).
-    let pid = rec.child.id();
-    let _ = Command::new("kill").arg("-INT").arg(pid.to_string()).status();
+    // Skip the signal when the child has already exited so a reused PID is not hit.
+    let _ = interrupt_if_running(&mut rec.child);
     // Reap without blocking the async executor indefinitely. If SIGINT does
     // not stop the recorder, force-kill after 3s; Drop still removes the WAV.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -256,6 +274,20 @@ pub fn recording_holding(path: PathBuf) -> Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupt_skips_a_child_that_has_already_exited() {
+        let mut child = std::process::Command::new("true").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let _ = child.wait();
+        assert!(!interrupt_if_running(&mut child), "a reaped recorder must not be signaled");
+    }
+
+    #[test]
+    fn interrupt_signals_a_live_child() {
+        let mut child = std::process::Command::new("sleep").arg("30").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        assert!(interrupt_if_running(&mut child));
+        let _ = child.wait();
+    }
 
     #[test]
     fn stop_keep_retains_wav_and_drop_deletes_it() {

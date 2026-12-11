@@ -187,6 +187,11 @@ impl WakeWordManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_yielding_mic(&self) -> bool {
+        self.0.lock().map(|state| state.yield_mic.load(Ordering::Relaxed)).unwrap_or(false)
+    }
+
     pub fn is_capturing(&self) -> bool {
         self.0.lock().map(|s| s.capturing.load(Ordering::Relaxed)).unwrap_or(false)
     }

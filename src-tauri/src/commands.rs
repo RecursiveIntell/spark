@@ -490,11 +490,19 @@ pub fn start_dictation(state: State<'_, AppState>) -> CmdResult<serde_json::Valu
 }
 
 pub fn start_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
+    start_dictation_with(state, || crate::stt::start().map_err(|err| err.to_string()))
+}
+
+fn start_dictation_with<F>(state: &AppState, start_recorder: F) -> CmdResult<serde_json::Value>
+where
+    F: FnOnce() -> Result<crate::stt::Recording, String>,
+{
     let guard = state.recording.lock().map_err(e)?;
     if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
         return Err("dictation transcription is still finishing".into());
     }
     if guard.is_some() {
+        state.wake_word.set_yield_mic(true);
         return Err("already recording".into());
     }
     if state.wake_word.is_capturing() {
@@ -517,16 +525,24 @@ pub fn start_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
         }
     };
     if guard.is_some() {
+        // The other caller owns the recording and still needs the device.
+        state.wake_word.set_yield_mic(true);
         return Err("already recording".into());
     }
-    let rec = match crate::stt::start() {
+    // A failed caller may have cleared the flag while we waited for the lock;
+    // assert it again before pw-record opens the device.
+    state.wake_word.set_yield_mic(true);
+    let rec = match start_recorder() {
         Ok(rec) => rec,
         Err(err) => {
             state.wake_word.set_yield_mic(false);
-            return Err(err.to_string());
+            return Err(err);
         }
     };
     *guard = Some(rec);
+    // A failed attempt clears the flag before it releases this lock. Re-assert
+    // it after the recording is stored so that clear cannot outlive the slot.
+    state.wake_word.set_yield_mic(true);
     Ok(serde_json::json!({"recording": true}))
 }
 
@@ -698,5 +714,60 @@ mod export_tests {
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "second");
+    }
+}
+
+#[cfg(test)]
+mod dictation_yield_tests {
+    use super::{start_dictation_with, AppState};
+    use std::collections::HashMap;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    fn state() -> AppState {
+        AppState {
+            db: crate::db::open_memory().unwrap(),
+            cancels: Mutex::new(HashMap::new()),
+            recording: Mutex::new(None),
+            dictation_transcribing: AtomicBool::new(false),
+            hotkeys: Default::default(),
+            global_shortcuts: Default::default(),
+            wake_word: Default::default(),
+        }
+    }
+
+    fn parked_recording() -> crate::stt::Recording {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        crate::stt::Recording::from_child_for_test(child)
+    }
+
+    #[test]
+    fn a_failed_start_releases_the_mic_and_the_next_success_yields_it_again() {
+        let state = state();
+        let err = start_dictation_with(&state, || Err("recorder down".into())).unwrap_err();
+        assert!(err.contains("recorder down"), "{err}");
+        assert!(!state.wake_word.is_yielding_mic());
+        start_dictation_with(&state, || Ok(parked_recording())).unwrap();
+        assert!(
+            state.wake_word.is_yielding_mic(),
+            "a stored recording must keep the wake-word listener off the device"
+        );
+    }
+
+    #[test]
+    fn a_second_start_restores_the_yield_held_for_the_existing_recording() {
+        let state = state();
+        start_dictation_with(&state, || Ok(parked_recording())).unwrap();
+        state.wake_word.set_yield_mic(false);
+        let err = start_dictation_with(&state, || Ok(parked_recording())).unwrap_err();
+        assert!(err.contains("already recording"), "{err}");
+        assert!(state.wake_word.is_yielding_mic());
     }
 }

@@ -35,11 +35,14 @@ jobs:
           name: Frontend tests
           command: npm test
       - run:
-          name: Typecheck
-          command: npx tsc --noEmit
+          name: Frontend production build and typecheck
+          command: npm run build
       - run:
           name: Shell syntax
-          command: bash -n run.sh scripts/install-hotkey.sh scripts/spark-cli
+          command: |
+            for script in run.sh scripts/install-hotkey.sh scripts/spark-cli; do
+              bash -n "$script" || exit 1
+            done
       - restore_cache:
           keys:
             - cargo-v1-{{ arch }}-{{ checksum "src-tauri/Cargo.lock" }}

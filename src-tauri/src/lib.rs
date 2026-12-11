@@ -40,8 +40,10 @@ pub fn apply_webkit_workaround() {
         if !already.is_null() && libc::strcmp(already, c"1".as_ptr()) == 0 {
             return;
         }
-        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 1);
-        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 1);
+        // overwrite=0: a value the user set on purpose (for example
+        // WEBKIT_DISABLE_DMABUF_RENDERER=0) wins over this default.
+        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 0);
+        libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 0);
     }
     eprintln!("SPARK_WEBKIT_ENV_FIX: compositing disabled; set SPARK_WEBKIT_COMPOSITING=1 to keep the GPU process");
 }

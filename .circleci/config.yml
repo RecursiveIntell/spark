@@ -6,7 +6,7 @@ version: 2.1
 jobs:
   linux:
     docker:
-      - image: cimg/rust:1.100.1-node
+      - image: cimg/rust:1.100.1-node@sha256:4c40f1ef98351227b9026e960124adbe3d4a59f44d057b353f65f78231ce5d98
     resource_class: medium
     steps:
       - checkout

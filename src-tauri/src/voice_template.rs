@@ -22,11 +22,8 @@ pub struct VoiceTemplate {
 impl VoiceTemplate {
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create model dir: {e}"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create model dir: {e}"))?;
             }
         }
         let body = serde_json::to_string(self).map_err(|e| format!("encode template: {e}"))?;
@@ -332,6 +329,26 @@ mod tests {
         legacy_bytes.extend(vec![0u8; 40_000]);
         std::fs::write(&legacy, legacy_bytes).unwrap();
         assert!(!model_file_is_real(&legacy));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_chmod_the_parent_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let samples = vec![
+            write_phrase(dir.path(), "a.wav", 170.0),
+            write_phrase(dir.path(), "b.wav", 175.0),
+            write_phrase(dir.path(), "c.wav", 168.0),
+        ];
+        let template = enroll_from_wavs("Hey Spark", &samples).unwrap();
+        let model = dir.path().join("hey_spark.rpw");
+        template.save(&model).unwrap();
+        let parent_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&model).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o755, "saving a template must not tighten the parent directory");
+        assert_eq!(file_mode, 0o600);
     }
 
     #[test]

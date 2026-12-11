@@ -1,6 +1,7 @@
 // Spark — main application. Vanilla TS, no framework.
 import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
+import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { isIdeaConflict, saveConflictAction, type IdeaWrite } from "./save-conflict";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -1245,26 +1246,23 @@ function buildCaptureLayout() {
   const ta = $("#capture-text") as HTMLTextAreaElement;
   ta.focus();
 
+  // An empty box is not bound to any note: closing it must not leave the
+  // next capture pointed at an older idea.
+  function hideEmptyCapture() {
+    delete ta.dataset.ideaId;
+    delete ta.dataset.ideaUpdatedAt;
+    void api.hideCapture();
+  }
 
-  // If opened via CLI with pending text, load the newest inbox idea.
-  void (async () => {
-    const ideas = await api.listIdeas("inbox", 1);
-    if (ideas.length > 0) {
-      const idea = await api.getIdea(ideas[0].id);
-      if (idea && idea.source === "cli" && !idea.title) {
-        ta.value = idea.body;
-        ta.dataset.ideaId = idea.id;
-        ta.dataset.ideaUpdatedAt = idea.updated_at;
-      }
-    }
-  })();
-
+  let capSaving = false;
   async function saveCapture(andSummarize: boolean) {
+    if (capSaving) return;
     const text = ta.value.trim();
-    if (!text) { void api.hideCapture(); return; }
-    let id = ta.dataset.ideaId;
-    const expectedUpdatedAt = ta.dataset.ideaUpdatedAt;
+    if (!text) { hideEmptyCapture(); return; }
+    capSaving = true;
     try {
+      let id = ta.dataset.ideaId;
+      const expectedUpdatedAt = ta.dataset.ideaUpdatedAt;
       if (id && expectedUpdatedAt) {
         const existing = await api.getIdea(id);
         if (!existing) {
@@ -1292,26 +1290,27 @@ function buildCaptureLayout() {
         const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey" });
         id = idea.id;
       }
+      if (andSummarize) {
+        const settings = await api.getSettings();
+        // Fire-and-forget: the backend streams to ALL windows; the main window
+        // follows the run. Do not await here — that would block the capture UI
+        // for the entire generation and hide the window only at the end.
+        void api.summarize({
+          idea_id: id,
+          mode: settings.summarize_mode_default || "distill",
+          run_id: crypto.randomUUID(),
+        }).catch((err) => toast(`saved, but summarize failed: ${err}`, true));
+        await api.focusMain();
+      }
+      ta.value = "";
+      delete ta.dataset.ideaId;
+      delete ta.dataset.ideaUpdatedAt;
+      void api.hideCapture();
     } catch (err) {
       toast(`save failed: ${String(err)}`, true);
-      return;
+    } finally {
+      capSaving = false;
     }
-    if (andSummarize) {
-      const settings = await api.getSettings();
-      // Fire-and-forget: the backend streams to ALL windows; the main window
-      // follows the run. Do not await here — that would block the capture UI
-      // for the entire generation and hide the window only at the end.
-      void api.summarize({
-        idea_id: id,
-        mode: settings.summarize_mode_default || "distill",
-        run_id: crypto.randomUUID(),
-      }).catch((err) => toast(`saved, but summarize failed: ${err}`, true));
-      await api.focusMain();
-    }
-    ta.value = "";
-    delete ta.dataset.ideaId;
-    delete ta.dataset.ideaUpdatedAt;
-    void api.hideCapture();
   }
 
   $("#cap-save").addEventListener("click", () => void saveCapture(false));
@@ -1400,8 +1399,14 @@ function buildCaptureLayout() {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (capRecording) { toast("Stop dictation before closing quick capture.", true); return; }
-      void api.hideCapture();
+      if (ev.repeat) return;
+      const action = captureEscapeAction(ta.value, capRecording);
+      if (action === "block-recording") {
+        toast("Stop dictation before closing quick capture.", true);
+        return;
+      }
+      if (action === "hide") hideEmptyCapture();
+      else void saveCapture(false);
     }
     if (ev.ctrlKey && ev.key === "Enter") { ev.preventDefault(); void saveCapture(true); }
     if (ev.ctrlKey && ev.key.toLowerCase() === "s") { ev.preventDefault(); void saveCapture(false); }
@@ -1411,14 +1416,19 @@ function buildCaptureLayout() {
   // window owns CLI-triggered summarization; doing it here too would duplicate
   // summaries because Tauri broadcasts the event to every window.
   void onCaptured(async (d) => {
-    if (ta.value.trim() && ta.dataset.ideaId !== d.idea_id) return;
     const idea = await api.getIdea(d.idea_id);
-    if (idea) {
-      ta.value = idea.body;
-      ta.dataset.ideaId = idea.id;
-      ta.dataset.ideaUpdatedAt = idea.updated_at;
-      ta.focus();
-    }
+    if (!idea) return;
+    if (!shouldAdoptCaptureIdea({
+      source: "event",
+      currentText: ta.value,
+      boundIdeaId: ta.dataset.ideaId,
+      incomingIdeaId: d.idea_id,
+      storedBody: idea.body,
+    })) return;
+    ta.value = idea.body;
+    ta.dataset.ideaId = idea.id;
+    ta.dataset.ideaUpdatedAt = idea.updated_at;
+    ta.focus();
   });
 }
 

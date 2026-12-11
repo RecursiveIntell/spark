@@ -682,8 +682,11 @@ pub fn wake_word_enroll(
     wake_word: String,
     sample_paths: Vec<String>,
 ) -> CmdResult<String> {
+    let root = crate::wake_word::WakeWordManager::spark_data_dir();
+    std::fs::create_dir_all(&root).map_err(|err| format!("cannot create spark data dir: {err}"))?;
+    let path = crate::wake_word::WakeWordManager::template_file_in(&root, std::path::Path::new(&model_path))?;
     crate::wake_word::WakeWordManager::enroll_from_files(
-        &std::path::PathBuf::from(model_path),
+        &path,
         &wake_word,
         sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
     )

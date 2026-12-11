@@ -159,6 +159,41 @@ impl VadDecision {
     }
 }
 
+struct EnrollmentSession {
+    manager: WakeWordManager,
+    samples: Mutex<Vec<PathBuf>>,
+}
+
+impl EnrollmentSession {
+    fn arm(manager: WakeWordManager) -> Self {
+        manager.set_enrolling(true);
+        manager.set_yield_mic(true);
+        Self { manager, samples: Mutex::new(Vec::new()) }
+    }
+
+    fn track(&self, path: PathBuf) {
+        if let Ok(mut samples) = self.samples.lock() {
+            samples.push(path);
+        }
+    }
+
+    fn samples(&self) -> Vec<PathBuf> {
+        self.samples.lock().map(|guard| guard.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for EnrollmentSession {
+    fn drop(&mut self) {
+        if let Ok(samples) = self.samples.lock() {
+            for path in samples.iter() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.manager.set_yield_mic(false);
+        self.manager.set_enrolling(false);
+    }
+}
+
 impl WakeWordManager {
     pub fn config(&self) -> WakeWordConfig {
         self.0.lock().map(|s| s.config.clone()).unwrap_or_default()
@@ -231,6 +266,39 @@ impl WakeWordManager {
         }
     }
 
+    pub fn spark_data_dir() -> PathBuf {
+        dirs::data_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("spark")
+    }
+
+    /// File name only, always under `root`. A caller-supplied directory or `..`
+    /// is not a place a template may be written.
+    pub fn template_file_in(root: &Path, requested: &Path) -> Result<PathBuf, String> {
+        if requested.components().any(|component| matches!(component, std::path::Component::ParentDir)) {
+            return Err("model path cannot contain '..'".into());
+        }
+        let name = requested.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if name.is_empty() || name == ".rpw" || !name.ends_with(".rpw") || name.contains('/') || name.contains('\\') {
+            return Err("model file must be a single .rpw name".into());
+        }
+        Ok(root.join(name))
+    }
+
+    pub fn phrase_stem(phrase: &str) -> Result<String, String> {
+        let trimmed = phrase.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > 64 {
+            return Err("phrase must be 1 to 64 characters".into());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") || trimmed.contains('\0') {
+            return Err("phrase must not contain a path".into());
+        }
+        let stem: String = trimmed.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '_' }).collect();
+        let stem = stem.trim_matches('_').to_string();
+        if stem.is_empty() {
+            return Err("phrase must include a letter or digit".into());
+        }
+        Ok(stem)
+    }
+
     pub fn enroll_from_files(model_path: &Path, wake_word: &str, sample_paths: Vec<PathBuf>) -> Result<String, String> {
         let template = voice_template::enroll_from_wavs(wake_word, &sample_paths)?;
         template.save(model_path)?;
@@ -249,40 +317,29 @@ impl WakeWordManager {
         if !(3..=8).contains(&count) {
             return Err("enrollment needs 3 to 8 samples".into());
         }
-        self.set_enrolling(true);
-        self.set_yield_mic(true);
+        let stem = Self::phrase_stem(wake_word)?;
+        let session = EnrollmentSession::arm(self.clone());
         tokio::time::sleep(Duration::from_millis(200)).await;
         let recorded = async {
-            let dir = dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("spark")
-                .join("wakeword-samples");
+            let dir = Self::spark_data_dir().join("wakeword-samples");
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create sample dir: {e}"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
             }
-            let mut samples = Vec::with_capacity(count);
             for _ in 0..count {
                 let rec = crate::stt::start().map_err(|e| format!("recorder: {e}"))?;
                 tokio::time::sleep(Duration::from_millis(2500)).await;
-                samples.push(rec.stop_keep());
+                session.track(rec.stop_keep());
             }
-            let safe_name = wake_word.to_lowercase().replace(' ', "_");
-            let model_path = dirs::data_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("spark")
-                .join(format!("{safe_name}.rpw"));
-            let msg = Self::enroll_from_files(&model_path, wake_word, samples.clone());
-            for path in &samples {
-                let _ = std::fs::remove_file(path);
-            }
+            let model_path = Self::spark_data_dir().join(format!("{stem}.rpw"));
+            let samples = session.samples();
+            let msg = Self::enroll_from_files(&model_path, wake_word, samples);
             msg.map(|msg| (model_path, msg))
         }
         .await;
-        self.set_yield_mic(false);
-        self.set_enrolling(false);
+        drop(session);
         recorded
     }
 
@@ -725,6 +782,40 @@ mod tests {
         assert_eq!(last, ListenerAction::Start);
         let action = decision.tick(t0 + Duration::from_millis(450), 0.0, 0.0, 0.84, &config, false);
         assert_eq!(action, ListenerAction::Abort);
+    }
+
+    #[test]
+    fn phrase_stem_rejects_a_path_and_keeps_hey_spark() {
+        assert_eq!(WakeWordManager::phrase_stem("Hey Spark").unwrap(), "hey_spark");
+        assert!(WakeWordManager::phrase_stem("../../.bashrc").is_err());
+        assert!(WakeWordManager::phrase_stem("/tmp/pwned").is_err());
+        assert!(WakeWordManager::phrase_stem("..").is_err());
+    }
+
+    #[test]
+    fn template_file_ignores_the_caller_directory_and_rejects_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let path = WakeWordManager::template_file_in(root.path(), Path::new("/tmp/evil.rpw")).unwrap();
+        assert_eq!(path, root.path().join("evil.rpw"));
+        assert!(WakeWordManager::template_file_in(root.path(), Path::new("../notes.rpw")).is_err());
+        assert!(WakeWordManager::template_file_in(root.path(), Path::new("nope.txt")).is_err());
+    }
+
+    #[test]
+    fn dropped_enrollment_deletes_samples_and_releases_the_microphone_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("sample.wav");
+        std::fs::write(&wav, b"voice").unwrap();
+        let manager = WakeWordManager::default();
+        {
+            let session = EnrollmentSession::arm(manager.clone());
+            session.track(wav.clone());
+            assert!(manager.is_enrolling());
+            assert!(manager.is_yielding_mic());
+        }
+        assert!(!wav.exists(), "dropping enrollment must delete plaintext samples");
+        assert!(!manager.is_enrolling());
+        assert!(!manager.is_yielding_mic());
     }
 
     #[test]

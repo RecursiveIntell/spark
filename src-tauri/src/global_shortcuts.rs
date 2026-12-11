@@ -297,13 +297,31 @@ pub async fn configure_global_shortcut(app: AppHandle, action: String) -> Result
     GlobalShortcuts::configure(app, manager, action).await
 }
 
-pub fn global_shortcuts_status(state: tauri::State<'_, crate::commands::AppState>) -> Vec<(String, String)> {
-    state.global_shortcuts.all_triggers()
+/// One bound shortcut as the settings UI reads it (`ShortcutBinding` in api.ts).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ShortcutBinding {
+    pub action: String,
+    pub trigger: String,
+}
+
+pub fn shortcut_bindings(triggers: Vec<(String, String)>) -> Vec<ShortcutBinding> {
+    triggers.into_iter().map(|(action, trigger)| ShortcutBinding { action, trigger }).collect()
+}
+
+pub fn global_shortcuts_status(state: tauri::State<'_, crate::commands::AppState>) -> Vec<ShortcutBinding> {
+    shortcut_bindings(state.global_shortcuts.all_triggers())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_serializes_as_objects_the_ui_reads() {
+        let bindings = shortcut_bindings(vec![("quick-capture".into(), "SUPER+I".into())]);
+        let json = serde_json::to_value(bindings).unwrap();
+        assert_eq!(json, serde_json::json!([{"action": "quick-capture", "trigger": "SUPER+I"}]));
+    }
 
     #[test]
     fn action_ids_round_trip() {

@@ -15,6 +15,24 @@ fn now() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
+/// Produce a valid RFC3339 timestamp strictly newer than the version being
+/// replaced, even when the clock repeats or moves backwards. A malformed
+/// legacy timestamp is replaced with a valid wall-clock timestamp.
+fn next_idea_stamp(previous: &str, wall_clock: time::OffsetDateTime) -> rusqlite::Result<String> {
+    use time::format_description::well_known::Rfc3339;
+    let next = match time::OffsetDateTime::parse(previous, &Rfc3339) {
+        Ok(old) if old >= wall_clock => old
+            .checked_add(time::Duration::nanoseconds(1))
+            .ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other("idea timestamp overflow"),
+            )))?,
+        _ => wall_clock,
+    };
+    next.to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))
+}
+
 fn tags_to_json(tags: &[String]) -> String {
     serde_json::to_string(tags).unwrap_or_else(|_| "[]".into())
 }
@@ -296,11 +314,7 @@ impl Db {
     /// A caller holding a stale timestamp cannot overwrite a newer write.
     pub fn update_idea(&self, update: IdeaUpdate<'_>) -> Result<String, IdeaWriteError> {
         let conn = self.conn();
-        let mut stamp = now();
-        if stamp == update.expected_updated_at {
-            // A second writer in the same instant must not match this row.
-            stamp.push_str("~1");
-        }
+        let stamp = next_idea_stamp(update.expected_updated_at, time::OffsetDateTime::now_utc())?;
         let changed = conn.execute(
             "UPDATE idea SET title=?1, body=?2, tags=?3, cluster_id=?4, pinned=?5, updated_at=?6 WHERE id=?7 AND updated_at=?8",
             params![update.title, update.body, tags_to_json(update.tags), update.cluster_id, update.pinned as i64, stamp, update.id, update.expected_updated_at],
@@ -659,6 +673,20 @@ mod tests {
         db.delete_idea(&idea.id).unwrap();
         let res = db.update_idea(IdeaUpdate { id: &idea.id, title: "t2", body: "b2", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &idea.updated_at });
         assert!(matches!(res, Err(IdeaWriteError::Missing)));
+    }
+
+    #[test]
+    fn idea_stamp_never_reuses_a_version_under_repeated_or_reversed_clock() {
+        use time::format_description::well_known::Rfc3339;
+        let clock = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        let initial = clock.format(&Rfc3339).unwrap();
+        let first = next_idea_stamp(&initial, clock).unwrap();
+        let second = next_idea_stamp(&first, clock).unwrap();
+        let third = next_idea_stamp(&second, clock - time::Duration::seconds(1)).unwrap();
+        let times = [initial, first, second, third]
+            .map(|stamp| time::OffsetDateTime::parse(&stamp, &Rfc3339).unwrap());
+        assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(next_idea_stamp("legacy-invalid", clock).unwrap(), clock.format(&Rfc3339).unwrap());
     }
 
     #[test]

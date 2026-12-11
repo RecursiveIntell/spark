@@ -636,7 +636,7 @@ pub async fn configure_global_shortcut(app: AppHandle, action: String) -> CmdRes
 }
 
 #[tauri::command]
-pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<(String, String)> {
+pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<crate::global_shortcuts::ShortcutBinding> {
     crate::global_shortcuts::global_shortcuts_status(state)
 }
 
@@ -709,6 +709,11 @@ pub async fn wake_word_enroll_record(
     count: usize,
     wake_word: String,
 ) -> CmdResult<String> {
+    // Dictation already refuses to start during enrollment; refuse the reverse
+    // too, or the enrollment session clears the mic yield dictation relies on.
+    if dictation_is_active(&state) {
+        return Err("Stop dictation before enrolling your voice".into());
+    }
     let (path, msg) = state.wake_word.enroll_record(count, &wake_word).await?;
     state.wake_word.set_model_path(Some(path.clone()));
     state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;

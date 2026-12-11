@@ -5,6 +5,9 @@
 set -euo pipefail
 
 MARK="-- spark-quick-capture"
+# Lua binds end with "-- spark-quick-capture", hyprland.conf binds with
+# "# spark-quick-capture". Match either, and only at the end of a line.
+MARK_RE='(--|#) spark-quick-capture$'
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [[ -n "${SPARK_BIN:-}" ]]; then
   SPARK_BIN="$SPARK_BIN"
@@ -12,7 +15,7 @@ elif [[ -x "$ROOT/src-tauri/target/release/spark" ]]; then
   SPARK_BIN="$ROOT/src-tauri/target/release/spark"
 elif command -v spark >/dev/null 2>&1; then
   SPARK_BIN="$(command -v spark)"
-else
+elif [[ "${1:-}" != "--remove" ]]; then
   echo "No Spark binary found. Build with ./run.sh --rebuild or set SPARK_BIN." >&2
   exit 1
 fi
@@ -27,8 +30,9 @@ else
 fi
 
 if [[ "${1:-}" == "--remove" ]]; then
-  if grep -qF "$MARK" "$FILE"; then
-    sed -i "/spark-quick-capture/d" "$FILE"
+  if grep -Eq -- "$MARK_RE" "$FILE"; then
+    cp "$FILE" "$FILE.bak.spark"
+    sed -E -i "/$MARK_RE/d" "$FILE"
     echo "Removed Spark bind from $FILE. Reload Hyprland config to apply."
   else
     echo "No Spark bind present."
@@ -36,7 +40,7 @@ if [[ "${1:-}" == "--remove" ]]; then
   exit 0
 fi
 
-if grep -qF "$MARK" "$FILE"; then
+if grep -Eq -- "$MARK_RE" "$FILE"; then
   echo "Spark bind already present in $FILE — nothing to do."
   exit 0
 fi

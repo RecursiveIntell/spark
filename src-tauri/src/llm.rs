@@ -64,12 +64,14 @@ pub struct ChatOutcome {
     pub truncated: bool,
 }
 
-/// Build a reqwest client with sane timeouts. Connect fast; read can be long (streaming).
+/// Build a reqwest client with sane timeouts. Connect fast. A long generation
+/// may stream for many minutes, so time out only when the provider goes
+/// silent, not on the total length of the response.
 /// Cross-origin redirects are refused so a provider cannot bounce a bearer token.
 pub fn client() -> Result<reqwest::Client, LlmError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(300))
+        .read_timeout(Duration::from_secs(180))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 3 {
                 return attempt.error("too many redirects");
@@ -125,7 +127,7 @@ where
 
 /// Await the next stream chunk, but check `cancel` every 150ms even while the
 /// provider is silent. Without this, Stop on a stalled stream would wait for
-/// the next byte (or the 300s client timeout) before taking effect (F-03).
+/// the next byte (or the 180s idle timeout) before taking effect (F-03).
 async fn next_chunk<S>(stream: &mut S, cancel: &impl Fn() -> bool) -> Result<Option<S::Item>, LlmError>
 where
     S: futures_util::Stream + Unpin,

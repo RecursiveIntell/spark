@@ -53,7 +53,11 @@ try:
         chunks.append(piece)
         if b"\n" in piece:
             break
-    line = b"".join(chunks).split(b"\n", 1)[0]
+    data = b"".join(chunks)
+    if b"\n" not in data:
+        print("spark-cli: no complete capture receipt; the capture may or may not have been saved", file=sys.stderr)
+        sys.exit(1)
+    line = data.split(b"\n", 1)[0]
     if not line:
         print("spark-cli: Spark closed the capture socket without a receipt", file=sys.stderr)
         sys.exit(1)
@@ -61,6 +65,9 @@ try:
         receipt = json.loads(line.decode())
     except json.JSONDecodeError as exc:
         print(f"spark-cli: unreadable capture receipt: {exc}", file=sys.stderr)
+        sys.exit(1)
+    if not isinstance(receipt, dict):
+        print("spark-cli: unreadable capture receipt; the capture may or may not have been saved", file=sys.stderr)
         sys.exit(1)
     if receipt.get("ok") is not True or not str(receipt.get("idea_id") or "").strip():
         print(f"spark-cli: capture was not saved: {receipt.get('error') or 'missing idea id'}", file=sys.stderr)

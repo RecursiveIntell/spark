@@ -67,7 +67,9 @@ function announce(msg: string) {
 }
 
 function toast(msg: string, err = false) {
-  announce(msg);
+  // Read each toast once: errors interrupt as an alert, the rest go to the
+  // polite status region and the visual toast stays silent.
+  if (!err) announce(msg);
   let wrap = document.querySelector(".toast-wrap") as HTMLElement;
   if (!wrap) {
     wrap = document.createElement("div");
@@ -77,9 +79,75 @@ function toast(msg: string, err = false) {
   const el = document.createElement("div");
   el.className = "toast" + (err ? " err" : "");
   el.textContent = msg;
-  el.setAttribute("role", "alert");
+  if (err) el.setAttribute("role", "alert");
+  else el.setAttribute("aria-hidden", "true");
   wrap.appendChild(el);
   setTimeout(() => el.remove(), 3200);
+}
+
+// ---------------------------------------------------------------------------
+// keyboard + screen-reader helpers
+// ---------------------------------------------------------------------------
+const dialogReturnFocus = new Map<string, HTMLElement | null>();
+
+function showOverlay(id: string) {
+  const ov = $(`#${id}`);
+  if (!ov.classList.contains("hidden")) return;
+  dialogReturnFocus.set(id, document.activeElement as HTMLElement | null);
+  ov.classList.remove("hidden");
+}
+
+function hideOverlay(id: string) {
+  const ov = $(`#${id}`);
+  if (ov.classList.contains("hidden")) return;
+  ov.classList.add("hidden");
+  let back = dialogReturnFocus.get(id) ?? null;
+  dialogReturnFocus.delete(id);
+  if (!back || !document.contains(back) || back === document.body) {
+    back = document.getElementById("editor-body");
+  }
+  back?.focus();
+}
+
+/** Keep Tab and Shift+Tab inside the open dialog. */
+function trapDialogTab(ev: KeyboardEvent) {
+  if (ev.key !== "Tab") return;
+  const dlg = document.querySelector(".overlay:not(.hidden) .dialog") as HTMLElement | null;
+  if (!dlg) return;
+  const items = Array.from(dlg.querySelectorAll<HTMLElement>(
+    'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
+  )).filter((el) => !(el as HTMLButtonElement).disabled && el.offsetParent !== null);
+  if (items.length === 0) return;
+  const first = items[0];
+  const last = items[items.length - 1];
+  const active = document.activeElement as HTMLElement | null;
+  if (!active || !dlg.contains(active)) { ev.preventDefault(); first.focus(); return; }
+  if (ev.shiftKey && active === first) { ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && active === last) { ev.preventDefault(); first.focus(); }
+}
+
+/** Make a clickable list row work from the keyboard: Enter/Space activate,
+ *  Up/Down move between rows of the same list. */
+function makeRowKeyboard(item: HTMLElement, activate: () => void) {
+  item.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); activate(); return; }
+    if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+      ev.preventDefault();
+      const sib = (ev.key === "ArrowDown" ? item.nextElementSibling : item.previousElementSibling) as HTMLElement | null;
+      if (sib?.getAttribute("role") === "button") sib.focus();
+    }
+  });
+}
+
+/** Mirror a mic button's recording state for screen readers. */
+function watchMicButton(btn: HTMLElement) {
+  const sync = () => {
+    const on = btn.classList.contains("recording");
+    btn.setAttribute("aria-pressed", String(on));
+    btn.setAttribute("aria-label", on ? "Stop dictation" : "Dictate");
+  };
+  sync();
+  new MutationObserver(sync).observe(btn, { attributes: true, attributeFilter: ["class"] });
 }
 
 // ---------------------------------------------------------------------------
@@ -89,43 +157,43 @@ function buildMainLayout() {
   $("#app").innerHTML = `
     <div class="header">
       <div class="brand"><span class="spark-glyph">✦</span> spark</div>
-      <input class="search" id="search-box" placeholder="search ideas…  (Ctrl+K)" readonly />
+      <input class="search" id="search-box" placeholder="search ideas…  (Ctrl+K)" aria-label="Search ideas (Ctrl+K)" readonly />
       <div class="spacer"></div>
       <div class="model-picker">
-        <select id="provider-select" title="LLM provider"></select>
-        <select id="model-select" title="model"></select>
-        <button class="ghost icon" id="btn-settings" title="Settings">⚙</button>
+        <select id="provider-select" title="LLM provider" aria-label="LLM provider"></select>
+        <select id="model-select" title="model" aria-label="Model"></select>
+        <button class="ghost icon" id="btn-settings" title="Settings" aria-label="Settings">⚙</button>
       </div>
     </div>
     <div class="body">
       <div class="rail">
-        <div class="rail-section-title">clusters <button class="ghost icon" id="btn-new-cluster" title="New cluster">+</button></div>
-        <div class="cluster-list" id="cluster-list"></div>
-        <div class="rail-section-title">ideas <button class="ghost icon" id="btn-new-idea" title="New idea (Ctrl+N)">+</button></div>
-        <div class="idea-list" id="idea-list"></div>
+        <div class="rail-section-title"><span id="clusters-heading">clusters</span> <button class="ghost icon" id="btn-new-cluster" title="New cluster" aria-label="New cluster">+</button></div>
+        <div class="cluster-list" id="cluster-list" role="group" aria-labelledby="clusters-heading"></div>
+        <div class="rail-section-title"><span id="ideas-heading">ideas</span> <button class="ghost icon" id="btn-new-idea" title="New idea (Ctrl+N)" aria-label="New idea">+</button></div>
+        <div class="idea-list" id="idea-list" role="group" aria-labelledby="ideas-heading"></div>
       </div>
       <div class="editor-pane">
-        <input class="editor-title" id="editor-title" placeholder="title (optional)" />
-        <textarea class="editor-body" id="editor-body" placeholder="Dump the idea here. Raw is fine — fragments, tech clusters, half-thoughts.&#10;&#10;Ctrl+Enter to distill · mic to dictate"></textarea>
+        <input class="editor-title" id="editor-title" placeholder="title (optional)" aria-label="Idea title" />
+        <textarea class="editor-body" id="editor-body" aria-label="Idea text" placeholder="Dump the idea here. Raw is fine — fragments, tech clusters, half-thoughts.&#10;&#10;Ctrl+Enter to distill · mic to dictate"></textarea>
         <div class="tag-row" id="tag-row"></div>
         <div class="editor-toolbar">
           <button class="primary btn-summarize" id="btn-summarize">✦ Summarize <span class="kbd-hint" style="opacity:.7;font-weight:400">⌃↵</span></button>
           <button class="ghost btn-triage" id="btn-triage" title="Request a local, advisory capture-kind suggestion">Suggest kind</button>
-          <select id="mode-select" title="summarize mode"></select>
+          <select id="mode-select" title="summarize mode" aria-label="Summarize mode"></select>
           <button class="icon btn-mic" id="btn-mic" title="Dictate (parakeet on your GPU)">🎙</button>
           <span class="rec-timer" id="rec-timer"></span>
-          <button class="ghost icon" id="btn-pin" title="Pin idea">📌</button>
-          <button class="ghost icon" id="btn-delete" title="Delete idea">🗑</button>
-          <span class="save-state" id="save-state"></span>
+          <button class="ghost icon" id="btn-pin" title="Pin idea" aria-label="Pin idea" aria-pressed="false">📌</button>
+          <button class="ghost icon" id="btn-delete" title="Delete idea" aria-label="Delete idea">🗑</button>
+          <span class="save-state" id="save-state" role="status"></span>
         </div>
         <div class="triage-result" id="triage-result" role="status" aria-live="polite" hidden></div>
       </div>
       <div class="distill-pane">
         <div class="distill-header">
           <span class="distill-title">distillation</span>
-          <select id="history-select" title="run history"></select>
+          <select id="history-select" title="run history" aria-label="Summary history"></select>
         </div>
-        <div class="distill-body" id="distill-body"></div>
+        <div class="distill-body" id="distill-body" aria-label="Summary" role="region"></div>
         <div class="distill-footer">
           <span class="run-meta" id="run-meta"></span>
           <button class="ghost" id="btn-copy-summary">Copy</button>
@@ -142,25 +210,25 @@ function buildMainLayout() {
       </div>
     </div>
     <div class="overlay hidden" id="search-overlay">
-      <div class="dialog">
-        <input class="search-input" id="search-input" placeholder="Search ideas… (Esc to close)" />
-        <div class="search-results" id="search-results"></div>
+      <div class="dialog" role="dialog" aria-modal="true" aria-label="Search ideas">
+        <input class="search-input" id="search-input" placeholder="Search ideas… (Esc to close)" aria-label="Search ideas" role="combobox" aria-autocomplete="list" aria-controls="search-results" aria-expanded="false" />
+        <div class="search-results" id="search-results" role="listbox" aria-label="Search results"></div>
       </div>
     </div>
     <div class="overlay hidden" id="settings-overlay">
-      <div class="dialog">
-        <div class="dialog-header"><span>Settings</span><button class="ghost icon" id="settings-close">✕</button></div>
+      <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+        <div class="dialog-header"><span id="settings-title">Settings</span><button class="ghost icon" id="settings-close" title="Close" aria-label="Close settings">✕</button></div>
         <div class="dialog-body" id="settings-body"></div>
         <div class="dialog-footer"><button id="settings-done">Done</button></div>
       </div>
     </div>
     <div class="overlay hidden" id="cluster-overlay">
-      <div class="dialog" style="width:min(420px,92vw)">
-        <div class="dialog-header"><span id="cluster-dialog-title">New cluster</span><button class="ghost icon" id="cluster-close">✕</button></div>
+      <div class="dialog" style="width:min(420px,92vw)" role="dialog" aria-modal="true" aria-labelledby="cluster-dialog-title">
+        <div class="dialog-header"><span id="cluster-dialog-title">New cluster</span><button class="ghost icon" id="cluster-close" title="Close" aria-label="Close">✕</button></div>
         <div class="dialog-body">
-          <div class="settings-row"><label style="width:80px">Name</label><input id="cluster-name" style="flex:1" placeholder="e.g. edge-ai" /></div>
-          <div class="settings-row"><label style="width:80px">Color</label><input id="cluster-color" type="color" value="#798186" style="width:60px;padding:2px" /></div>
-          <div class="settings-row"><label style="width:80px">About</label><input id="cluster-desc" style="flex:1" placeholder="optional description" /></div>
+          <div class="settings-row"><label for="cluster-name" style="width:80px">Name</label><input id="cluster-name" style="flex:1" placeholder="e.g. edge-ai" /></div>
+          <div class="settings-row"><label for="cluster-color" style="width:80px">Color</label><input id="cluster-color" type="color" value="#798186" style="width:60px;padding:2px" /></div>
+          <div class="settings-row"><label for="cluster-desc" style="width:80px">About</label><input id="cluster-desc" style="flex:1" placeholder="optional description" /></div>
         </div>
         <div class="dialog-footer"><button class="primary" id="cluster-save">Create</button></div>
       </div>
@@ -177,24 +245,35 @@ function safeColor(color: string): string {
 
 function renderClusters() {
   const el = $("#cluster-list");
+  const keep = focusedRow(el, "cluster");
   const allActive = S.activeCluster === null;
-  let html = `<div class="cluster-item ${allActive ? "active" : ""}" data-cluster="">
+  let html = `<div class="cluster-item ${allActive ? "active" : ""}" data-cluster="" role="button" tabindex="0"${allActive ? ' aria-current="true"' : ""}>
     <span class="cluster-dot" style="background:var(--accent)"></span>
     <span class="cluster-name">All ideas</span><span class="cluster-count">${S.ideaCount}</span></div>`;
   for (const c of S.clusters) {
-    html += `<div class="cluster-item ${S.activeCluster === c.id ? "active" : ""}" data-cluster="${escapeHtml(c.id)}" title="${escapeHtml(c.description)}">
+    const active = S.activeCluster === c.id;
+    const hint = c.id === "inbox" ? "" : " Press Delete or right-click to archive.";
+    html += `<div class="cluster-item ${active ? "active" : ""}" data-cluster="${escapeHtml(c.id)}" title="${escapeHtml(c.description)}" role="button" tabindex="0"${active ? ' aria-current="true"' : ""} aria-description="${escapeHtml(`${c.idea_count} ideas.${hint}`)}">
       <span class="cluster-dot" style="background:${safeColor(c.color)}"></span>
       <span class="cluster-name">${escapeHtml(c.name)}</span>
       <span class="cluster-count">${c.idea_count}</span></div>`;
   }
   el.innerHTML = html;
   el.querySelectorAll(".cluster-item").forEach((item) => {
-    item.addEventListener("click", () => {
+    const select = () => {
       const id = (item as HTMLElement).dataset.cluster || null;
       S.activeCluster = id;
       void api.setSetting("active_cluster_id", id ?? "");
       void loadIdeas();
       renderClusters();
+    };
+    item.addEventListener("click", select);
+    makeRowKeyboard(item as HTMLElement, select);
+    item.addEventListener("keydown", (ev) => {
+      if ((ev as KeyboardEvent).key === "Delete") {
+        ev.preventDefault();
+        item.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+      }
     });
     item.addEventListener("contextmenu", (ev) => {
       ev.preventDefault();
@@ -215,10 +294,22 @@ function renderClusters() {
       }
     });
   });
+  refocusRow(el, "cluster", keep);
+}
+
+/** id of the list row that has keyboard focus, so a re-render can put it back */
+function focusedRow(list: HTMLElement, key: string): string | null {
+  const row = (document.activeElement as HTMLElement | null)?.closest(`[data-${key}]`) as HTMLElement | null;
+  return row && list.contains(row) ? row.dataset[key] ?? null : null;
+}
+function refocusRow(list: HTMLElement, key: string, id: string | null) {
+  if (id === null) return;
+  (list.querySelector(`[data-${key}="${CSS.escape(id)}"]`) as HTMLElement | null)?.focus();
 }
 
 function renderIdeas() {
   const el = $("#idea-list");
+  const keep = focusedRow(el, "idea");
   if (S.ideas.length === 0) {
     el.innerHTML = `<div class="distill-empty" style="padding:18px 8px">No ideas yet.<br>Ctrl+N to capture one.</div>`;
     return;
@@ -227,23 +318,36 @@ function renderIdeas() {
     const title = i.title || i.preview.slice(0, 40) || "Untitled";
     const tags = i.tags.slice(0, 3).map((t) => `<span class="tag-mini">${escapeHtml(t)}</span>`).join("");
     const sum = i.summary_count > 0 ? `<span class="sum-badge">✦${i.summary_count}</span>` : "";
-    return `<div class="idea-item ${S.current?.id === i.id ? "active" : ""}" data-idea="${i.id}">
-      <div class="idea-title">${i.pinned ? '<span class="pin">📌</span>' : ""}${escapeHtml(title)}</div>
+    const active = S.current?.id === i.id;
+    return `<div class="idea-item ${active ? "active" : ""}" data-idea="${i.id}" role="button" tabindex="0"${active ? ' aria-current="true"' : ""}>
+      <div class="idea-title">${i.pinned ? '<span class="pin" role="img" aria-label="pinned">📌</span>' : ""}${escapeHtml(title)}</div>
       <div class="idea-preview">${escapeHtml(i.preview)}</div>
       <div class="idea-meta">${tags}${sum}</div>
     </div>`;
   }).join("");
   el.querySelectorAll(".idea-item").forEach((item) => {
-    item.addEventListener("click", () => void openIdea((item as HTMLElement).dataset.idea!));
+    const open = () => void openIdea((item as HTMLElement).dataset.idea!);
+    item.addEventListener("click", open);
+    makeRowKeyboard(item as HTMLElement, open);
   });
+  refocusRow(el, "idea", keep);
+}
+
+function renderPin() {
+  const btn = document.getElementById("btn-pin");
+  if (!btn) return;
+  const on = !!S.current?.pinned;
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", String(on));
+  btn.title = on ? "Unpin idea" : "Pin idea";
 }
 
 function renderTags() {
   const row = $("#tag-row");
   const tags = S.current?.tags ?? [];
   row.innerHTML = tags.map((t, i) =>
-    `<span class="tag-chip">${escapeHtml(t)}<span class="tag-x" data-tag="${i}">✕</span></span>`
-  ).join("") + `<input class="tag-input" id="tag-input" placeholder="+ tag" />`;
+    `<span class="tag-chip">${escapeHtml(t)}<button type="button" class="tag-x" data-tag="${i}" aria-label="Remove tag ${escapeHtml(t)}">✕</button></span>`
+  ).join("") + `<input class="tag-input" id="tag-input" placeholder="+ tag" aria-label="Add tag" />`;
   row.querySelectorAll(".tag-x").forEach((x) => {
     x.addEventListener("click", () => {
       if (!S.current) return;
@@ -385,6 +489,7 @@ async function openIdeaInner(id: string) {
   S.shownSummaryIdx = 0;
   ($("#editor-title") as HTMLInputElement).value = shown.title;
   ($("#editor-body") as HTMLTextAreaElement).value = shown.body;
+  renderPin();
   renderTags();
   renderIdeas();
   renderDistill();
@@ -878,13 +983,25 @@ let searchHits: { id: string }[] = [];
 let searchSel = 0;
 
 function openSearch() {
-  $("#search-overlay").classList.remove("hidden");
+  showOverlay("search-overlay");
   const inp = $("#search-input") as HTMLInputElement;
   inp.value = "";
   $("#search-results").innerHTML = `<div class="search-empty">Type to search titles, bodies, and tags.</div>`;
   inp.focus();
 }
-function closeSearch() { $("#search-overlay").classList.add("hidden"); }
+function closeSearch() { hideOverlay("search-overlay"); }
+
+function markSearchSelection() {
+  const inp = $("#search-input");
+  const hits = document.querySelectorAll(".search-hit");
+  hits.forEach((h, i) => {
+    h.classList.toggle("selected", i === searchSel);
+    h.setAttribute("aria-selected", String(i === searchSel));
+  });
+  inp.setAttribute("aria-expanded", String(hits.length > 0));
+  if (hits.length > 0) inp.setAttribute("aria-activedescendant", `search-hit-${searchSel}`);
+  else inp.removeAttribute("aria-activedescendant");
+}
 
 async function runSearch(q: string) {
   const box = $("#search-results");
@@ -909,10 +1026,12 @@ async function runSearch(q: string) {
   }
   box.innerHTML = hits.map((h, i) => {
     const snip = escapeHtml(h.snippet).replace(/⸢/g, "<mark>").replace(/⸥/g, "</mark>");
-    return `<div class="search-hit ${i === 0 ? "selected" : ""}" data-idx="${i}">
+    return `<div class="search-hit ${i === 0 ? "selected" : ""}" data-idx="${i}" id="search-hit-${i}" role="option" aria-selected="${i === 0}">
       <div class="hit-title">${escapeHtml(h.idea.title || h.idea.preview.slice(0, 50) || "Untitled")}</div>
       <div class="hit-snippet">${snip}</div></div>`;
   }).join("");
+  markSearchSelection();
+  announce(`${hits.length} ${hits.length === 1 ? "match" : "matches"}`);
   box.querySelectorAll(".search-hit").forEach((el) => {
     el.addEventListener("click", () => {
       const idx = Number((el as HTMLElement).dataset.idx);
@@ -926,11 +1045,11 @@ async function runSearch(q: string) {
 // settings
 // ---------------------------------------------------------------------------
 async function openSettings() {
-  $("#settings-overlay").classList.remove("hidden");
+  showOverlay("settings-overlay");
   S.settings = await api.getSettings(); // always re-read persisted settings
   await renderSettings();
 }
-function closeSettings() { $("#settings-overlay").classList.add("hidden"); }
+function closeSettings() { hideOverlay("settings-overlay"); }
 
 async function renderSettings() {
   const body = $("#settings-body");
@@ -1263,9 +1382,9 @@ function buildCaptureLayout() {
         <div class="brand"><span class="spark-glyph">✦</span> quick capture</div>
         <span class="hint">Esc closes · saves to Inbox</span>
       </div>
-      <textarea class="capture-body" id="capture-text" placeholder="Say it or type it — Ctrl+Enter saves & distills…"></textarea>
+      <textarea class="capture-body" id="capture-text" aria-label="Quick capture text" placeholder="Say it or type it — Ctrl+Enter saves & distills…"></textarea>
       <div class="capture-actions">
-        <button class="icon btn-mic" id="cap-mic" title="Dictate">🎙</button>
+        <button class="icon btn-mic" id="cap-mic" title="Dictate" aria-label="Dictate">🎙</button>
         <span class="rec-timer" id="cap-rec-timer"></span>
         <span class="capture-status" id="cap-status"></span>
         <span class="spacer"></span>
@@ -1276,6 +1395,7 @@ function buildCaptureLayout() {
 
   const ta = $("#capture-text") as HTMLTextAreaElement;
   ta.focus();
+  watchMicButton($("#cap-mic"));
 
   // An empty box is not bound to any note: closing it must not leave the
   // next capture pointed at an older idea.
@@ -1648,12 +1768,12 @@ async function initMain() {
   $("#btn-mic").addEventListener("click", () => void toggleDictation());
   $("#btn-new-idea").addEventListener("click", () => void newIdea());
   $("#btn-new-cluster").addEventListener("click", () => {
-    $("#cluster-overlay").classList.remove("hidden");
+    showOverlay("cluster-overlay");
     ($("#cluster-name") as HTMLInputElement).value = "";
     ($("#cluster-desc") as HTMLInputElement).value = "";
     ($("#cluster-name") as HTMLInputElement).focus();
   });
-  $("#cluster-close").addEventListener("click", () => $("#cluster-overlay").classList.add("hidden"));
+  $("#cluster-close").addEventListener("click", () => hideOverlay("cluster-overlay"));
   $("#cluster-save").addEventListener("click", async () => {
     const name = ($("#cluster-name") as HTMLInputElement).value.trim();
     if (!name) return;
@@ -1666,7 +1786,7 @@ async function initMain() {
       toast(`could not create cluster: ${err}`, true);
       return;
     }
-    $("#cluster-overlay").classList.add("hidden");
+    hideOverlay("cluster-overlay");
     S.activeCluster = c.id;
     void api.setSetting("active_cluster_id", c.id);
     await refreshClusters();
@@ -1675,6 +1795,7 @@ async function initMain() {
   $("#btn-pin").addEventListener("click", async () => {
     if (!S.current) return;
     S.current.pinned = !S.current.pinned;
+    renderPin();
     S.dirty = true;
     S.editGen++;
     await flushSave();
@@ -1750,7 +1871,21 @@ async function initMain() {
   $("#settings-close").addEventListener("click", closeSettings);
   $("#settings-done").addEventListener("click", closeSettings);
   $("#search-box").addEventListener("click", openSearch);
-  $("#search-box").addEventListener("focus", openSearch);
+  // Not on focus: Tab has to be able to move past the header search box.
+  $("#search-box").addEventListener("keydown", (ev) => {
+    const k = (ev as KeyboardEvent);
+    if (k.ctrlKey || k.altKey || k.metaKey) return;
+    if (k.key === "Enter" || k.key === " " || k.key === "ArrowDown") {
+      ev.preventDefault();
+      openSearch();
+    } else if (k.key.length === 1) {
+      ev.preventDefault();
+      openSearch();
+      const inp = $("#search-input") as HTMLInputElement;
+      inp.value = k.key;
+      inp.dispatchEvent(new Event("input"));
+    }
+  });
 
   const searchInput = $("#search-input") as HTMLInputElement;
   let searchDebounce: ReturnType<typeof setTimeout>;
@@ -1765,7 +1900,7 @@ async function initMain() {
       const hits = document.querySelectorAll(".search-hit");
       if (hits.length === 0) return;
       searchSel = (searchSel + (ev.key === "ArrowDown" ? 1 : -1) + hits.length) % hits.length;
-      hits.forEach((h, i) => h.classList.toggle("selected", i === searchSel));
+      markSearchSelection();
       hits[searchSel].scrollIntoView({ block: "nearest" });
     }
     if (ev.key === "Enter" && searchHits.length > 0) {
@@ -1784,9 +1919,10 @@ async function initMain() {
   document.addEventListener("keydown", (ev) => {
     const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes((ev.target as HTMLElement)?.tagName);
     const dialogOpen = !!document.querySelector(".overlay:not(.hidden)");
+    trapDialogTab(ev);
     if (ev.key === "Escape") {
       closeSearch(); closeSettings();
-      $("#cluster-overlay").classList.add("hidden");
+      hideOverlay("cluster-overlay");
       return;
     }
     // Editor shortcuts act on the open idea, not on a dialog in front of it.
@@ -1833,6 +1969,7 @@ async function initMain() {
     }
   });
 
+  watchMicButton($("#btn-mic"));
   renderStatus();
   const st = await api.dictationStatus();
   if (!st.recorder_available || !st.transcriber_available) {

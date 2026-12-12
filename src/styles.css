@@ -81,6 +81,19 @@ input:focus, textarea:focus, select:focus {
   outline: none;
   border-color: var(--accent);
 }
+/* Keyboard focus needs more than a 1px border colour change to be seen. */
+input:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+/* The title and the palette's search field show their caret and are the
+   obvious target, so a ring there only adds noise. */
+.editor-title:focus-visible, .search-input:focus-visible { outline: none; }
+.cluster-item:focus-visible, .idea-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+button.icon.on { color: var(--highlight); border-color: var(--highlight); }
 select { cursor: pointer; }
 select option { background: var(--bg-darker); color: var(--fg); }
 
@@ -238,7 +251,11 @@ select option { background: var(--bg-darker); color: var(--fg); }
   border-radius: 4px;
   padding: 2px 8px;
 }
-.tag-chip .tag-x { cursor: pointer; color: var(--muted); }
+.tag-chip .tag-x {
+  cursor: pointer; color: var(--muted);
+  background: none; border: none; padding: 0 2px; font: inherit; line-height: 1;
+}
+.tag-chip .tag-x:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-radius: 2px; }
 .tag-chip .tag-x:hover { color: var(--highlight); }
 .tag-input { width: 110px; font-size: 11px; padding: 3px 8px; }
 

@@ -133,6 +133,7 @@ export const api = {
   showCapture: () => invoke<void>("show_capture"),
   hideCapture: () => invoke<void>("hide_capture"),
   focusMain: () => invoke<void>("focus_main"),
+  quitApp: () => invoke<void>("quit_app"),
 
   // Advisory only: returns a suggested kind; never moves/tags/certifies anything.
   triageCapture: (text: string) => invoke<TriageResult>("triage_capture", { text }),
@@ -153,6 +154,10 @@ export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
 }
 export function onCaptured(fn: (d: { idea_id: string; summarize: boolean }) => void): Promise<UnlistenFn> {
   return listen<{ idea_id: string; summarize: boolean }>("spark://captured", (e) => fn(e.payload));
+}
+// Sent to the main window when Spark is quitting; save, then call quitApp.
+export function onQuitRequested(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://quit-requested", () => fn(), thisWindow());
 }
 export function onDictationCloseBlocked(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://dictation-close-blocked", () => fn());

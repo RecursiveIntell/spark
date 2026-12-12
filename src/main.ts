@@ -1,10 +1,9 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { isIdeaConflict, saveConflictAction, type IdeaWrite } from "./save-conflict";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 
 // ---------------------------------------------------------------------------
 // state
@@ -1790,7 +1789,16 @@ async function initMain() {
 
   // save on window blur / close
   window.addEventListener("blur", () => void flushSave());
-  void getCurrentWindow().onCloseRequested(async () => { await flushSave(); });
+  // Spark asks before quitting (window close or tray Quit) so the last
+  // keystrokes and any in-flight write reach the database.
+  void onQuitRequested(async () => {
+    try {
+      clearTimeout(S.saveTimer);
+      await Promise.race([flushSave(), new Promise((r) => setTimeout(r, 2500))]);
+    } finally {
+      void api.quitApp();
+    }
+  });
 
   renderStatus();
   const st = await api.dictationStatus();

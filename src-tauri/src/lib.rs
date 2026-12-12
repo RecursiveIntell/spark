@@ -26,7 +26,32 @@ const _: &str = env!("SPARK_DIST_HASH");
 use commands::AppState;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+
+/// Quit after the main window has saved its open edit.
+///
+/// The microphone and wake-word listener stop at once (F-04). The main
+/// window gets `spark://quit-requested`, flushes its pending save and calls
+/// `quit_app`. If it does not answer within a few seconds, exit anyway.
+fn request_quit(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        let _ = state.wake_word.stop();
+        state.wake_word.set_yield_mic(false);
+        let rec = state.recording.lock().ok().and_then(|mut g| g.take());
+        if let Some(rec) = rec {
+            drop(rec); // Recording::Drop kills pw-record + removes the WAV
+        }
+    }
+    if app.emit_to("main", "spark://quit-requested", ()).is_err() {
+        app.exit(0);
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        app.exit(0);
+    });
+}
 
 pub fn apply_webkit_workaround() {
     // Host-specific: WebKitGTK's GPU process SIGBUSes on this machine.
@@ -150,17 +175,7 @@ pub fn run() -> Result<(), String> {
                     // Unique marker string so the running binary is identifiable.
                     eprintln!("SPARK_QUIT_VIA_MAIN_CLOSE: stopping wake-word listener and exiting");
                     api.prevent_close();
-                    let app_handle = window.app_handle().clone();
-                    if let Some(state) = app_handle.try_state::<AppState>() {
-                        let _ = state.wake_word.stop();
-                        state.wake_word.set_yield_mic(false);
-                        let rec = state.recording.lock().ok().and_then(|mut g| g.take());
-                        if let Some(rec) = rec { drop(rec); }
-                    }
-                    // Exit on the main thread so the request is never dropped.
-                    tauri::async_runtime::spawn(async move {
-                        app_handle.exit(0);
-                    });
+                    request_quit(window.app_handle());
                 }
             }
         })
@@ -202,6 +217,7 @@ pub fn run() -> Result<(), String> {
             commands::show_capture,
             commands::hide_capture,
             commands::focus_main,
+            commands::quit_app,
             commands::triage_capture,
             commands::wake_word_start,
             commands::wake_word_stop,
@@ -251,13 +267,8 @@ fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                         let _ = app.emit_to("main", "spark://dictation-close-blocked", ());
                         return;
                     }
-                    let rec = state.recording.lock().ok().and_then(|mut g| g.take());
-                    state.wake_word.set_yield_mic(false);
-                    if let Some(rec) = rec {
-                        drop(rec); // Recording::Drop kills pw-record + removes the WAV
-                    }
                 }
-                app.exit(0);
+                request_quit(app);
             }
             _ => {}
         })

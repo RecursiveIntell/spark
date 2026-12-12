@@ -620,6 +620,11 @@ pub fn hide_capture(app: AppHandle) -> CmdResult<()> {
     }
     Ok(())
 }
+/// Called by the main window once it has saved, after a quit request.
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
 #[tauri::command]
 pub fn focus_main(app: AppHandle) -> CmdResult<()> {
     if let Some(w) = app.get_webview_window("main") {

@@ -209,7 +209,7 @@ function renderClusters() {
             await loadIdeas();
           }
           await refreshClusters();
-        });
+        }).catch((err) => toast(`could not archive cluster: ${err}`, true));
       }
     });
   });
@@ -348,6 +348,14 @@ async function loadIdeas() {
 }
 
 async function openIdea(id: string) {
+  try {
+    await openIdeaInner(id);
+  } catch (err) {
+    toast(`could not open idea: ${err}`, true);
+  }
+}
+
+async function openIdeaInner(id: string) {
   invalidateTriageResult();
   await flushSave();
   const idea = await api.getIdea(id);
@@ -853,7 +861,14 @@ async function runSearch(q: string) {
     searchHits = [];
     return;
   }
-  const hits = await api.search(q);
+  let hits: Awaited<ReturnType<typeof api.search>>;
+  try {
+    hits = await api.search(q);
+  } catch (err) {
+    box.innerHTML = `<div class="search-empty">Search failed: ${escapeHtml(String(err))}</div>`;
+    searchHits = [];
+    return;
+  }
   searchHits = hits.map((h) => ({ id: h.idea.id }));
   searchSel = 0;
   if (hits.length === 0) {
@@ -1027,9 +1042,11 @@ async function renderSettings() {
     });
     card.querySelector(".p-delete")?.addEventListener("click", async () => {
       if (!confirm(`Remove provider "${p.name}"?`)) return;
-      await api.deleteProvider(id);
-      await refreshProviders();
-      await renderSettings();
+      try {
+        await api.deleteProvider(id);
+        await refreshProviders();
+        await renderSettings();
+      } catch (err) { toast(`could not remove provider: ${err}`, true); }
     });
   });
 
@@ -1038,9 +1055,11 @@ async function renderSettings() {
     if (!name) return;
     const url = prompt("Base URL (OpenAI-compatible, ending in /v1):", "https://openrouter.ai/api/v1");
     if (!url) return;
-    await api.upsertProvider({ kind: "openai_compat", name, base_url: url });
-    await refreshProviders();
-    await renderSettings();
+    try {
+      await api.upsertProvider({ kind: "openai_compat", name, base_url: url });
+      await refreshProviders();
+      await renderSettings();
+    } catch (err) { toast(`could not add provider: ${err}`, true); }
   });
 
   const follow = body.querySelector("#follow-theme") as HTMLInputElement;
@@ -1587,9 +1606,16 @@ async function initMain() {
     if (!name) return;
     const color = ($("#cluster-color") as HTMLInputElement).value;
     const desc = ($("#cluster-desc") as HTMLInputElement).value.trim();
-    const c = await api.createCluster(name, color, desc);
+    let c: Cluster;
+    try {
+      c = await api.createCluster(name, color, desc);
+    } catch (err) {
+      toast(`could not create cluster: ${err}`, true);
+      return;
+    }
     $("#cluster-overlay").classList.add("hidden");
     S.activeCluster = c.id;
+    void api.setSetting("active_cluster_id", c.id);
     await refreshClusters();
     await loadIdeas();
   });
@@ -1607,9 +1633,16 @@ async function initMain() {
     await flushSave();
     if (!S.current) return;
     const id = S.current.id;
-    S.current = null;
-    S.dirty = false;
-    await api.deleteIdea(id);
+    try {
+      await api.deleteIdea(id);
+    } catch (err) {
+      toast(`could not delete idea: ${err}`, true);
+      return;
+    }
+    if (S.current?.id === id) {
+      S.current = null;
+      S.dirty = false;
+    }
     await refreshClusters();
     await loadIdeas();
     if (S.ideas.length > 0) await openIdea(S.ideas[0].id);
@@ -1645,8 +1678,10 @@ async function initMain() {
     const s = S.summaries[S.shownSummaryIdx];
     const text = S.streaming ? S.streamText : s?.content;
     if (!text) { toast("nothing to copy", true); return; }
-    await navigator.clipboard.writeText(text);
-    toast("summary copied");
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("summary copied");
+    } catch (err) { toast(`could not copy: ${err}`, true); }
   });
   $("#btn-export-md").addEventListener("click", async () => {
     if (!S.current) return;

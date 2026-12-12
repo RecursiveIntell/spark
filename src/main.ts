@@ -681,8 +681,20 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
 // ---------------------------------------------------------------------------
 // summarize
 // ---------------------------------------------------------------------------
+// True from a Summarize press until the stream starts (or the press fails).
+// Without it, a second press during the save before streaming starts a
+// second paid run.
+let summarizeStarting = false;
+
 async function startSummarize() {
-  return startSummarizeAttempt(false);
+  if (S.streaming) return startSummarizeAttempt(false);
+  if (summarizeStarting) return;
+  summarizeStarting = true;
+  try {
+    return await startSummarizeAttempt(false);
+  } finally {
+    summarizeStarting = false;
+  }
 }
 
 async function startSummarizeAttempt(recoveryAttempted: boolean) {
@@ -1582,7 +1594,11 @@ async function initMain() {
     await loadIdeas();
     await openIdea(d.idea_id);
     toast("captured to Inbox");
-    if (d.summarize) void startSummarize();
+    if (d.summarize) {
+      // startSummarize stops a running stream; a capture must not cancel it.
+      if (S.streaming || summarizeStarting) toast("captured; summarize it after the current run finishes");
+      else void startSummarize();
+    }
   });
 
   // editor events
@@ -1728,7 +1744,20 @@ async function initMain() {
   // global keys
   document.addEventListener("keydown", (ev) => {
     const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes((ev.target as HTMLElement)?.tagName);
-    if (ev.ctrlKey && ev.key === "Enter") { ev.preventDefault(); void startSummarize(); return; }
+    const dialogOpen = !!document.querySelector(".overlay:not(.hidden)");
+    if (ev.key === "Escape") {
+      closeSearch(); closeSettings();
+      $("#cluster-overlay").classList.add("hidden");
+      return;
+    }
+    // Editor shortcuts act on the open idea, not on a dialog in front of it.
+    if (dialogOpen) return;
+    if (ev.ctrlKey && ev.key === "Enter") {
+      ev.preventDefault();
+      // A held key repeats; the repeat would stop the run it just started.
+      if (!ev.repeat) void startSummarize();
+      return;
+    }
     if (ev.ctrlKey && ev.key.toLowerCase() === "s") { ev.preventDefault(); void flushSave(); return; }
     if (ev.ctrlKey && ev.key.toLowerCase() === "k") { ev.preventDefault(); openSearch(); return; }
     if (ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === "c") {
@@ -1749,10 +1778,6 @@ async function initMain() {
     if (ev.ctrlKey && ev.key.toLowerCase() === "n" && !inInput) { ev.preventDefault(); void newIdea(); return; }
     if (ev.ctrlKey && ev.key.toLowerCase() === "n" && inInput && (ev.target as HTMLElement).id !== "editor-body") {
       ev.preventDefault(); void newIdea(); return;
-    }
-    if (ev.key === "Escape") {
-      closeSearch(); closeSettings();
-      $("#cluster-overlay").classList.add("hidden");
     }
   });
 

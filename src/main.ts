@@ -282,12 +282,17 @@ function renderProviderPicker() {
 function renderModelPicker() {
   const msel = $("#model-select") as HTMLSelectElement;
   const active = S.settings?.active_model ?? "";
-  if (S.models.length === 0) {
-    msel.innerHTML = `<option value="${escapeHtml(active)}">${escapeHtml(active || "default model")}</option>`;
-    return;
+  const provider = S.providers.find((p) => p.id === S.settings?.active_provider_id);
+  // The empty value lets the backend use the provider's own default model.
+  // Without it the first listed model was sent as an explicit choice.
+  const fallback = provider?.default_model ? `default (${provider.default_model})` : "default model";
+  const options = [`<option value="">${escapeHtml(fallback)}</option>`];
+  for (const m of S.models) options.push(`<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`);
+  if (active && !S.models.some((m) => m.id === active)) {
+    options.push(`<option value="${escapeHtml(active)}">${escapeHtml(active)}</option>`);
   }
-  msel.innerHTML = S.models.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`).join("");
-  if (active && S.models.some((m) => m.id === active)) msel.value = active;
+  msel.innerHTML = options.join("");
+  msel.value = active;
 }
 
 function renderDistill() {
@@ -321,7 +326,7 @@ function renderDistill() {
 
 function renderStatus() {
   const p = S.providers.find((x) => x.id === S.settings?.active_provider_id);
-  const m = S.settings?.active_model || "(auto)";
+  const m = S.settings?.active_model || (p?.default_model ? `${p.default_model} (default)` : "(auto)");
   $("#status-provider").textContent = p ? `${p.name} · ${m}` : "no provider";
   $("#status-count").textContent = `${S.ideaCount} ideas · FTS ready`;
 }
@@ -1680,6 +1685,8 @@ async function initMain() {
   $("#provider-select").addEventListener("change", async (ev) => {
     const pid = (ev.target as HTMLSelectElement).value;
     await api.setSetting("active_provider_id", pid);
+    // A model name from the previous provider means nothing to this one.
+    await api.setSetting("active_model", "");
     S.settings = await api.getSettings();
     await loadModelsForActive();
     renderStatus();

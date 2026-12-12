@@ -1106,26 +1106,6 @@ async function renderSettings() {
   wireConfigure("configure-dh", "dictation-hold");
   wireConfigure("configure-dt", "dictation-toggle");
 
-  // Legacy dictation hotkey (kept for compatibility)
-  const hotkeyStatus = body.querySelector("#dictation-hotkey-status") as HTMLElement;
-  const updateHotkeyStatus = async () => {
-    try { hotkeyStatus.textContent = await api.dictationHotkeyStatus() || "not configured for this Spark session"; }
-    catch { hotkeyStatus.textContent = "portal status unavailable"; }
-  };
-  await updateHotkeyStatus();
-  body.querySelector("#configure-dictation-hotkey")!.addEventListener("click", async () => {
-    const button = body.querySelector("#configure-dictation-hotkey") as HTMLButtonElement;
-    button.disabled = true;
-    try {
-      hotkeyStatus.textContent = await api.configureDictationHotkey();
-      await updateHotkeyStatus();
-      toast("desktop shortcut setup finished");
-    } catch (err) {
-      hotkeyStatus.textContent = String(err);
-      toast(`shortcut setup failed: ${err}`, true);
-    } finally { button.disabled = false; }
-  });
-
   // Wake word UI wiring
   const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
   wwEnabled.addEventListener("change", async () => {

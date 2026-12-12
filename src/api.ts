@@ -1,6 +1,6 @@
 // Typed wrapper over the Tauri command surface + streaming events.
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 // The backend sends dictation-hotkey events to one window with emit_to. A
@@ -154,6 +154,15 @@ export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
 }
 export function onCaptured(fn: (d: { idea_id: string; summarize: boolean }) => void): Promise<UnlistenFn> {
   return listen<{ idea_id: string; summarize: boolean }>("spark://captured", (e) => fn(e.payload));
+}
+// Quick capture tells the main window which idea a "Save & Summarize" run is
+// for, so the main window can open that idea and show the stream there.
+export interface CaptureSummarize { idea_id: string; run_id: string; }
+export function announceCaptureSummarize(d: CaptureSummarize): Promise<void> {
+  return emitTo("main", "spark://capture-summarize", d);
+}
+export function onCaptureSummarize(fn: (d: CaptureSummarize) => void): Promise<UnlistenFn> {
+  return listen<CaptureSummarize>("spark://capture-summarize", (e) => fn(e.payload), thisWindow());
 }
 // Sent to the main window when Spark is quitting; save, then call quitApp.
 export function onQuitRequested(fn: () => void): Promise<UnlistenFn> {

@@ -1,5 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, announceCaptureSummarize, onCaptureSummarize, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
@@ -22,6 +22,9 @@ const S = {
   mode: "distill",
   streaming: false,
   runId: null as string | null,
+  // A run this window displays but did not start (quick capture's
+  // "Save & Summarize"). Its errors reach no other visible window.
+  adoptedRun: null as string | null,
   ignoredRuns: new Set<string>(),
   streamText: "",
   recording: false,
@@ -796,9 +799,22 @@ async function startSummarizeAttempt(recoveryAttempted: boolean) {
   }
 }
 
+function adoptRun(runId: string) {
+  if (S.streaming && S.runId === runId) return;
+  S.streaming = true;
+  S.runId = runId;
+  S.adoptedRun = runId;
+  S.streamText = "";
+  const btn = $("#btn-summarize");
+  btn.classList.add("streaming");
+  btn.innerHTML = "◼ Stop";
+  renderDistill();
+}
+
 function endStream() {
   S.streaming = false;
   S.runId = null;
+  S.adoptedRun = null;
   const btn = $("#btn-summarize");
   btn.classList.remove("streaming");
   btn.innerHTML = `✦ Summarize <span class="kbd-hint" style="opacity:.7;font-weight:400">⌃↵</span>`;
@@ -1313,13 +1329,17 @@ function buildCaptureLayout() {
       }
       if (andSummarize) {
         const settings = await api.getSettings();
+        const runId = crypto.randomUUID();
+        // Tell the main window first so it opens this idea and shows the
+        // stream there, not in whatever idea it has open.
+        await announceCaptureSummarize({ idea_id: id, run_id: runId }).catch(() => {});
         // Fire-and-forget: the backend streams to ALL windows; the main window
         // follows the run. Do not await here — that would block the capture UI
         // for the entire generation and hide the window only at the end.
         void api.summarize({
           idea_id: id,
           mode: settings.summarize_mode_default || "distill",
-          run_id: crypto.randomUUID(),
+          run_id: runId,
         }).catch((err) => toast(`saved, but summarize failed: ${err}`, true));
         await api.focusMain();
       }
@@ -1547,12 +1567,8 @@ async function initMain() {
     }
     // Idle main window: adopt a foreign run (quick capture) for live display.
     if (!S.streaming) {
-      S.streaming = true;
-      S.runId = t.run_id;
+      adoptRun(t.run_id);
       S.streamText = t.delta;
-      const btn = $("#btn-summarize");
-      btn.classList.add("streaming");
-      btn.innerHTML = "◼ Stop";
       renderDistill();
     }
   });
@@ -1582,6 +1598,13 @@ async function initMain() {
     if (S.ignoredRuns.delete(d.run_id)) return;
     // Only end the stream this window is displaying; foreign errors are
     // surfaced as a toast without touching our state.
+    if (S.runId === d.run_id && S.adoptedRun === d.run_id) {
+      // Started in quick capture, which is hidden by now: report it here.
+      endStream();
+      renderDistill();
+      if (d.message !== "cancelled") toast(`summarize failed: ${d.message}`, true);
+      return;
+    }
     if (S.runId === d.run_id) {
       // The matching summarize() invocation will render its rejection. Mark
       // this run so a later/delayed event cannot create a duplicate toast.
@@ -1592,6 +1615,16 @@ async function initMain() {
       return;
     }
     if (d.message !== "cancelled") toast(`stream error: ${d.message}`, true);
+  });
+  void onCaptureSummarize(async (d) => {
+    if (S.streaming && S.runId !== d.run_id) {
+      toast("captured; its summary is running in the background");
+      return;
+    }
+    adoptRun(d.run_id);
+    await refreshClusters();
+    await loadIdeas();
+    await openIdea(d.idea_id);
   });
   void onCaptured(async (d) => {
     await refreshClusters();

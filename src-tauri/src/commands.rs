@@ -494,7 +494,9 @@ pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Val
     }))
 }
 
-#[tauri::command]
+// Runs off the main thread: starting waits ~200ms for the wake-word
+// listener to let go of the microphone, which would otherwise freeze the UI.
+#[tauri::command(async)]
 pub fn start_dictation(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     start_dictation_inner(&state)
 }

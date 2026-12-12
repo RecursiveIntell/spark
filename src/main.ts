@@ -434,7 +434,7 @@ function renderStatus() {
   const p = S.providers.find((x) => x.id === S.settings?.active_provider_id);
   const m = S.settings?.active_model || (p?.default_model ? `${p.default_model} (default)` : "(auto)");
   $("#status-provider").textContent = p ? `${p.name} · ${m}` : "no provider";
-  $("#status-count").textContent = `${S.ideaCount} ideas · FTS ready`;
+  $("#status-count").textContent = `${S.ideaCount} ${S.ideaCount === 1 ? "idea" : "ideas"}`;
 }
 
 function setSaveState(state: "saved" | "saving" | "dirty" | "") {
@@ -1047,7 +1047,11 @@ async function runSearch(q: string) {
 async function openSettings() {
   showOverlay("settings-overlay");
   S.settings = await api.getSettings(); // always re-read persisted settings
+  // Open at the top each time, with focus inside the dialog.
+  $("#settings-body").scrollTop = 0;
   await renderSettings();
+  $("#settings-body").scrollTop = 0;
+  if (!$("#settings-overlay").classList.contains("hidden")) $("#settings-close").focus();
 }
 function closeSettings() { hideOverlay("settings-overlay"); }
 
@@ -1774,6 +1778,11 @@ async function initMain() {
     ($("#cluster-name") as HTMLInputElement).focus();
   });
   $("#cluster-close").addEventListener("click", () => hideOverlay("cluster-overlay"));
+  for (const id of ["cluster-name", "cluster-desc"]) {
+    $(`#${id}`).addEventListener("keydown", (ev) => {
+      if ((ev as KeyboardEvent).key === "Enter") { ev.preventDefault(); ($("#cluster-save") as HTMLButtonElement).click(); }
+    });
+  }
   $("#cluster-save").addEventListener("click", async () => {
     const name = ($("#cluster-name") as HTMLInputElement).value.trim();
     if (!name) return;
@@ -1889,9 +1898,11 @@ async function initMain() {
 
   const searchInput = $("#search-input") as HTMLInputElement;
   let searchDebounce: ReturnType<typeof setTimeout>;
+  let searchPending = false;
   searchInput.addEventListener("input", () => {
     clearTimeout(searchDebounce);
-    searchDebounce = setTimeout(() => void runSearch(searchInput.value), 120);
+    searchPending = true;
+    searchDebounce = setTimeout(() => { searchPending = false; void runSearch(searchInput.value); }, 120);
   });
   searchInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeSearch();
@@ -1903,9 +1914,21 @@ async function initMain() {
       markSearchSelection();
       hits[searchSel].scrollIntoView({ block: "nearest" });
     }
-    if (ev.key === "Enter" && searchHits.length > 0) {
-      void openIdea(searchHits[searchSel].id);
-      closeSearch();
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      void (async () => {
+        // Enter right after typing would otherwise open a hit for the
+        // previous query; search the current text first.
+        if (searchPending) {
+          clearTimeout(searchDebounce);
+          searchPending = false;
+          await runSearch(searchInput.value);
+        }
+        if (searchHits.length > 0) {
+          void openIdea(searchHits[searchSel].id);
+          closeSearch();
+        }
+      })();
     }
   });
   $("#search-overlay").addEventListener("click", (ev) => {

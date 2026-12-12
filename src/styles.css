@@ -320,7 +320,7 @@ select option { background: var(--bg-darker); color: var(--fg); }
 .distill-header .distill-title {
   font-size: 10px; text-transform: uppercase; letter-spacing: 1.5px; color: var(--muted);
 }
-.distill-header select { font-size: 12px; padding: 4px 8px; flex: 1; }
+.distill-header select { font-size: 12px; padding: 4px 8px; flex: 1; min-width: 0; text-overflow: ellipsis; }
 .distill-body {
   flex: 1 1 auto;
   overflow-y: auto;
@@ -476,7 +476,8 @@ select option { background: var(--bg-darker); color: var(--fg); }
 }
 
 /* toast */
-.toast-wrap { position: fixed; bottom: 40px; left: 50%; transform: translateX(-50%); z-index: 100; display: flex; flex-direction: column; gap: 8px; align-items: center; }
+/* Top centre, below the header: at the bottom it covered the editor toolbar. */
+.toast-wrap { position: fixed; top: 64px; left: 50%; transform: translateX(-50%); z-index: 100; display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .toast {
   background: var(--bg-lighter);
   border: 1px solid var(--border-strong);
@@ -488,7 +489,7 @@ select option { background: var(--bg-darker); color: var(--fg); }
   animation: toast-in 160ms ease-out;
 }
 .toast.err { border-color: var(--highlight); color: var(--highlight); }
-@keyframes toast-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes toast-in { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: none; } }
 
 /* ---------- quick capture window ---------- */
 body.capture-mode { background: var(--bg); }

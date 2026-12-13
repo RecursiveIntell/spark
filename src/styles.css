@@ -11,7 +11,7 @@
   --accent: #798186;
   --highlight: #de6145;
   --selection: #343d41;
-  --muted: #4b4e55;
+  --muted: #9aa4ae;
   --border: #23282c;
   --border-strong: #343d41;
   --danger: #de6145;
@@ -579,57 +579,95 @@ body.capture-mode { background: var(--bg); }
   top: 16px;
 }
 
-/* ---------- responsive: half-screen tiling (Omarchy default ~750px) ---------- */
+/* Keep the editor usable at fractional scale instead of shrinking three columns. */
+.panes { display: none; }
+.body, .header > *, .model-picker > *, .editor-toolbar > *, .capture-actions > *, .statusbar > *, .provider-grid > *, .distill-pane { min-width: 0; }
+.header .model-picker { max-width: 63%; }
+.header .model-picker button { flex: none; }
+/* Native WebKitGTK selects may paint white despite a dark background. Keep
+   foreground and fill together and draw a consistent disclosure indicator. */
+.header select, .distill-header select, .editor-toolbar select, .settings-section select {
+  appearance: none; -webkit-appearance: none;
+  background-color: var(--bg-lighter); color: var(--fg) !important; -webkit-text-fill-color: var(--fg);
+  border: 1px solid var(--border-strong); min-height: 32px;
+  background-image: linear-gradient(45deg, transparent 50%, currentColor 50%), linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position: right 14px center, right 9px center;
+  background-size: 5px 5px; background-repeat: no-repeat; padding-right: 28px;
+}
+.header select option, .distill-header select option, .editor-toolbar select option, .settings-section select option {
+  color: #101315 !important; -webkit-text-fill-color: #101315; background-color: #f2f4f6;
+}
+#history-select:disabled { opacity: 1; color: var(--muted) !important; -webkit-text-fill-color: var(--muted); }
+.editor-body::placeholder, .editor-title::placeholder { opacity: 1; }
+.editor-toolbar button.icon, .capture-actions button.icon, .header button.icon { min-height: 32px; min-width: 32px; }
+.editor-toolbar select { max-width: 155px; }
+.editor-toolbar .save-state { min-width: 54px; text-align: right; }
+select { text-overflow: ellipsis; }
+[hidden], .rec-timer:empty { display: none !important; }
+button:disabled { opacity: .56; cursor: default; }
+button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.editor-toolbar .save-state:not(.saving):not(.saved) { color: var(--highlight); }
+.editor-toolbar { row-gap: 6px; }
+.editor-toolbar select { min-width: 94px; }
+.tag-row { max-height: 20vh; overflow-y: auto; flex-shrink: 0; }
+.tag-chip, .md, .toast, .settings-section, .triage-result, .capture-status { overflow-wrap: anywhere; }
+.tag-chip { max-width: 100%; }
+.md table { display: block; max-width: 100%; overflow-x: auto; }
+.md pre { max-width: 100%; overflow: auto; }
+.distill-footer { flex-wrap: wrap; }
+.distill-footer .run-meta { flex-basis: 100%; }
+.distill-body, .editor-body, .capture-body, .dialog-body { min-height: 0; }
+.editor-body, .capture-body { line-height: 1.65; }
+.statusbar > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar > #status-count { flex: none; }
+.toast-wrap { pointer-events: none; width: min(460px, 92vw); }
+.toast { max-width: 100%; }
+.settings-row, .provider-actions, .provider-card .p-head, .capture-actions { flex-wrap: wrap; }
+.settings-row select { max-width: 100%; min-width: 0; }
+.provider-grid { grid-template-columns: 78px minmax(0, 1fr); }
+.dialog { max-width: calc(100vw - 24px); max-height: calc(100vh - 32px); }
+.capture-status:not(:empty) { order: 5; flex: 1 0 100%; }
+.capture-actions button { flex-shrink: 0; }
+.capture-head .hint { text-align: right; }
+.rail-section-title { padding-inline: 10px; }
 @media (max-width: 1100px) {
-  .body { grid-template-columns: 200px minmax(0, 1fr) 300px; }
-  .editor-pane { padding: 12px 14px; }
-}
-@media (max-width: 920px) {
-  .body { grid-template-columns: 168px minmax(0, 1fr) 250px; }
-  .header .search { max-width: 200px; }
-  .header select { max-width: 150px; }
-  .editor-pane { padding: 10px 12px; }
-  .btn-summarize { padding: 7px 12px; font-size: 12px; }
-  .btn-summarize .kbd-hint { display: none; }
+  .body { grid-template-columns: 21% minmax(0, 1fr) 32%; }
+  .editor-pane, .distill-body { padding: 12px; }
+  .header select { max-width: 170px; }
+  .header .search { margin-left: 0; }
   .editor-toolbar { gap: 6px; }
-  .distill-footer { flex-wrap: wrap; }
+  .btn-summarize .kbd-hint { display: none; }
+  .header .search { min-width: 90px; }
+  .btn-summarize { padding: 7px 11px; }
 }
-@media (max-width: 800px) {
-  .body { grid-template-columns: 112px minmax(0, 1fr) 210px; }
-  .rail { min-width: 0; }
-  .distill-pane { min-width: 0; }
-  .cluster-count { display: none; }
-  .idea-preview { display: none; }
-  .header { gap: 8px; padding: 8px 10px; }
-  .header .search { max-width: 130px; margin-left: 4px; }
-  .header select { max-width: 118px; font-size: 11px; }
-  .editor-pane { padding: 8px 10px; gap: 8px; }
-  .editor-body { font-size: 12.5px; padding: 10px 12px; }
-  .distill-body { padding: 10px 12px; }
-  .md { font-size: 12px; }
-  .cluster-item { padding: 4px 6px; font-size: 12px; }
-  .idea-item { padding: 6px 8px; }
+@media (max-width: 860px) {
+  .panes { display: flex; flex-shrink: 0; border-bottom: 1px solid var(--border); background: var(--bg-darker); }
+  .panes button { border-radius: 0; flex: 1; padding-block: 9px; border: 0; background: transparent; color: var(--fg); }
+  .panes button[aria-pressed=true] { color: var(--fg-bright); box-shadow: inset 0 -2px var(--accent); background: var(--bg); }
+  .panes button:focus-visible { outline-offset: -3px; }
+  .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0,1fr); }
+  .body:not([data-pane=ideas]) .rail, .body:not([data-pane=editor]) .editor-pane, .body:not([data-pane=summary]) .distill-pane { display: none; }
+  .header { gap: 8px; padding: 7px 10px; }
+  .header select { max-width: 135px; }
+  .statusbar .right > :last-child { display: none; }
+  .distill-footer .run-meta { flex: 1; }
+  .editor-pane { gap: 8px; }
+  .editor-body { padding: 12px; }
+  .editor-pane { overflow-y: auto; }
+  .editor-body { flex-basis: 100px; min-height: 82px; }
+  .dialog-body { padding: 12px; }
 }
-/* compact three-pane layout for XWayland fractional scaling */
-@media (max-width: 520px) {
-  .body { grid-template-columns: 88px minmax(0, 1fr) 145px; }
-  .header { gap: 6px; padding: 7px 8px; }
-  .brand { gap: 5px; font-size: 12px; }
-  .header .search { max-width: 92px; margin-left: 0; }
-  .header select { max-width: 82px; padding: 4px 5px; font-size: 10px; }
-  .editor-pane { padding: 7px 8px; gap: 7px; }
-  .editor-toolbar { gap: 4px; }
-  .btn-summarize { padding: 6px 8px; }
-  .distill-header { padding: 8px; gap: 5px; }
-  .distill-header select { min-width: 0; }
-  .distill-footer { padding: 8px; gap: 5px; }
-  .distill-footer button { padding: 5px 7px; font-size: 10px; }
-  .statusbar { padding: 5px 8px; gap: 7px; font-size: 9px; }
-}
-/* only truly narrow CSS viewports stack vertically */
-@media (max-width: 400px) {
-  .body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) 200px; }
-  .rail { max-height: 150px; border-right: none; border-bottom: 1px solid var(--border); }
-  .cluster-list { max-height: 60px; }
-  .distill-pane { border-left: none; border-top: 1px solid var(--border); }
+@media (max-width: 610px) {
+  .header { flex-wrap: wrap; }
+  .header .spacer { display: none; }
+  .header .search { max-width: none; flex: 1; }
+  .header .model-picker { width: 100%; max-width: none; }
+  .header select { flex: 1; width: 0; max-width: none; }
+  .statusbar { gap: 6px; padding: 5px 9px; }
+  .statusbar .right { flex-shrink: 1; }
+  .distill-header, .distill-footer { gap: 6px; padding: 9px; }
+  .provider-grid { grid-template-columns: minmax(0, 1fr); }
+  .editor-toolbar select { max-width: 146px; }
+  .capture-head .hint { max-width: 45%; }
+  .dialog-header, .dialog-footer { padding: 10px 12px; }
 }

@@ -62,6 +62,7 @@ impl VoiceTemplate {
 
 /// True only for a parsed rpw2 template. Size-only files and the old rpw1
 /// concatenation are not detectors and must not arm the listener.
+#[cfg(test)]
 pub fn model_file_is_real(path: &std::path::Path) -> bool {
     VoiceTemplate::load(path).is_ok()
 }
@@ -134,7 +135,10 @@ pub fn write_wav_mono_16k(path: &std::path::Path, samples: &[f32]) -> Result<(),
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
-    let mut writer = hound::WavWriter::create(path, spec).map_err(|e| format!("create wav: {e}"))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600)
+        .open(path).map_err(|e| format!("create wav: {e}"))?;
+    let mut writer = hound::WavWriter::new(std::io::BufWriter::new(file), spec).map_err(|e| format!("create wav: {e}"))?;
     for sample in samples {
         let clipped = (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
         writer.write_sample(clipped).map_err(|e| format!("write wav: {e}"))?;

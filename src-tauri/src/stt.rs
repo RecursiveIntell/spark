@@ -6,7 +6,7 @@
 //!              60s limit applies only to its own hotkey flow, not file transcribe).
 //!   stop    -> SIGINT pw-record so it finalizes the WAV header, then
 //!              `voxtype transcribe <file.wav>` which uses the configured engine
-//!              (parakeet-ultra-Q4_K_M.gguf) on the Vulkan GPU exactly as set up.
+//!              selected in the local voxtype configuration.
 //!
 //! The transcript is returned to the UI to append into the capture buffer.
 use std::path::PathBuf;
@@ -112,19 +112,65 @@ pub enum SttError {
     Io(String),
 }
 
-fn recordings_dir() -> PathBuf {
-    let base = dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("spark")
-        .join("dictation");
-    let _ = std::fs::create_dir_all(&base);
-    base
+pub(crate) fn recordings_dir() -> Result<PathBuf, SttError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let base = dirs::data_dir().ok_or_else(|| SttError::Io("no private data directory".into()))?
+        .join("spark").join("dictation");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&base)
+        .map_err(|e| SttError::Io(e.to_string()))?;
+    let meta = base.symlink_metadata().map_err(|e| SttError::Io(e.to_string()))?;
+    if !meta.is_dir() { return Err(SttError::Io("invalid recording directory".into())); }
+    if meta.permissions().mode() & 0o077 != 0 {
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| SttError::Io(e.to_string()))?;
+    }
+    Ok(base)
+}
+
+// Linux binds PDEATHSIG to the spawning thread. Transient pool workers may
+// retire mid-recording; one persistent launcher owns all recorder spawns.
+fn spawn_recorder(mut cmd: Command) -> std::io::Result<Child> {
+    use std::os::unix::process::CommandExt;
+    use std::sync::{mpsc, OnceLock};
+    type Request = (Command, mpsc::Sender<std::io::Result<Child>>);
+    static LAUNCH: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
+    let launcher = LAUNCH.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Request>();
+        std::thread::spawn(move || {
+            for (mut command, reply) in rx {
+                if let Err(mpsc::SendError(Ok(mut child))) = reply.send(command.spawn()) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        });
+        tx
+    });
+    let parent = std::process::id();
+    // SAFETY: child-only Linux syscalls between fork and exec. No allocations.
+    unsafe {
+        cmd.pre_exec(move || {
+            libc::umask(0o077);
+            #[cfg(target_os = "linux")]
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    launcher.send((cmd, tx)).map_err(|_| std::io::Error::other("recorder launcher stopped"))?;
+    rx.recv().map_err(|_| std::io::Error::other("recorder launch interrupted"))?
 }
 
 /// Start recording to a fresh WAV file. Returns the file path.
 pub fn start() -> Result<Recording, SttError> {
-    let path = recordings_dir().join(format!("spark-{}.wav", uuid::Uuid::new_v4()));
-    let child = Command::new("pw-record")
+    let path = recordings_dir()?.join(format!("spark-{}.wav", uuid::Uuid::new_v4()));
+    let mut cmd = Command::new("pw-record");
+    cmd
         .arg("--rate")
         .arg("16000")
         .arg("--channels")
@@ -134,10 +180,14 @@ pub fn start() -> Result<Recording, SttError> {
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
-    Ok(Recording { child, path, started: Instant::now(), finalized: false, keep_file: false })
+        .stderr(Stdio::null());
+    let child = spawn_recorder(cmd).map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
+    let mut rec = Recording { child, path, started: Instant::now(), finalized: false, keep_file: false };
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    if let Some(status) = rec.child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))? {
+        return Err(SttError::Recorder(format!("pw-record stopped during startup ({status}); check the input device")));
+    }
+    Ok(rec)
 }
 
 /// Stop the recorder, finalize the WAV, and transcribe with voxtype.
@@ -193,18 +243,25 @@ pub async fn transcribe_file(path: &std::path::Path) -> Result<String, SttError>
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(SttError::Transcribe(if stderr.is_empty() { "voxtype exited non-zero".into() } else { stderr }));
     }
-    // `voxtype transcribe` prints three file/format/progress lines before the
-    // actual transcript. With `-q`, the remaining stdout is transcript text.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let transcript = stdout
-        .lines()
-        .skip_while(|line| !line.starts_with("Processing "))
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
-    Ok(transcript)
+    parse_voxtype(std::str::from_utf8(&out.stdout).map_err(|_| SttError::Transcribe("invalid transcript encoding".into()))?)
+}
+
+// Even in quiet mode voxtype 1.3.2 writes diagnostics to stdout. Consume
+// only the protocol preamble, never filter lines inside a real transcript.
+fn parse_voxtype(stdout: &str) -> Result<String, SttError> {
+    let mut lines = stdout.lines().peekable();
+    let bad = || SttError::Transcribe("unexpected voxtype output; check the installed version".into());
+    for prefix in ["Loading audio file:", "Audio format:", "Processing "] {
+        if !lines.next().is_some_and(|s| s.starts_with(prefix)) { return Err(bad()); }
+    }
+    if lines.peek().is_some_and(|s| s.starts_with("VAD backend: ")) { lines.next(); }
+    if lines.peek().is_some_and(|s| s.starts_with("VAD: ")) { lines.next(); }
+    match lines.next() {
+        None => Ok(String::new()),
+        Some("No speech detected, skipping transcription.") if lines.next().is_none() => Ok(String::new()),
+        Some("") => Ok(lines.collect::<Vec<_>>().join("\n").trim().to_owned()),
+        _ => Err(bad()),
+    }
 }
 
 fn voxtype_bin() -> PathBuf {
@@ -226,13 +283,18 @@ fn voxtype_bin() -> PathBuf {
 
 /// Run voxtype and remove the plaintext audio on both success and spawn failure.
 async fn transcribe_and_cleanup(bin: &std::path::Path, wav: &std::path::Path) -> Result<std::process::Output, SttError> {
-    let result = tokio::process::Command::new(bin)
+    struct Cleanup<'a>(&'a std::path::Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) { let _ = std::fs::remove_file(self.0); }
+    }
+    let _cleanup = Cleanup(wav);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(300), tokio::process::Command::new(bin)
+        .kill_on_drop(true)
         .arg("-q")
         .arg("transcribe")
         .arg(wav)
         .stdin(Stdio::null())
-        .output()
-        .await;
+        .output()).await.map_err(|_| SttError::Transcribe("voxtype timed out after 5 minutes".into()))?;
     let cleanup = std::fs::remove_file(wav);
     if let Err(err) = cleanup {
         if err.kind() != std::io::ErrorKind::NotFound {
@@ -244,7 +306,7 @@ async fn transcribe_and_cleanup(bin: &std::path::Path, wav: &std::path::Path) ->
 
 /// Whether the voxtype transcriber is present on PATH.
 pub fn voxtype_available() -> bool {
-    Command::new("voxtype")
+    Command::new(voxtype_bin())
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -274,6 +336,49 @@ pub fn recording_holding(path: PathBuf) -> Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voxtype_protocol_keeps_only_the_transcript() {
+        let prefix = "Loading audio file: sample.wav\nAudio format: 16000 Hz\nProcessing 32000 samples (2.00s)...\n";
+        let header = format!("{prefix}VAD backend: Energy\nVAD: 1.08s speech (44.3% of audio)\n");
+        for end in ["", "\n", "No speech detected, skipping transcription.\n"] {
+            assert_eq!(parse_voxtype(&format!("{header}{end}")).unwrap(), "");
+        }
+        for start in [prefix, &header] {
+            assert_eq!(parse_voxtype(&format!("{start}\nFront, center.\nVAD: a real note\n")).unwrap(), "Front, center.\nVAD: a real note");
+        }
+        assert!(parse_voxtype("unrecognized diagnostics").is_err());
+        assert!(parse_voxtype(&format!("{header}unexpected diagnostic")).is_err());
+    }
+
+    #[test]
+    fn recorder_survives_transient_caller_thread_but_reaps_on_drop() {
+        let child = std::thread::spawn(|| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("5");
+            spawn_recorder(cmd).unwrap()
+        }).join().unwrap();
+        let mut rec = Recording::from_child_for_test(child);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        assert!(rec.child.try_wait().unwrap().is_none());
+        rec.kill_and_reap();
+        assert!(rec.child.try_wait().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SPARK_TEST_FIXTURES with synthetic.wav and silence.wav, and host voxtype"]
+    async fn host_fixture_transcription() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = PathBuf::from(std::env::var_os("SPARK_TEST_FIXTURES").unwrap());
+        for name in ["silence.wav", "synthetic.wav"] {
+            let path = dir.path().join(name);
+            std::fs::copy(source.join(name), &path).unwrap();
+            let text = transcribe_file(&path).await.unwrap();
+            assert!(!path.exists());
+            if name == "silence.wav" { assert!(text.is_empty()); }
+            else { assert_eq!(text.chars().filter(char::is_ascii_alphabetic).collect::<String>().to_lowercase(), "frontcenter"); }
+        }
+    }
 
     #[test]
     fn interrupt_skips_a_child_that_has_already_exited() {

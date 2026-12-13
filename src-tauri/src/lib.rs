@@ -30,27 +30,18 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 
 /// Quit after the main window has saved its open edit.
 ///
-/// The microphone and wake-word listener stop at once (F-04). The main
-/// window gets `spark://quit-requested`, flushes its pending save and calls
-/// `quit_app`. If it does not answer within a few seconds, exit anyway.
+/// Never force-quit a webview with pending writes. Capture flushes its draft
+/// first and hands the request to main, which owns the final save barrier.
 fn request_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        let _ = state.wake_word.stop();
-        state.wake_word.set_yield_mic(false);
-        let rec = state.recording.lock().ok().and_then(|mut g| g.take());
-        if let Some(rec) = rec {
-            drop(rec); // Recording::Drop kills pw-record + removes the WAV
+        if commands::dictation_is_active(&state) || state.wake_word.is_capturing() || state.wake_word.is_enrolling() {
+            let _ = app.emit("spark://dictation-close-blocked", ());
+            return;
         }
     }
-    if app.emit_to("main", "spark://quit-requested", ()).is_err() {
-        app.exit(0);
-        return;
+    if let Err(error) = app.emit_to("capture", "spark://quit-requested", ()) {
+        log::error!("Unable to ask capture to save before exit: {error}");
     }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        app.exit(0);
-    });
 }
 
 pub fn apply_webkit_workaround() {
@@ -77,7 +68,7 @@ pub fn run() -> Result<(), String> {
     apply_webkit_workaround();
     let start_with_capture = std::env::args().any(|a| a == "--capture");
     let db_path = dirs::data_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .ok_or("Cannot locate a private Spark data directory")?
         .join("spark")
         .join("spark.db");
     let database = db::open(&db_path).map_err(|e| format!("failed to open spark database: {}", e))?;
@@ -139,7 +130,7 @@ pub fn run() -> Result<(), String> {
             }
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());
-            build_tray(&handle)?;
+            build_tray(handle.clone());
             if start_with_capture {
                 if let Some(w) = app.get_webview_window("capture") {
                     let _ = w.show();
@@ -164,16 +155,16 @@ pub fn run() -> Result<(), String> {
                     // microphone is active. Keep the window visible and explain.
                     api.prevent_close();
                     let _ = window.set_focus();
-                    let _ = window.emit("spark://dictation-close-blocked", ());
+                    let _ = window.app_handle().emit("spark://dictation-close-blocked", ());
                 } else if window.label() == "capture" {
                     // Closing quick-capture just hides it (keeps the app alive).
                     api.prevent_close();
-                    let _ = window.hide();
+                    let _ = window.emit_to("capture", "spark://close-capture", ());
                 } else if window.label() == "main" {
                     // Closing the main window quits the app for real: the hidden
                     // capture window must not keep the process alive (Super+W).
                     // Unique marker string so the running binary is identifiable.
-                    eprintln!("SPARK_QUIT_VIA_MAIN_CLOSE: stopping wake-word listener and exiting");
+                    // Both editors must acknowledge their saves before exiting.
                     api.prevent_close();
                     request_quit(window.app_handle());
                 }
@@ -218,6 +209,7 @@ pub fn run() -> Result<(), String> {
             commands::hide_capture,
             commands::focus_main,
             commands::quit_app,
+            commands::capture_saved,
             commands::triage_capture,
             commands::wake_word_start,
             commands::wake_word_stop,
@@ -230,48 +222,53 @@ pub fn run() -> Result<(), String> {
         .map_err(|e| format!("error while running spark: {}", e))
 }
 
-fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::TrayIconBuilder;
-    let show = MenuItem::with_id(app, "show", "Open Spark", true, None::<&str>)?;
-    let capture = MenuItem::with_id(app, "capture", "Quick capture", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &capture, &quit])?;
-    let Some(icon) = app.default_window_icon().cloned() else {
-        log::warn!("spark tray skipped: no default window icon");
-        return Ok(());
-    };
-    let _tray = TrayIconBuilder::new()
-        .icon(icon)
-        .menu(&menu)
-        .tooltip("Spark — idea capture")
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+// Speak StatusNotifierItem directly. This avoids the legacy GTK indicator
+// library and lets the watcher come online after Spark during desktop login.
+struct SparkTray(AppHandle);
+
+impl SparkTray {
+    fn open(&self, label: &str) {
+        if let Some(window) = self.0.get_webview_window(label) {
+            let _ = window.show();
+            if label == "capture" {
+                let _ = window.center();
             }
-            "capture" => {
-                if let Some(w) = app.get_webview_window("capture") {
-                    let _ = w.show();
-                    let _ = w.center();
-                    let _ = w.set_focus();
-                }
-            }
-            "quit" => {
-                // Stop any active recording before exiting so the microphone
-                // never keeps capturing after Spark closes (F-04).
-                if let Some(state) = app.try_state::<AppState>() {
-                    if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
-                        let _ = app.emit_to("main", "spark://dictation-close-blocked", ());
-                        return;
-                    }
-                }
-                request_quit(app);
-            }
-            _ => {}
-        })
-        .build(app)?;
-    Ok(())
+            let _ = window.set_focus();
+        }
+    }
+}
+
+impl ksni::Tray for SparkTray {
+    fn id(&self) -> String { "com.recursiveintell.spark".into() }
+    fn title(&self) -> String { "Spark".into() }
+    fn icon_name(&self) -> String { "spark".into() }
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        let Some(image) = self.0.default_window_icon() else { return Vec::new() };
+        let mut data = image.rgba().to_vec();
+        for pixel in data.as_chunks_mut::<4>().0 {
+            pixel.rotate_right(1); // StatusNotifierItem expects network-order ARGB.
+        }
+        vec![ksni::Icon { width: image.width() as i32, height: image.height() as i32, data }]
+    }
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip { title: "Spark".into(), description: "Idea capture".into(), ..Default::default() }
+    }
+    fn activate(&mut self, _: i32, _: i32) { self.open("main"); }
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::StandardItem;
+        vec![
+            StandardItem { label: "Open Spark".into(), activate: Box::new(|s: &mut Self| s.open("main")), ..Default::default() }.into(),
+            StandardItem { label: "Quick capture".into(), activate: Box::new(|s: &mut Self| s.open("capture")), ..Default::default() }.into(),
+            StandardItem { label: "Quit".into(), activate: Box::new(|s: &mut Self| request_quit(&s.0)), ..Default::default() }.into(),
+        ]
+    }
+}
+
+fn build_tray(app: AppHandle) {
+    use ksni::TrayMethods;
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = SparkTray(app).assume_sni_available(true).spawn().await {
+            eprintln!("spark: unable to start desktop tray: {error}");
+        }
+    });
 }

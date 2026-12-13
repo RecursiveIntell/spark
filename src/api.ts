@@ -34,6 +34,7 @@ export interface Settings {
   active_provider_id: string; active_model: string; active_cluster_id: string | null;
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   dictation_hotkey_mode: "hold" | "toggle";
+  triage_enabled: boolean;
   wake_word_enabled: boolean; wake_word_model_path: string | null;
 }
 
@@ -122,7 +123,7 @@ export const api = {
   wakeWordStart: () => invoke<string>("wake_word_start"),
   wakeWordStop: () => invoke<string>("wake_word_stop"),
   wakeWordStatus: () => invoke<WakeWordStatus>("wake_word_status"),
-  wakeWordSetConfig: (config: any) => invoke<string>("wake_word_set_config", { config }),
+  wakeWordSetConfig: (config: WakeWordStatus) => invoke<string>("wake_word_set_config", { config }),
   wakeWordEnroll: (modelPath: string, wakeWord: string, samplePaths: string[]) => invoke<string>("wake_word_enroll", { modelPath, wakeWord, samplePaths }),
   wakeWordEnrollRecord: (count: number, wakeWord: string) => invoke<string>("wake_word_enroll_record", { count, wakeWord }),
 
@@ -133,6 +134,7 @@ export const api = {
   showCapture: () => invoke<void>("show_capture"),
   hideCapture: () => invoke<void>("hide_capture"),
   focusMain: () => invoke<void>("focus_main"),
+  captureSaved: (ideaId: string, summarize: boolean) => invoke<void>("capture_saved", { ideaId, summarize }),
   quitApp: () => invoke<void>("quit_app"),
 
   // Advisory only: returns a suggested kind; never moves/tags/certifies anything.
@@ -152,19 +154,17 @@ export function onDone(fn: (d: StreamDone) => void): Promise<UnlistenFn> {
 export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
   return listen<StreamError>("spark://error", (e) => fn(e.payload));
 }
-export function onCaptured(fn: (d: { idea_id: string; summarize: boolean }) => void): Promise<UnlistenFn> {
-  return listen<{ idea_id: string; summarize: boolean }>("spark://captured", (e) => fn(e.payload));
+export function onCaptured(fn: (d: { idea_id: string; summarize: boolean; show?: boolean; quick?: boolean }) => void): Promise<UnlistenFn> {
+  return listen<{ idea_id: string; summarize: boolean; show?: boolean; quick?: boolean }>("spark://captured", (e) => fn(e.payload));
 }
 // Quick capture tells the main window which idea a "Save & Summarize" run is
 // for, so the main window can open that idea and show the stream there.
-export interface CaptureSummarize { idea_id: string; run_id: string; }
-export function announceCaptureSummarize(d: CaptureSummarize): Promise<void> {
-  return emitTo("main", "spark://capture-summarize", d);
+export function onCaptureClose(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://close-capture", () => fn(), thisWindow());
 }
-export function onCaptureSummarize(fn: (d: CaptureSummarize) => void): Promise<UnlistenFn> {
-  return listen<CaptureSummarize>("spark://capture-summarize", (e) => fn(e.payload), thisWindow());
+export function requestMainQuit(): Promise<void> {
+  return emitTo("main", "spark://quit-requested", {});
 }
-// Sent to the main window when Spark is quitting; save, then call quitApp.
 export function onQuitRequested(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://quit-requested", () => fn(), thisWindow());
 }
@@ -185,14 +185,18 @@ export function onDictationHotkeyError(fn: (message: string) => void): Promise<U
   return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload), thisWindow());
 }
 export function onWakeWordRecordingStarted(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://wake-word-recording-started", () => fn());
+  return listen("spark://wake-word-recording-started", () => fn(), thisWindow());
 }
 export function onWakeWordTranscribing(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://wake-word-transcribing", () => fn());
+  return listen("spark://wake-word-transcribing", () => fn(), thisWindow());
 }
 export function onWakeWordTranscribed(fn: (text: string) => void): Promise<UnlistenFn> {
-  return listen<string>("spark://wake-word-transcribed", (e) => fn(e.payload));
+  return listen<string>("spark://wake-word-transcribed", (e) => fn(e.payload), thisWindow());
 }
 export function onWakeWordError(fn: (message: string) => void): Promise<UnlistenFn> {
-  return listen<string>("spark://wake-word-error", (e) => fn(e.payload));
+  return listen<string>("spark://wake-word-error", (e) => fn(e.payload), thisWindow());
+}
+
+export function onWakeWordSettled(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://wake-word-settled", () => fn(), thisWindow());
 }

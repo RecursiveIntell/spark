@@ -1,5 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, announceCaptureSummarize, onCaptureSummarize, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
@@ -24,7 +24,7 @@ const S = {
   runId: null as string | null,
   // A run this window displays but did not start (quick capture's
   // "Save & Summarize"). Its errors reach no other visible window.
-  adoptedRun: null as string | null,
+  runIdea: null as string | null,
   ignoredRuns: new Set<string>(),
   streamText: "",
   recording: false,
@@ -33,7 +33,7 @@ const S = {
   saveTimer: 0 as unknown as ReturnType<typeof setTimeout>,
   dirty: false,
   editGen: 0,
-  saveInFlight: null as Promise<string> | null,
+  saveInFlight: null as Promise<void> | null,
   ideaCount: 0,
 };
 
@@ -54,7 +54,8 @@ async function applyTheme() {
     r.setProperty("--accent", t.accent);
     r.setProperty("--highlight", t.highlight);
     r.setProperty("--selection", t.selection);
-    r.setProperty("--muted", t.muted);
+    // Secondary labels still need readable contrast in low-contrast themes.
+    r.setProperty("--muted", `color-mix(in srgb, ${t.foreground} 79%, ${t.background})`);
   } catch { /* keep defaults */ }
 }
 
@@ -165,7 +166,10 @@ function buildMainLayout() {
         <button class="ghost icon" id="btn-settings" title="Settings" aria-label="Settings">⚙</button>
       </div>
     </div>
-    <div class="body">
+    <nav class="panes" aria-label="Workspace">
+      <button data-pane="ideas">Ideas</button><button data-pane="editor">Editor</button><button data-pane="summary">Summary</button>
+    </nav>
+    <div class="body" data-pane="editor">
       <div class="rail">
         <div class="rail-section-title"><span id="clusters-heading">clusters</span> <button class="ghost icon" id="btn-new-cluster" title="New cluster" aria-label="New cluster">+</button></div>
         <div class="cluster-list" id="cluster-list" role="group" aria-labelledby="clusters-heading"></div>
@@ -174,13 +178,13 @@ function buildMainLayout() {
       </div>
       <div class="editor-pane">
         <input class="editor-title" id="editor-title" placeholder="title (optional)" aria-label="Idea title" />
-        <textarea class="editor-body" id="editor-body" aria-label="Idea text" placeholder="Dump the idea here. Raw is fine — fragments, tech clusters, half-thoughts.&#10;&#10;Ctrl+Enter to distill · mic to dictate"></textarea>
+        <textarea class="editor-body" id="editor-body" aria-label="Idea text" placeholder="Write an idea or use the mic to dictate.&#10;&#10;Ctrl+Enter to summarize"></textarea>
         <div class="tag-row" id="tag-row"></div>
         <div class="editor-toolbar">
           <button class="primary btn-summarize" id="btn-summarize">✦ Summarize <span class="kbd-hint" style="opacity:.7;font-weight:400">⌃↵</span></button>
-          <button class="ghost btn-triage" id="btn-triage" title="Request a local, advisory capture-kind suggestion">Suggest kind</button>
+          <button class="ghost btn-triage" id="btn-triage" hidden title="Request a local, advisory capture-kind suggestion">Suggest kind</button>
           <select id="mode-select" title="summarize mode" aria-label="Summarize mode"></select>
-          <button class="icon btn-mic" id="btn-mic" title="Dictate (parakeet on your GPU)">🎙</button>
+          <button class="icon btn-mic" id="btn-mic" title="Dictate locally with voxtype">🎙</button>
           <span class="rec-timer" id="rec-timer"></span>
           <button class="ghost icon" id="btn-pin" title="Pin idea" aria-label="Pin idea" aria-pressed="false">📌</button>
           <button class="ghost icon" id="btn-delete" title="Delete idea" aria-label="Delete idea">🗑</button>
@@ -205,8 +209,8 @@ function buildMainLayout() {
       <span><span class="dot" id="status-dot"></span><span id="status-provider">…</span></span>
       <span id="status-count"></span>
       <div class="right">
-        <span id="status-dictation"></span>
-        <span>local-first · no telemetry</span>
+        <span id="status-wake" role="status"></span><span id="status-dictation"></span>
+        <span id="privacy-state"></span>
       </div>
     </div>
     <div class="overlay hidden" id="search-overlay">
@@ -239,6 +243,11 @@ function buildMainLayout() {
 // ---------------------------------------------------------------------------
 // rendering
 // ---------------------------------------------------------------------------
+function showPane(name: string) {
+  $(".body").dataset.pane = name;
+  document.querySelectorAll<HTMLElement>(".panes button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.pane === name)));
+}
+
 function safeColor(color: string): string {
   return /^#[0-9a-fA-F]{6}$/.test(color) ? color : "#798186";
 }
@@ -315,11 +324,11 @@ function renderIdeas() {
     return;
   }
   el.innerHTML = S.ideas.map((i) => {
-    const title = i.title || i.preview.slice(0, 40) || "Untitled";
+    const title = (i.title === "Wake: Hey Spark" ? "" : i.title) || i.preview.slice(0, 60) || "Untitled";
     const tags = i.tags.slice(0, 3).map((t) => `<span class="tag-mini">${escapeHtml(t)}</span>`).join("");
     const sum = i.summary_count > 0 ? `<span class="sum-badge">✦${i.summary_count}</span>` : "";
     const active = S.current?.id === i.id;
-    return `<div class="idea-item ${active ? "active" : ""}" data-idea="${i.id}" role="button" tabindex="0"${active ? ' aria-current="true"' : ""}>
+    return `<div class="idea-item ${active ? "active" : ""}" data-idea="${escapeHtml(i.id)}" role="button" tabindex="0"${active ? ' aria-current="true"' : ""}>
       <div class="idea-title">${i.pinned ? '<span class="pin" role="img" aria-label="pinned">📌</span>' : ""}${escapeHtml(title)}</div>
       <div class="idea-preview">${escapeHtml(i.preview)}</div>
       <div class="idea-meta">${tags}${sum}</div>
@@ -358,11 +367,11 @@ function renderTags() {
   });
   const inp = $("#tag-input") as HTMLInputElement;
   inp.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && inp.value.trim()) {
+    if (ev.key === "Enter" && !ev.ctrlKey && !ev.isComposing && inp.value.trim()) {
       ev.preventDefault();
       if (!S.current) return;
       const t = inp.value.trim().replace(/^#/, "");
-      if (!S.current.tags.includes(t)) S.current.tags.push(t);
+      if (t && !S.current.tags.includes(t)) S.current.tags.push(t);
       renderTags();
       scheduleSave();
       ($("#tag-input") as HTMLInputElement).focus();
@@ -406,32 +415,42 @@ function renderDistill() {
   const meta = $("#run-meta");
   const hist = $("#history-select") as HTMLSelectElement;
 
-  if (S.streaming) {
+  const streamingHere = S.streaming && S.runIdea === S.current?.id;
+  if (!S.summaries[S.shownSummaryIdx]) S.shownSummaryIdx = 0;
+  hist.disabled = streamingHere || !S.summaries.length;
+  ($("#btn-copy-summary") as HTMLButtonElement).disabled = streamingHere ? !S.streamText : !S.summaries.length;
+  ($("#btn-export-md") as HTMLButtonElement).disabled = !S.current;
+  meta.title = "";
+  const follow = body.scrollHeight - body.clientHeight - body.scrollTop < 40;
+  if (streamingHere) {
     hist.innerHTML = `<option>streaming…</option>`;
     body.innerHTML = `<div class="md md-cursor">${renderMarkdown(S.streamText || "…")}</div>`;
-    body.scrollTop = body.scrollHeight;
+    if (follow) body.scrollTop = body.scrollHeight;
     meta.textContent = "streaming";
     return;
   }
+  body.scrollTop = 0;
   if (S.summaries.length === 0) {
     hist.innerHTML = `<option>no runs yet</option>`;
-    body.innerHTML = `<div class="distill-empty"><span class="glyph">✦</span>Press <b>Summarize</b> (or Ctrl+Enter)<br>to distill this idea with your model.<br><br>Dictate with 🎙 — transcribed locally<br>on your GPU via parakeet.</div>`;
+    body.innerHTML = `<div class="distill-empty"><span class="glyph">✦</span>Write or dictate an idea, then choose <b>Summarize</b> or press <kbd>Ctrl+Enter</kbd>.<br><br>Your saved summaries will appear here.</div>`;
     meta.textContent = "";
     return;
   }
   hist.innerHTML = S.summaries.map((s, i) =>
-    `<option value="${i}">${s.mode} · ${new Date(s.created_at).toLocaleString()} </option>`
+    `<option value="${i}">${escapeHtml(s.mode)} · ${new Date(s.created_at).toLocaleString()} </option>`
   ).join("");
   hist.value = String(S.shownSummaryIdx);
   const s = S.summaries[S.shownSummaryIdx];
   body.innerHTML = `<div class="md">${renderMarkdown(s.content)}</div>`;
   const tok = s.tokens_out != null ? ` · ${s.tokens_out} tok` : "";
   const incomplete = s.status === "truncated" ? "⚠ INCOMPLETE · " : "";
-  meta.textContent = `${incomplete}${s.provider}/${s.model} · ${(s.latency_ms / 1000).toFixed(1)}s${tok} · ${s.prompt_hash}`;
+  meta.title = meta.textContent = `${incomplete}${s.provider}/${s.model} · ${(s.latency_ms / 1000).toFixed(1)}s${tok} · ${s.prompt_hash}`;
 }
 
 function renderStatus() {
   const p = S.providers.find((x) => x.id === S.settings?.active_provider_id);
+  $("#privacy-state").textContent = p?.kind === "ollama" && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:|\/|$)/.test(p.base_url)
+    ? "Local summaries" : "Summaries sent to selected endpoint";
   const m = S.settings?.active_model || (p?.default_model ? `${p.default_model} (default)` : "(auto)");
   $("#status-provider").textContent = p ? `${p.name} · ${m}` : "no provider";
   $("#status-count").textContent = `${S.ideaCount} ${S.ideaCount === 1 ? "idea" : "ideas"}`;
@@ -453,8 +472,22 @@ async function refreshClusters() {
   renderStatus();
 }
 
+let listSerial = 0, openSerial = 0;
+let voiceBusy = false, creating = false;
+function busyEditor() {
+  if (voiceBusy || S.recording) { toast("Finish dictation before changing ideas.", true); return true; }
+  return false;
+}
+async function saved() {
+  clearTimeout(S.saveTimer);
+  await flushSave();
+  return !S.dirty && !S.saveInFlight;
+}
 async function loadIdeas() {
-  S.ideas = await api.listIdeas(S.activeCluster);
+  const request = ++listSerial;
+  const ideas = await api.listIdeas(S.activeCluster);
+  if (request !== listSerial) return;
+  S.ideas = ideas;
   renderIdeas();
 }
 
@@ -467,25 +500,17 @@ async function openIdea(id: string) {
 }
 
 async function openIdeaInner(id: string) {
+  if (busyEditor()) return;
+  const request = ++openSerial;
+  if (!await saved() || request !== openSerial) return;
+  const gen = S.editGen;
+  const [shown, history] = await Promise.all([api.getIdea(id), api.listSummaries(id)]);
+  if (request !== openSerial || S.editGen !== gen || busyEditor()) return;
+  if (!shown) { await loadIdeas(); toast("That idea no longer exists.", true); return; }
   invalidateTriageResult();
-  await flushSave();
-  const idea = await api.getIdea(id);
-  if (!idea) {
-    // F-01: never leave the editor pointed at a deleted row.
-    await loadIdeas();
-    if (S.ideas.length > 0 && S.ideas[0].id !== id) {
-      const fallback = await api.getIdea(S.ideas[0].id);
-      if (fallback) { S.current = fallback; }
-      else { await newIdea(); return; }
-    } else {
-      await newIdea();
-      return;
-    }
-  } else {
-    S.current = idea;
-  }
-  const shown = S.current!;
-  S.summaries = await api.listSummaries(shown.id);
+  S.current = shown;
+  S.summaries = history;
+  showPane("editor");
   S.shownSummaryIdx = 0;
   ($("#editor-title") as HTMLInputElement).value = shown.title;
   ($("#editor-body") as HTMLTextAreaElement).value = shown.body;
@@ -497,12 +522,23 @@ async function openIdeaInner(id: string) {
 }
 
 async function newIdea() {
-  await flushSave();
-  const idea = await api.createIdea({ cluster_id: S.activeCluster ?? "inbox", source: "app" });
-  await refreshClusters();
-  await loadIdeas();
-  await openIdea(idea.id);
-  ($("#editor-body") as HTMLTextAreaElement).focus();
+  if (creating || busyEditor()) return;
+  creating = true;
+  try {
+    if (!await saved()) return;
+    const cluster = S.activeCluster ?? "inbox";
+    const current = S.current;
+    if (!current || current.cluster_id !== cluster || current.title || current.body || current.pinned || current.tags.length || S.summaries.length) {
+      const id = ++openSerial, gen = S.editGen;
+      const idea = await api.createIdea({ cluster_id: cluster, source: "app" });
+      await Promise.all([refreshClusters(), loadIdeas()]);
+      if (id !== openSerial || gen !== S.editGen) return;
+      await openIdea(idea.id);
+    }
+    showPane("editor");
+    $("#editor-body").focus();
+  } catch (error) { toast(`Could not create idea: ${error}`, true); }
+  finally { creating = false; }
 }
 
 // ---------------------------------------------------------------------------
@@ -531,6 +567,7 @@ function invalidateTriageResult() {
 }
 
 async function suggestCurrentKind() {
+  if (!S.settings?.triage_enabled) return;
   const result = $("#triage-result");
   const button = $("#btn-triage") as HTMLButtonElement;
   if (!S.current) {
@@ -643,6 +680,9 @@ async function keepBothIdeaVersions(
     }
     if (S.current?.id === snapshot.id) {
       S.current = current;
+      S.summaries = [];
+      S.shownSummaryIdx = 0;
+      renderDistill();
       if (S.editGen === gen) {
         S.dirty = false;
         setSaveState("saved");
@@ -663,20 +703,14 @@ async function keepBothIdeaVersions(
 }
 
 async function flushSave(): Promise<void> {
-  // Serialize writes. A caller that needs a stable state (switch/delete/export)
-  // waits for the current write, then drains any newer dirty generation.
-  if (S.saveInFlight) {
-    const inFlight = S.saveInFlight;
-    try {
-      await inFlight;
-    } catch {
-      // The owning flush reports the failure. A waiter must not create an
-      // unhandled rejection or turn a failed write into an immediate retry loop.
-      return;
-    }
-    if (S.dirty) return flushSave();
-    return;
-  }
+  // Wait for the entire write, including conflict recovery, not just its IPC.
+  if (S.saveInFlight) return S.saveInFlight;
+  const saving = writeGeneration();
+  S.saveInFlight = saving;
+  try { await saving; } finally { S.saveInFlight = null; }
+}
+
+async function writeGeneration(): Promise<void> {
   if (!S.current || !S.dirty) return;
   const idea = S.current;
   const gen = S.editGen;
@@ -693,7 +727,6 @@ async function flushSave(): Promise<void> {
   idea.body = snapshot.body;
   setSaveState("saving");
   const write = api.updateIdea(snapshot);
-  S.saveInFlight = write;
   let recoveredId: string | undefined;
   try {
     const updatedAt = await write;
@@ -724,8 +757,6 @@ async function flushSave(): Promise<void> {
       setSaveState("dirty");
       toast(`save failed: ${msg}`, true);
     }
-  } finally {
-    if (S.saveInFlight === write) S.saveInFlight = null;
   }
   const retryId = saveRetryTarget(
     snapshot.id,
@@ -733,7 +764,7 @@ async function flushSave(): Promise<void> {
     S.editGen !== gen,
     recoveredId,
   );
-  if (S.dirty && retryId && S.current?.id === retryId) return flushSave();
+  if (S.dirty && retryId && S.current?.id === retryId) return writeGeneration();
 }
 
 /// F-01: re-home an orphaned buffer into a new idea so nothing typed is lost.
@@ -800,6 +831,7 @@ let summarizeStarting = false;
 
 async function startSummarize() {
   if (S.streaming) return startSummarizeAttempt(false);
+  if (busyEditor()) return;
   if (summarizeStarting) return;
   summarizeStarting = true;
   try {
@@ -824,8 +856,7 @@ async function startSummarizeAttempt(recoveryAttempted: boolean) {
     return;
   }
   if (!S.current) { await newIdea(); }
-  await flushSave();
-  if (!S.current) return;
+  if (!await saved() || !S.current) return;
 
   // Snapshot the selected identity and editor text before the first async call.
   // The backend lookup is authoritative; a UI preflight would only add another
@@ -861,6 +892,9 @@ async function startSummarizeAttempt(recoveryAttempted: boolean) {
       // Generate the id before invoke: stream events may arrive during await.
       const runId = crypto.randomUUID();
       S.runId = runId;
+        S.runIdea = ideaId;
+        showPane("summary");
+        $("#distill-body").scrollTop = 0;
       const btn = $("#btn-summarize");
       btn.classList.add("streaming");
       btn.innerHTML = "◼ Stop";
@@ -877,7 +911,7 @@ async function startSummarizeAttempt(recoveryAttempted: boolean) {
       } catch (error) {
         S.ignoredRuns.add(runId);
         setTimeout(() => S.ignoredRuns.delete(runId), 60_000);
-        endStream();
+          if (S.runId === runId) { endStream(); renderDistill(); }
         throw error;
       }
     },
@@ -904,22 +938,11 @@ async function startSummarizeAttempt(recoveryAttempted: boolean) {
   }
 }
 
-function adoptRun(runId: string) {
-  if (S.streaming && S.runId === runId) return;
-  S.streaming = true;
-  S.runId = runId;
-  S.adoptedRun = runId;
-  S.streamText = "";
-  const btn = $("#btn-summarize");
-  btn.classList.add("streaming");
-  btn.innerHTML = "◼ Stop";
-  renderDistill();
-}
-
 function endStream() {
+  if (S.runIdea === S.current?.id && !S.streamText) showPane("editor");
   S.streaming = false;
   S.runId = null;
-  S.adoptedRun = null;
+  S.runIdea = null;
   const btn = $("#btn-summarize");
   btn.classList.remove("streaming");
   btn.innerHTML = `✦ Summarize <span class="kbd-hint" style="opacity:.7;font-weight:400">⌃↵</span>`;
@@ -929,6 +952,7 @@ function endStream() {
 // dictation
 // ---------------------------------------------------------------------------
 async function toggleDictation() {
+  if (voiceBusy && !S.recording) return;
   if (S.recording) {
     S.recording = false;
     clearInterval(S.recTimer);
@@ -937,7 +961,7 @@ async function toggleDictation() {
     btn.classList.remove("recording");
     btn.textContent = "🎙";
     btn.disabled = true;
-    $("#status-dictation").textContent = "transcribing on GPU…";
+    $("#status-dictation").textContent = "Transcribing locally…";
     try {
       const res = await api.stopDictation();
       if (res.text && S.current) {
@@ -952,6 +976,7 @@ async function toggleDictation() {
     } catch (err) {
       toast(`dictation failed: ${err}`, true);
     } finally {
+      voiceBusy = false;
       btn.disabled = false;
       $("#status-dictation").textContent = "";
     }
@@ -959,8 +984,11 @@ async function toggleDictation() {
   }
   // start
   if (!S.current) await newIdea();
+  if (!S.current || voiceBusy) return;
+  voiceBusy = true;
   try {
     await api.startDictation();
+    voiceBusy = true;
     S.recording = true;
     S.recStart = Date.now();
     const btn = $("#btn-mic") as HTMLButtonElement;
@@ -972,6 +1000,7 @@ async function toggleDictation() {
     }, 500);
     $("#status-dictation").textContent = "● recording — press 🎙 again to stop";
   } catch (err) {
+    voiceBusy = false;
     toast(`cannot record: ${err}`, true);
   }
 }
@@ -980,16 +1009,28 @@ async function toggleDictation() {
 // search palette
 // ---------------------------------------------------------------------------
 let searchHits: { id: string }[] = [];
-let searchSel = 0;
+let searchSel = 0, searchSerial = 0;
+let searchDebounce: ReturnType<typeof setTimeout>;
+let searchTask: Promise<void> | undefined;
+function resetSearch() {
+  clearTimeout(searchDebounce);
+  searchSerial++;
+  searchTask = undefined;
+  searchHits = [];
+  searchSel = 0;
+  $("#search-results").replaceChildren();
+  markSearchSelection();
+}
 
 function openSearch() {
+  resetSearch();
   showOverlay("search-overlay");
   const inp = $("#search-input") as HTMLInputElement;
   inp.value = "";
   $("#search-results").innerHTML = `<div class="search-empty">Type to search titles, bodies, and tags.</div>`;
   inp.focus();
 }
-function closeSearch() { hideOverlay("search-overlay"); }
+function closeSearch() { resetSearch(); hideOverlay("search-overlay"); }
 
 function markSearchSelection() {
   const inp = $("#search-input");
@@ -1004,6 +1045,7 @@ function markSearchSelection() {
 }
 
 async function runSearch(q: string) {
+  const ticket = ++searchSerial;
   const box = $("#search-results");
   if (!q.trim()) {
     box.innerHTML = `<div class="search-empty">Type to search titles, bodies, and tags.</div>`;
@@ -1013,7 +1055,9 @@ async function runSearch(q: string) {
   let hits: Awaited<ReturnType<typeof api.search>>;
   try {
     hits = await api.search(q);
+    if (ticket !== searchSerial) return;
   } catch (err) {
+    if (ticket !== searchSerial) return;
     box.innerHTML = `<div class="search-empty">Search failed: ${escapeHtml(String(err))}</div>`;
     searchHits = [];
     return;
@@ -1060,7 +1104,7 @@ async function renderSettings() {
   const providers = await api.listProviders();
   S.providers = providers;
   const cards = providers.map((p) => `
-    <div class="provider-card" data-provider="${p.id}">
+    <div class="provider-card" data-provider="${escapeHtml(p.id)}">
       <div class="p-head">
         <span class="p-name">${escapeHtml(p.name)}</span>
         <span class="p-kind">${p.kind === "ollama" ? "local" : "openai-compatible"}</span>
@@ -1089,6 +1133,14 @@ async function renderSettings() {
         Groq (api.groq.com/openai/v1), Gemini (generativelanguage.googleapis.com/v1beta/openai).
         Keys stay in the local DB (file perms 0600) and are only sent to the configured base URL.
       </div>
+    </div>
+    <div class="settings-section">
+      <h3>Optional tools</h3>
+      <div class="settings-row">
+        <input id="triage-opt-in" type="checkbox" ${S.settings?.triage_enabled ? "checked" : ""} />
+        <label for="triage-opt-in">Show “Suggest kind” in the editor</label>
+      </div>
+      <p>Uses local TEV models only when clicked. Not needed for capture or summaries.</p>
     </div>
     <div class="settings-section">
       <h3>Appearance</h3>
@@ -1121,9 +1173,9 @@ async function renderSettings() {
       </div>
       <div class="settings-row">
         <button class="ghost" id="ww-start">Start listener</button>
-        <button class="ghost" id="ww-stop">Stop listener</button>
+        <button class="ghost" id="ww-stop">Pause until restart</button>
       </div>
-      <div style="font-size:11px;color:var(--muted)">Records a spectral template from five samples of the phrase you say. The listener starts a capture only when live audio matches that template — not on any speech. This is not a neural keyword model; a similar sound can still match. A hit is saved as a new Inbox idea. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
+      <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” followed by your note without a long pause. When enabled, Spark listens at startup. A sound match triggers local transcription. Only a transcript starting with the phrase and followed by a note is saved to the Inbox. Recognition can miss or mishear speech. Uncheck to stop listening across restarts. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
     </div>
     <div class="settings-section">
       <h3>Global shortcuts</h3>
@@ -1149,7 +1201,7 @@ async function renderSettings() {
           <option value="toggle" ${S.settings?.dictation_hotkey_mode === "toggle" ? "selected" : ""}>Toggle to talk (press to start, press again to stop)</option>
         </select>
       </div>
-      <div style="font-size:11px;color:var(--muted)">The desktop portal asks you to choose a key. It is active only while this Spark process runs; click Change again after restarting Spark. Spark does not edit Hyprland bindings.</div>
+      <div style="font-size:11px;color:var(--muted)">Hyprland shortcuts are managed in your desktop configuration. Portal shortcuts apply to this session. Avoid binding the same key twice.</div>
     </div>
     <div class="settings-section kbd-help">
       <h3>Keyboard</h3>
@@ -1160,7 +1212,7 @@ async function renderSettings() {
         <tr><td><kbd>Ctrl+S</kbd></td><td>Force save</td></tr>
         <tr><td><kbd>Ctrl+Shift+C</kbd></td><td>Copy summary</td></tr>
         <tr><td><kbd>Ctrl+1…6</kbd></td><td>Switch mode</td></tr>
-        <tr><td><kbd>Super+I</kbd></td><td>Quick capture (portal)</td></tr>
+        <tr><td><kbd>Super+Alt+I</kbd></td><td>Quick capture (suggested)</td></tr>
         <tr><td><kbd>Super+Shift+D</kbd></td><td>Dictation hold (portal)</td></tr>
         <tr><td><kbd>Super+Alt+D</kbd></td><td>Dictation toggle (portal)</td></tr>
       </table>
@@ -1177,6 +1229,7 @@ async function renderSettings() {
       const keyEl = card.querySelector(".p-key") as HTMLInputElement | null;
       const key = keyEl?.value.trim() || undefined;
       try {
+        if (p.has_key && url !== p.base_url && !key && !confirm("Changing the endpoint clears its stored key. Continue?")) return;
         await api.upsertProvider({ id, kind: p.kind, name: p.name, base_url: url, default_model: model, api_key: key });
         toast(`${p.name} saved`);
         await refreshProviders();
@@ -1188,6 +1241,8 @@ async function renderSettings() {
       result.textContent = "testing…";
       try {
         const model = (card.querySelector(".p-model") as HTMLInputElement).value.trim() || undefined;
+        if ((card.querySelector(".p-url") as HTMLInputElement).value.trim() !== p.base_url ||
+            (card.querySelector(".p-key") as HTMLInputElement | null)?.value) throw new Error("Save the new endpoint and key before testing.");
         const msg = await api.testProvider(id, model);
         result.textContent = msg;
       } catch (err) {
@@ -1232,10 +1287,24 @@ async function renderSettings() {
   try {
     const st = await api.dictationStatus();
     di.innerHTML = st.recorder_available && st.transcriber_available
-      ? `Ready: <b>pw-record</b> → <b>voxtype transcribe</b> (your configured model on the Vulkan GPU).<br>
+      ? `Ready: <b>pw-record</b> → <b>voxtype transcribe</b> (your configured local model).<br>
          Press 🎙 to record as long as you like; press again to stop & transcribe into the buffer.`
       : `Unavailable: recorder=${st.recorder_available}, transcriber=${st.transcriber_available}. Install pipewire + voxtype.`;
   } catch { di.textContent = "status check failed"; }
+
+  const triage = body.querySelector<HTMLInputElement>("#triage-opt-in")!;
+  triage.addEventListener("change", async () => {
+    triage.disabled = true;
+    try {
+      await api.setSetting("triage_enabled", triage.checked ? "1" : "0");
+      if (S.settings) S.settings.triage_enabled = triage.checked;
+      $("#btn-triage").hidden = !triage.checked;
+      if (!triage.checked) invalidateTriageResult();
+    } catch (err) {
+      triage.checked = !!S.settings?.triage_enabled;
+      toast(`Could not save suggestion setting: ${err}`, true);
+    } finally { triage.disabled = false; }
+  });
 
   // Global shortcuts status
   async function updateShortcutTriggers() {
@@ -1245,7 +1314,8 @@ async function renderSettings() {
       const scEl = body.querySelector("#sc-trigger") as HTMLElement;
       const dhEl = body.querySelector("#dh-trigger") as HTMLElement;
       const dtEl = body.querySelector("#dt-trigger") as HTMLElement;
-      scEl.textContent = map["quick-capture"] || "not bound";
+      scEl.textContent = [map["desktop-capture"], map["quick-capture"]].filter(Boolean).join(" · ") || "Not configured";
+      (body.querySelector("#configure-sc") as HTMLButtonElement).hidden = !!map["desktop-capture"];
       dhEl.textContent = map["dictation-hold"] || "not bound";
       dtEl.textContent = map["dictation-toggle"] || "not bound";
     } catch { /* ignore */ }
@@ -1285,7 +1355,7 @@ async function renderSettings() {
   wwEnabled.addEventListener("change", async () => {
     try {
       // Persist via the plain settings key AND sync the live manager.
-      await api.setSetting("wake_word_enabled", wwEnabled.checked ? "1" : "0");
+      wwEnabled.disabled = true;
       const current = await api.wakeWordStatus();
       await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
       // Re-read from DB so the checkbox reflects persisted truth, not hope.
@@ -1297,7 +1367,7 @@ async function renderSettings() {
       S.settings = await api.getSettings().catch(() => S.settings);
       wwEnabled.checked = !!S.settings?.wake_word_enabled;
       toast(`could not save wake word setting: ${err}`, true);
-    }
+    } finally { wwEnabled.disabled = false; await updateWakeWordStatus(); }
   });
 
   body.querySelector("#ww-enroll")!.addEventListener("click", async () => {
@@ -1311,7 +1381,7 @@ async function renderSettings() {
       await updateWakeWordStatus();
     } catch (err) {
       toast(`enrollment failed: ${err}`, true);
-    } finally { btn.disabled = false; }
+    } finally { await updateWakeWordStatus(); }
   });
 
   body.querySelector("#ww-start")!.addEventListener("click", async () => {
@@ -1323,7 +1393,7 @@ async function renderSettings() {
       await updateWakeWordStatus();
     } catch (err) {
       toast(`start failed: ${err}`, true);
-    } finally { btn.disabled = false; }
+    } finally { await updateWakeWordStatus(); }
   });
 
   body.querySelector("#ww-stop")!.addEventListener("click", async () => {
@@ -1335,7 +1405,7 @@ async function renderSettings() {
       await updateWakeWordStatus();
     } catch (err) {
       toast(`stop failed: ${err}`, true);
-    } finally { btn.disabled = false; }
+    } finally { await updateWakeWordStatus(); }
   });
 
   async function updateWakeWordStatus() {
@@ -1344,13 +1414,18 @@ async function renderSettings() {
       const statusEl = body.querySelector("#ww-status") as HTMLElement;
       const modelEl = body.querySelector("#ww-model") as HTMLElement;
       const enabledEl = body.querySelector("#ww-enabled") as HTMLInputElement;
-      statusEl.textContent = status.state;
+      const idle = status.state === "Idle";
+      $("#status-wake").textContent = idle ? "" : `Voice: ${status.state}`;
+      statusEl.textContent = idle ? (status.enabled ? "Paused until restart" : "Off") : status.state;
+      (body.querySelector("#ww-start") as HTMLButtonElement).disabled = !idle || !status.has_model || !status.enabled;
+      (body.querySelector("#ww-stop") as HTMLButtonElement).disabled = idle;
+      (body.querySelector("#ww-enroll") as HTMLButtonElement).disabled = !idle;
       modelEl.textContent = status.has_model 
         ? (status.model_path ? status.model_path.split("/").pop()! : "enrolled") 
         : "not enrolled";
       // Only sync the checkbox from the persisted setting, never from manager state.
       if (S.settings) enabledEl.checked = !!S.settings.wake_word_enabled;
-    } catch { /* ignore */ }
+    } catch { $("#ww-status").textContent = "Status unavailable"; }
   }
 
   await updateWakeWordStatus();
@@ -1361,17 +1436,24 @@ async function refreshProviders() {
   S.settings = await api.getSettings();
   renderProviderPicker();
   renderStatus();
-  await loadModelsForActive();
+  void loadModelsForActive();
 }
 
+let modelEpoch = 0;
 async function loadModelsForActive() {
   const pid = S.settings?.active_provider_id;
+  const epoch = ++modelEpoch;
   if (!pid) return;
-  try {
-    S.models = await api.listModels(pid);
-  } catch {
-    S.models = [];
-  }
+  let models: ModelInfo[] = [], error = "";
+  try { models = await api.listModels(pid); } catch (err) { error = String(err); }
+  if (epoch !== modelEpoch || pid !== S.settings?.active_provider_id) return;
+  S.models = models;
+  const selected = S.settings.active_model;
+  const missing = !!selected && !models.some(m => m.id === selected) && pid === "ollama";
+  const hint = error ? `Model list unavailable: ${error}` : missing ? `Selected model not installed: ${selected}` : "";
+  $("#status-dot").classList.toggle("err", !!hint);
+  $("#status-provider").title = hint;
+  $("#model-select").title = hint || "Model";
   renderModelPicker();
 }
 
@@ -1384,13 +1466,13 @@ function buildCaptureLayout() {
     <div class="capture-wrap">
       <div class="capture-head" data-tauri-drag-region>
         <div class="brand"><span class="spark-glyph">✦</span> quick capture</div>
-        <span class="hint">Esc closes · saves to Inbox</span>
+        <span class="hint">Esc saves to Inbox and closes</span>
       </div>
       <textarea class="capture-body" id="capture-text" aria-label="Quick capture text" placeholder="Say it or type it — Ctrl+Enter saves & distills…"></textarea>
       <div class="capture-actions">
         <button class="icon btn-mic" id="cap-mic" title="Dictate" aria-label="Dictate">🎙</button>
         <span class="rec-timer" id="cap-rec-timer"></span>
-        <span class="capture-status" id="cap-status"></span>
+        <span class="capture-status" id="cap-status" role="status"></span>
         <span class="spacer"></span>
         <button id="cap-save">Save</button>
         <button class="primary" id="cap-save-summarize">Save & Summarize ⌃↵</button>
@@ -1403,24 +1485,26 @@ function buildCaptureLayout() {
 
   // An empty box is not bound to any note: closing it must not leave the
   // next capture pointed at an older idea.
-  function hideEmptyCapture() {
+  async function hideEmptyCapture() {
     delete ta.dataset.ideaId;
     delete ta.dataset.ideaUpdatedAt;
-    void api.hideCapture();
+    await api.hideCapture();
   }
 
   let capSaving = false;
   async function saveCapture(andSummarize: boolean) {
-    if (capSaving) return;
+    if (capSaving) return false;
     // The transcript is still coming; saving now would drop it or bind it to
     // an emptied box.
     if (capRecording || ($("#cap-mic") as HTMLButtonElement).disabled) {
       toast("Stop dictation before saving.", true);
       return;
     }
-    const text = ta.value.trim();
-    if (!text) { hideEmptyCapture(); return; }
+    const text = ta.value;
+    if (!text.trim()) { await hideEmptyCapture(); return true; }
     capSaving = true;
+    ta.readOnly = true;
+    $(".capture-actions").inert = true;
     try {
       let id = ta.dataset.ideaId;
       const expectedUpdatedAt = ta.dataset.ideaUpdatedAt;
@@ -1451,33 +1535,34 @@ function buildCaptureLayout() {
         const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey" });
         id = idea.id;
       }
-      if (andSummarize) {
-        const settings = await api.getSettings();
-        const runId = crypto.randomUUID();
-        // Tell the main window first so it opens this idea and shows the
-        // stream there, not in whatever idea it has open.
-        await announceCaptureSummarize({ idea_id: id, run_id: runId }).catch(() => {});
-        // Fire-and-forget: the backend streams to ALL windows; the main window
-        // follows the run. Do not await here — that would block the capture UI
-        // for the entire generation and hide the window only at the end.
-        void api.summarize({
-          idea_id: id,
-          mode: settings.summarize_mode_default || "distill",
-          run_id: runId,
-        }).catch((err) => toast(`saved, but summarize failed: ${err}`, true));
-        await api.focusMain();
-      }
+      // A failed focus/hide/notification must not re-insert a committed note.
       ta.value = "";
       delete ta.dataset.ideaId;
       delete ta.dataset.ideaUpdatedAt;
-      void api.hideCapture();
+      try {
+        await api.captureSaved(id, andSummarize);
+        if (andSummarize) await api.focusMain();
+        await api.hideCapture();
+      } catch (err) { toast(`Saved to Inbox. Check the main window: ${err}`, true); }
+      return true;
     } catch (err) {
-      toast(`save failed: ${String(err)}`, true);
+      toast(`Save failed: ${String(err)}`, true);
+      return false;
     } finally {
       capSaving = false;
+      ta.readOnly = false;
+      $(".capture-actions").inert = false;
     }
   }
 
+  void onCaptureClose(() => void saveCapture(false));
+  void onQuitRequested(async () => {
+    if (capSaving || capRecording || ($("#cap-mic") as HTMLButtonElement).disabled) {
+      toast("Finish the current capture before quitting.", true); return;
+    }
+    if (!ta.value.trim() || await saveCapture(false)) await requestMainQuit();
+  });
+  window.addEventListener("focus", () => ta.focus());
   $("#cap-save").addEventListener("click", () => void saveCapture(false));
   $("#cap-save-summarize").addEventListener("click", () => void saveCapture(true));
 
@@ -1495,14 +1580,14 @@ function buildCaptureLayout() {
       const s = Math.floor((Date.now() - capStart) / 1000);
       $("#cap-rec-timer").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
     }, 500);
-    $("#cap-status").textContent = "● recording — release shortcut to transcribe";
+    $("#cap-status").textContent = "● Recording — stop with the shortcut or mic";
   });
   void onDictationHotkeyTranscribing(() => {
     capRecording = false; clearInterval(capTimer);
     $("#cap-rec-timer").textContent = "";
     const btn = $("#cap-mic") as HTMLButtonElement;
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = true;
-    $("#cap-status").textContent = "transcribing on GPU…";
+    $("#cap-status").textContent = "Transcribing locally…";
   });
   void onDictationHotkeyStopped((result) => {
     capRecording = false; clearInterval(capTimer);
@@ -1533,7 +1618,7 @@ function buildCaptureLayout() {
       btn.classList.remove("recording");
       btn.textContent = "🎙";
       btn.disabled = true;
-      $("#cap-status").textContent = "transcribing on GPU…";
+      $("#cap-status").textContent = "Transcribing locally…";
       try {
         const res = await api.stopDictation();
         if (res.text) {
@@ -1546,6 +1631,7 @@ function buildCaptureLayout() {
       ta.focus();
       return;
     }
+    btn.disabled = true;
     try {
       await api.startDictation();
       capRecording = true;
@@ -1557,15 +1643,15 @@ function buildCaptureLayout() {
         $("#cap-rec-timer").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
       }, 500);
       $("#cap-status").textContent = "● recording";
-    } catch (err) { toast(`cannot record: ${err}`, true); }
+    } catch (err) { toast(`cannot record: ${err}`, true); } finally { btn.disabled = false; }
   });
 
   void onDictationCloseBlocked(() => toast("Dictation/transcription is still active; wait before closing quick capture.", true));
 
   document.addEventListener("keydown", (ev) => {
+    if (ev.isComposing || capSaving || ev.repeat) return;
     if (ev.key === "Escape") {
-      if (ev.repeat) return;
-      const action = captureEscapeAction(ta.value, capRecording);
+      const action = captureEscapeAction(ta.value, capRecording || ($("#cap-mic") as HTMLButtonElement).disabled);
       if (action === "block-recording") {
         toast("Stop dictation before closing quick capture.", true);
         return;
@@ -1581,8 +1667,9 @@ function buildCaptureLayout() {
   // window owns CLI-triggered summarization; doing it here too would duplicate
   // summaries because Tauri broadcasts the event to every window.
   void onCaptured(async (d) => {
+    if (!d.show || capSaving || capRecording) return;
     const idea = await api.getIdea(d.idea_id);
-    if (!idea) return;
+    if (!idea || capSaving || capRecording) return;
     if (!shouldAdoptCaptureIdea({
       source: "event",
       currentText: ta.value,
@@ -1602,6 +1689,8 @@ function buildCaptureLayout() {
 // ---------------------------------------------------------------------------
 async function initMain() {
   buildMainLayout();
+  showPane("editor");
+  document.querySelectorAll<HTMLElement>(".panes button").forEach(btn => btn.onclick = () => showPane(btn.dataset.pane!));
   await applyTheme();
 
   S.modes = await api.listModes();
@@ -1624,6 +1713,7 @@ async function initMain() {
   void onDictationCloseBlocked(() => toast("Dictation/transcription is still active; wait before closing Spark.", true));
   void onDictationHotkeyStarted(() => {
     if (S.recording) return;
+    voiceBusy = true;
     S.recording = true;
     S.recStart = Date.now();
     const btn = $("#btn-mic") as HTMLButtonElement;
@@ -1633,14 +1723,15 @@ async function initMain() {
       const s = Math.floor((Date.now() - S.recStart) / 1000);
       $("#rec-timer").textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
     }, 500);
-    $("#status-dictation").textContent = "● recording — release shortcut to transcribe";
+    $("#status-dictation").textContent = "● Recording — stop with the shortcut or mic";
   });
   void onDictationHotkeyTranscribing(() => {
+    voiceBusy = true;
     S.recording = false; clearInterval(S.recTimer);
     $("#rec-timer").textContent = "";
     const btn = $("#btn-mic") as HTMLButtonElement;
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = true;
-    $("#status-dictation").textContent = "transcribing on GPU…";
+    $("#status-dictation").textContent = "Transcribing locally…";
   });
   void onDictationHotkeyStopped((result) => {
     S.recording = false;
@@ -1648,6 +1739,7 @@ async function initMain() {
     $("#rec-timer").textContent = "";
     const btn = $("#btn-mic") as HTMLButtonElement;
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
+    voiceBusy = false;
     $("#status-dictation").textContent = "";
     if (result.text && S.current) {
       const ta = $("#editor-body") as HTMLTextAreaElement;
@@ -1663,110 +1755,80 @@ async function initMain() {
     $("#rec-timer").textContent = "";
     const btn = $("#btn-mic") as HTMLButtonElement;
     btn.classList.remove("recording"); btn.textContent = "🎙"; btn.disabled = false;
+    voiceBusy = false;
     $("#status-dictation").textContent = "";
     toast(`dictation shortcut: ${message}`, true);
   });
-  void onWakeWordRecordingStarted(() => {
-    toast("enrolled voice matched — capturing…");
-    $("#status-dictation").textContent = "● enrolled-voice capture";
-  });
-  void onWakeWordTranscribing(() => {
-    $("#status-dictation").textContent = "transcribing on GPU…";
-  });
-  void onWakeWordTranscribed(() => {
-    $("#status-dictation").textContent = "";
-  });
+  const showVoiceState = async () => {
+    try {
+      const { state, enabled } = await api.wakeWordStatus();
+      $("#status-wake").textContent = state === "Idle" ? (enabled ? "Voice paused" : "") : `Voice: ${state}`;
+      const status = document.getElementById("ww-status");
+      if (status && state !== "Idle") status.textContent = state;
+    } catch { $("#status-wake").textContent = "Voice status unavailable"; }
+  };
+  void onWakeWordRecordingStarted(() => void showVoiceState());
+  void onWakeWordTranscribing(() => void showVoiceState());
+  void onWakeWordSettled(() => void showVoiceState());
+  void onWakeWordTranscribed(() => toast("Voice note saved to Inbox"));
   void onWakeWordError((message) => {
-    $("#status-dictation").textContent = "";
+    void showVoiceState();
     toast(`wake word: ${message}`, true);
   });
+  void showVoiceState();
 
   // streaming events
-  void onToken((t) => {
-    if (S.ignoredRuns.has(t.run_id)) return;
-    if (S.streaming && t.run_id === S.runId) {
-      S.streamText += t.delta;
-      renderDistill();
-      return;
-    }
-    // Idle main window: adopt a foreign run (quick capture) for live display.
-    if (!S.streaming) {
-      adoptRun(t.run_id);
-      S.streamText = t.delta;
-      renderDistill();
-    }
+  let frame = 0;
+  await onToken((t) => {
+    if (t.run_id !== S.runId || !S.streaming || S.ignoredRuns.has(t.run_id)) return;
+    S.streamText += t.delta;
+    if (!frame) frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (S.streaming && S.current?.id === S.runIdea) renderDistill();
+    });
   });
-  void onDone(async (d) => {
+  await onDone(async (d) => {
     if (S.ignoredRuns.delete(d.run_id)) return;
-    if (S.runId && d.run_id === S.runId) {
-      // Our own run finished.
-      endStream();
-      if (S.current && d.summary.idea_id === S.current.id) {
-        S.summaries = await api.listSummaries(S.current.id);
+    if (S.runId === d.run_id) { endStream(); renderDistill(); }
+    if (d.summary.idea_id === S.current?.id) {
+      const history = await api.listSummaries(d.summary.idea_id);
+      if (d.summary.idea_id === S.current?.id) {
+        S.summaries = history;
         S.shownSummaryIdx = 0;
+        renderDistill();
       }
-      renderDistill();
-      await loadIdeas();
-      toast(d.summary.status === "truncated" ? "provider stream ended early — summary may be incomplete" : "distillation complete", d.summary.status === "truncated");
-      return;
     }
-    if (S.streaming) return; // a different run is active in this window; ignore foreign completion
-    // Foreign run (e.g. quick-capture "Save & Summarize"): follow it so the
-    // result is actually visible in the main window.
-    await refreshClusters();
     await loadIdeas();
-    await openIdea(d.summary.idea_id);
-    toast(d.summary.status === "truncated" ? "provider stream ended early — summary may be incomplete" : "distillation complete", d.summary.status === "truncated");
+    const incomplete = d.summary.status === "truncated";
+    toast(incomplete ? "The provider ended early. This summary may be incomplete." : "Summary saved", incomplete);
   });
-  void onError((d) => {
-    if (S.ignoredRuns.delete(d.run_id)) return;
-    // Only end the stream this window is displaying; foreign errors are
-    // surfaced as a toast without touching our state.
-    if (S.runId === d.run_id && S.adoptedRun === d.run_id) {
-      // Started in quick capture, which is hidden by now: report it here.
-      endStream();
-      renderDistill();
-      if (d.message !== "cancelled") toast(`summarize failed: ${d.message}`, true);
-      return;
-    }
-    if (S.runId === d.run_id) {
-      // The matching summarize() invocation will render its rejection. Mark
-      // this run so a later/delayed event cannot create a duplicate toast.
-      S.ignoredRuns.add(d.run_id);
-      setTimeout(() => S.ignoredRuns.delete(d.run_id), 60_000);
-      endStream();
-      renderDistill();
-      return;
-    }
-    if (d.message !== "cancelled") toast(`stream error: ${d.message}`, true);
+  await onError((d) => {
+    if (S.runId === d.run_id) { endStream(); renderDistill(); }
+    // The initiating invocation reports errors, including pre-stream failures.
   });
-  void onCaptureSummarize(async (d) => {
-    if (S.streaming && S.runId !== d.run_id) {
-      toast("captured; its summary is running in the background");
-      return;
-    }
-    adoptRun(d.run_id);
-    await refreshClusters();
-    await loadIdeas();
-    await openIdea(d.idea_id);
-  });
-  void onCaptured(async (d) => {
-    await refreshClusters();
-    await loadIdeas();
-    await openIdea(d.idea_id);
-    toast("captured to Inbox");
+  await onCaptured(async d => {
+    const generation = S.editGen, selection = openSerial;
+    await Promise.all([refreshClusters(), loadIdeas()]);
+    if (!d.quick && !d.show && !d.summarize) return;
+    const canSelect = generation === S.editGen && selection === openSerial && !S.dirty && !S.streaming && !voiceBusy;
+    if (d.quick && d.summarize && canSelect) await openIdea(d.idea_id);
+    else if (d.quick && S.current?.id === d.idea_id && canSelect) await openIdea(d.idea_id);
     if (d.summarize) {
-      // startSummarize stops a running stream; a capture must not cancel it.
-      if (S.streaming || summarizeStarting) toast("captured; summarize it after the current run finishes");
-      else void startSummarize();
-    }
+      if (d.quick && S.current?.id === d.idea_id && !S.streaming && !summarizeStarting && !S.dirty) {
+        void startSummarize();
+      } else {
+        // CLI/background work must never pick up whichever editor happens to be open.
+        void api.summarize({ idea_id: d.idea_id, mode: S.mode, run_id: crypto.randomUUID() })
+          .catch(err => toast(`Saved to Inbox, but summary failed: ${err}`, true));
+      }
+    } else toast("Saved to Inbox");
   });
 
-  // editor events
   $("#editor-title").addEventListener("input", scheduleSave);
   $("#editor-body").addEventListener("input", scheduleSave);
   $("#editor-title").addEventListener("input", invalidateTriageResult);
   $("#editor-body").addEventListener("input", invalidateTriageResult);
+  $("#btn-triage").hidden = !S.settings?.triage_enabled;
   $("#btn-triage").addEventListener("click", () => void suggestCurrentKind());
   $("#btn-summarize").addEventListener("click", () => void startSummarize());
   $("#btn-mic").addEventListener("click", () => void toggleDictation());
@@ -1811,17 +1873,19 @@ async function initMain() {
     await loadIdeas();
   });
   $("#btn-delete").addEventListener("click", async () => {
-    if (!S.current) return;
-    if (!confirm("Delete this idea and its summaries?")) return;
-    await flushSave();
-    if (!S.current) return;
+    if (!S.current || busyEditor()) return;
     const id = S.current.id;
+    if (S.streaming && S.runIdea === id) { toast("Stop summarizing this idea before deleting it.", true); return; }
+    if (!confirm("Delete this idea and its summaries?")) return;
+    if (!await saved() || S.current?.id !== id) return;
+    $(".editor-pane").inert = true;
     try {
       await api.deleteIdea(id);
     } catch (err) {
       toast(`could not delete idea: ${err}`, true);
       return;
-    }
+    } finally { $(".editor-pane").inert = false; }
+    if (S.current?.id !== id) { await refreshClusters(); await loadIdeas(); return; }
     if (S.current?.id === id) {
       S.current = null;
       S.dirty = false;
@@ -1846,22 +1910,35 @@ async function initMain() {
   });
   $("#provider-select").addEventListener("change", async (ev) => {
     const pid = (ev.target as HTMLSelectElement).value;
-    await api.setSetting("active_provider_id", pid);
-    // A model name from the previous provider means nothing to this one.
-    await api.setSetting("active_model", "");
-    S.settings = await api.getSettings();
-    await loadModelsForActive();
-    renderStatus();
+    const select = ev.target as HTMLSelectElement;
+    select.disabled = true;
+    const model = $("#model-select") as HTMLSelectElement;
+    model.disabled = true;
+    try {
+      await api.setSetting("active_provider_id", pid);
+      S.settings = await api.getSettings();
+      S.models = [];
+      renderProviderPicker();
+      renderStatus();
+      await loadModelsForActive();
+    } catch (err) { renderProviderPicker(); toast(`Could not select provider: ${err}`, true); }
+    finally { select.disabled = model.disabled = false; }
   });
   $("#model-select").addEventListener("change", async (ev) => {
-    const m = (ev.target as HTMLSelectElement).value;
-    await api.setSetting("active_model", m);
-    if (S.settings) S.settings.active_model = m;
-    renderStatus();
+    const model = ev.target as HTMLSelectElement;
+    const value = model.value;
+    model.disabled = true;
+    try {
+      await api.setSetting("active_model", value);
+      if (S.settings) S.settings.active_model = value;
+      renderStatus();
+      void loadModelsForActive();
+    } catch (err) { renderModelPicker(); toast(`Could not select model: ${err}`, true); }
+    finally { model.disabled = false; }
   });
   $("#btn-copy-summary").addEventListener("click", async () => {
     const s = S.summaries[S.shownSummaryIdx];
-    const text = S.streaming ? S.streamText : s?.content;
+    const text = S.streaming && S.runIdea === S.current?.id ? S.streamText : s?.content;
     if (!text) { toast("nothing to copy", true); return; }
     try {
       await navigator.clipboard.writeText(text);
@@ -1870,7 +1947,7 @@ async function initMain() {
   });
   $("#btn-export-md").addEventListener("click", async () => {
     if (!S.current) return;
-    await flushSave();
+    if (!await saved()) return;
     try {
       const path = await api.saveMarkdownFile(S.current.id);
       toast(`exported → ${path}`);
@@ -1897,12 +1974,9 @@ async function initMain() {
   });
 
   const searchInput = $("#search-input") as HTMLInputElement;
-  let searchDebounce: ReturnType<typeof setTimeout>;
-  let searchPending = false;
   searchInput.addEventListener("input", () => {
-    clearTimeout(searchDebounce);
-    searchPending = true;
-    searchDebounce = setTimeout(() => { searchPending = false; void runSearch(searchInput.value); }, 120);
+    resetSearch();
+    searchDebounce = setTimeout(() => { searchTask = runSearch(searchInput.value); }, 120);
   });
   searchInput.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeSearch();
@@ -1919,11 +1993,10 @@ async function initMain() {
       void (async () => {
         // Enter right after typing would otherwise open a hit for the
         // previous query; search the current text first.
-        if (searchPending) {
-          clearTimeout(searchDebounce);
-          searchPending = false;
-          await runSearch(searchInput.value);
-        }
+        clearTimeout(searchDebounce);
+        const task = searchTask ??= runSearch(searchInput.value);
+        await task;
+        if (task !== searchTask) return;
         if (searchHits.length > 0) {
           void openIdea(searchHits[searchSel].id);
           closeSearch();
@@ -1940,7 +2013,7 @@ async function initMain() {
 
   // global keys
   document.addEventListener("keydown", (ev) => {
-    const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes((ev.target as HTMLElement)?.tagName);
+    if (ev.isComposing) return;
     const dialogOpen = !!document.querySelector(".overlay:not(.hidden)");
     trapDialogTab(ev);
     if (ev.key === "Escape") {
@@ -1973,23 +2046,23 @@ async function initMain() {
       }
       return;
     }
-    if (ev.ctrlKey && ev.key.toLowerCase() === "n" && !inInput) { ev.preventDefault(); void newIdea(); return; }
-    if (ev.ctrlKey && ev.key.toLowerCase() === "n" && inInput && (ev.target as HTMLElement).id !== "editor-body") {
-      ev.preventDefault(); void newIdea(); return;
-    }
+    if (ev.ctrlKey && ev.key.toLowerCase() === "n") { ev.preventDefault(); if (!ev.repeat) void newIdea(); }
   });
 
   // save on window blur / close
   window.addEventListener("blur", () => void flushSave());
   // Spark asks before quitting (window close or tray Quit) so the last
   // keystrokes and any in-flight write reach the database.
-  void onQuitRequested(async () => {
+  let closing = false;
+  await onQuitRequested(async () => {
+    if (closing || busyEditor()) return;
+    closing = true;
     try {
-      clearTimeout(S.saveTimer);
-      await Promise.race([flushSave(), new Promise((r) => setTimeout(r, 2500))]);
-    } finally {
-      void api.quitApp();
-    }
+      if (S.streaming && !confirm("A summary is running. Quit without finishing it?")) return;
+      if (!await saved()) { await api.focusMain(); toast("Not closed: save failed. Check your idea and try again.", true); return; }
+      await api.quitApp();
+    } catch (err) { toast(`Could not close: ${err}`, true); }
+    finally { closing = false; }
   });
 
   watchMicButton($("#btn-mic"));

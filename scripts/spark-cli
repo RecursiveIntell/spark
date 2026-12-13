@@ -26,7 +26,7 @@ done
 if [[ -z "$TEXT" && ! -t 0 ]]; then
   TEXT="$(cat)"
 fi
-if [[ -z "${TEXT// /}" ]]; then
+if [[ -z "${TEXT//[[:space:]]/}" ]]; then
   echo "spark-cli: nothing to capture (pass text or pipe stdin)" >&2
   exit 1
 fi
@@ -35,15 +35,19 @@ if [[ ! -S "$SOCK" ]]; then
   exit 2
 fi
 
-python3 - "$SOCK" "$TEXT" "$SHOW" "$SUMMARIZE" <<'EOF'
+python3 - "$SOCK" "$SHOW" "$SUMMARIZE" 3< <(printf %s "$TEXT") <<'EOF'
 import json, socket, sys
-sock_path, text, show, summarize = sys.argv[1], sys.argv[2], sys.argv[3] == "true", sys.argv[4] == "true"
+sock_path, show, summarize = sys.argv[1], sys.argv[2] == "true", sys.argv[3] == "true"
+with open(3, encoding="utf-8") as source:
+    text = source.read()
+payload = (json.dumps({"text": text, "show": show, "summarize": summarize}, ensure_ascii=False) + "\n").encode()
+if len(payload) > 1024 * 1024:
+    sys.exit("spark-cli: capture exceeds the 1 MiB message limit")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(5)
 try:
     s.connect(sock_path)
-    payload = json.dumps({"text": text, "show": show, "summarize": summarize}) + "\n"
-    s.sendall(payload.encode())
+    s.sendall(payload)
     s.shutdown(socket.SHUT_WR)
     chunks = []
     while True:
@@ -51,6 +55,8 @@ try:
         if not piece:
             break
         chunks.append(piece)
+        if len(chunks) > 8:
+            sys.exit("spark-cli: oversized receipt; check the Inbox before retrying")
         if b"\n" in piece:
             break
     data = b"".join(chunks)
@@ -73,6 +79,8 @@ try:
         print(f"spark-cli: capture was not saved: {receipt.get('error') or 'missing idea id'}", file=sys.stderr)
         sys.exit(1)
     print(f"captured → Spark Inbox ({receipt['idea_id']})")
+except OSError as err:
+    sys.exit(f"spark-cli: {err}; check the Inbox before retrying")
 finally:
     s.close()
 EOF

@@ -133,6 +133,7 @@ export const api = {
 
   showCapture: () => invoke<void>("show_capture"),
   hideCapture: () => invoke<void>("hide_capture"),
+  hideMain: () => getCurrentWebviewWindow().hide(),
   focusMain: () => invoke<void>("focus_main"),
   captureSaved: (ideaId: string, summarize: boolean) => invoke<void>("capture_saved", { ideaId, summarize }),
   quitApp: () => invoke<void>("quit_app"),
@@ -157,8 +158,9 @@ export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
 export function onCaptured(fn: (d: { idea_id: string; summarize: boolean; show?: boolean; quick?: boolean }) => void): Promise<UnlistenFn> {
   return listen<{ idea_id: string; summarize: boolean; show?: boolean; quick?: boolean }>("spark://captured", (e) => fn(e.payload));
 }
-// Quick capture tells the main window which idea a "Save & Summarize" run is
-// for, so the main window can open that idea and show the stream there.
+export function onMainClose(fn: () => void): Promise<UnlistenFn> {
+  return listen("spark://close-main", () => fn(), thisWindow());
+}
 export function onCaptureClose(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://close-capture", () => fn(), thisWindow());
 }

@@ -1,6 +1,7 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
+import { createHideOnClose } from "./main-close";
 import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { isIdeaConflict, saveConflictAction, type IdeaWrite } from "./save-conflict";
@@ -1244,7 +1245,7 @@ async function renderSettings() {
         <button class="ghost" id="ww-start">Start listener</button>
         <button class="ghost" id="ww-stop">Pause until restart</button>
       </div>
-      <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” followed by your note without a long pause. When enabled, Spark listens at startup. A sound match triggers local transcription. Only a transcript starting with the phrase and followed by a note is saved to the Inbox. Recognition can miss or mishear speech. Uncheck to stop listening across restarts. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
+      <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” followed by your note without a long pause. When enabled, Spark starts listening at launch and keeps listening when you close the window. Choose Quit in the tray to exit. A sound match triggers local transcription. Only a transcript starting with the phrase and followed by a note is saved to the Inbox. Recognition can miss or mishear speech. Uncheck to stop listening across restarts. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
     </div>
     <div class="settings-section">
       <h3>Global shortcuts</h3>
@@ -1779,7 +1780,7 @@ async function initMain() {
     await newIdea();
   }
 
-  void onDictationCloseBlocked(() => toast("Dictation/transcription is still active; wait before closing Spark.", true));
+  void onDictationCloseBlocked(() => toast("Finish recording or transcribing before closing Spark.", true));
   void onDictationHotkeyStarted(() => {
     if (S.recording) return;
     voiceBusy = true;
@@ -2115,17 +2116,30 @@ async function initMain() {
 
   // save on window blur / close
   window.addEventListener("blur", () => void flushSave());
-  // Spark asks before quitting (window close or tray Quit) so the last
-  // keystrokes and any in-flight write reach the database.
   let closing = false;
+  const hideOnClose = createHideOnClose({
+    blocked: () => closing || busyEditor(),
+    saved,
+    hide: api.hideMain,
+  });
+  await onMainClose(() => {
+    void hideOnClose().catch(err => toast(`Could not hide Spark: ${err}`, true));
+  });
+  // Tray Quit reaches main after Quick Capture has handled its own draft.
   await onQuitRequested(async () => {
     if (closing || busyEditor()) return;
     closing = true;
     try {
-      if (S.streaming && !confirm("A summary is running. Quit without finishing it?")) return;
+      if (S.streaming) {
+        await api.focusMain();
+        if (!confirm("A summary is running. Quit without finishing it?")) return;
+      }
       if (!await saved()) { await api.focusMain(); toast("Not closed: save failed. Check your idea and try again.", true); return; }
       await api.quitApp();
-    } catch (err) { toast(`Could not close: ${err}`, true); }
+    } catch (err) {
+      await api.focusMain().catch(() => {});
+      toast(`Could not quit: ${err}`, true);
+    }
     finally { closing = false; }
   });
 

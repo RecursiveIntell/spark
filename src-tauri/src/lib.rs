@@ -35,6 +35,15 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 fn request_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
         if commands::dictation_is_active(&state) || state.wake_word.is_capturing() || state.wake_word.is_enrolling() {
+            // A tray request can arrive while both editors are hidden.
+            if let Some(main) = app.get_webview_window("main") {
+                if !main.is_visible().unwrap_or(false)
+                    && !app.get_webview_window("capture").is_some_and(|w| w.is_visible().unwrap_or(false))
+                {
+                    let _ = main.show();
+                    let _ = main.set_focus();
+                }
+            }
             let _ = app.emit("spark://dictation-close-blocked", ());
             return;
         }
@@ -148,6 +157,7 @@ pub fn run() -> Result<(), String> {
                     .map(|s| {
                         s.recording.lock().map(|g| g.is_some()).unwrap_or(false)
                             || s.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+                            || (window.label() == "main" && s.wake_word.is_enrolling())
                     })
                     .unwrap_or(false);
                 if dictation_busy {
@@ -161,12 +171,12 @@ pub fn run() -> Result<(), String> {
                     api.prevent_close();
                     let _ = window.emit_to("capture", "spark://close-capture", ());
                 } else if window.label() == "main" {
-                    // Closing the main window quits the app for real: the hidden
-                    // capture window must not keep the process alive (Super+W).
-                    // Unique marker string so the running binary is identifiable.
-                    // Both editors must acknowledge their saves before exiting.
+                    // Let the editor save before hiding. Only tray Quit should
+                    // flush both windows and shut down the background listener.
                     api.prevent_close();
-                    request_quit(window.app_handle());
+                    if let Err(error) = window.emit_to("main", "spark://close-main", ()) {
+                        log::error!("Unable to ask the editor to save before hiding: {error}");
+                    }
                 }
             }
         })

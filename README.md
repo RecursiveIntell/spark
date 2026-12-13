@@ -11,9 +11,9 @@ Checked against source, not against an installed AppImage or a live microphone.
 - Notes, clusters, summaries, provider configuration, local dictation, and capture are implemented.
 - `scripts/spark-cli` waits for a JSON receipt (`ok` and `idea_id`) and exits non-zero if Spark does not confirm the save.
 - Provider API keys are stored in the local SQLite file (`~/.local/share/spark/spark.db`, directory `0700`, file `0600`). They are not in a system keyring. They are sent only to the configured base URL. Plain `http` is allowed only for loopback; other URLs must be `https`. Cross-origin redirects are refused.
-- The enrolled-voice listener is a spectral template of samples you record (Goertzel band energies, threshold in the `rpw2` file). It does not fire on arbitrary loud audio, and it is not a neural "Hey Spark" model. A similar sound can still match. A match is saved as a new Inbox idea. CI does not prove microphone or phrase accuracy.
+- The enrolled-voice listener compares sound against a spectral template, then checks the transcript for the phrase before saving. It can miss or mishear speech. Automated tests do not establish accuracy for your voice or room.
 - WebKit compositing is disabled at startup because this development host's WebKitGPU process SIGBUSes. Set `SPARK_WEBKIT_COMPOSITING=1` before launch to keep the GPU process.
-- `scripts/install-hotkey.sh` is optional and can double-fire with the in-app Super+I portal shortcut. It looks for `SPARK_BIN`, then the release binary next to this repo, then `spark` on `PATH`.
+- The optional `scripts/install-hotkey.sh` binds **Super+Alt+I** on Hyprland. Use one binding for Quick Capture, not both the desktop binding and a portal shortcut.
 - Historical audits under `docs/` are evidence of their stated date. They are not a description of this tree.
 
 ## Architecture
@@ -58,9 +58,13 @@ Open **Settings** to configure Ollama or an OpenAI-compatible provider. Provider
 
 Click the microphone button to record, then click again to stop and transcribe. Temporary audio is removed on stop, error, and quit, except enrollment samples, which are kept only until the spectral template is written and then deleted. Live mic behavior is still an ignored test (`cargo test --lib live_drop_recording_stops -- --ignored`).
 
+## Optional classification
+
+**Suggest kind** is off by default. Enable it in **Settings → Optional tools** to request a local suggestion for a note.
+
 ## Enrolled voice
 
-Settings → **Enroll phrase** records five 2.5s samples and writes `~/.local/share/spark/<phrase>.rpw`. **Start listener** compares live audio to that template. It will not arm without a real `rpw2` template. Old text stubs and raw blobs are rejected. Do not describe this as verified "Hey Spark" keyword spotting.
+Say ‘Hey Spark’ followed by your note. Wake capture uses an enrolled spectral template and can miss or mishear speech; automated tests do not establish accuracy for your voice or room.
 
 ## Capture
 

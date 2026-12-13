@@ -54,7 +54,7 @@ pub fn capture_ping() -> bool {
     }
     let _ = stream.flush();
     let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).is_ok() && reply.contains("pong")
+    BufReader::new(stream).take(16).read_line(&mut reply).is_ok() && reply == "pong\n"
 }
 
 /// Spawn the socket listener thread. Requires a  handle + .
@@ -130,6 +130,8 @@ fn write_receipt(stream: &mut UnixStream, ok: bool, idea_id: Option<&str>, error
 }
 
 fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
+    let timeout = Some(std::time::Duration::from_secs(5));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() { return; }
     let msg = match read_capture_msg(&stream) {
         Ok(msg) => msg,
         Err(err) => {
@@ -154,7 +156,7 @@ fn handle(mut stream: UnixStream, app: AppHandle, db: std::sync::Arc<Db>) {
         Ok(idea) => {
             let _ = app.emit(
                 "spark://captured",
-                serde_json::json!({"idea_id": idea.id, "summarize": msg.summarize}),
+                serde_json::json!({"idea_id": idea.id, "summarize": msg.summarize, "show": msg.show}),
             );
             if msg.show {
                 show_capture_window(&app);

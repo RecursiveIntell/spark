@@ -77,9 +77,10 @@ pub struct CascadeResult {
 fn client() -> Result<reqwest::Client, DecisionError> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        // 4B cold load plus inference was ~10-15s here; 45s leaves headroom
-        // without letting a hung call block forever.
-        .timeout(Duration::from_secs(45))
+        // A cold 4B escalation can take over 45s on a CPU under load.
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .map_err(|e| DecisionError::Transport(e.to_string()))
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# install-hotkey.sh — add a global Super+I quick-capture bind for Spark on Omarchy/Hyprland.
+# install-hotkey.sh — add a global Super+Alt+I quick-capture bind for Spark on Omarchy/Hyprland.
 # Idempotent + reversible: appends one marked line; --remove takes it back out.
 # It does NOT touch any existing bind. A backup is made before editing.
 set -euo pipefail
@@ -58,20 +58,20 @@ if [[ "$MODE" == "lua" ]]; then
   # Omarchy Lua DSL: o.bind(keys, description, command). Quote the binary so
   # spaces in $HOME do not break the binding.
   QUOTED=$(printf '%s' "$SPARK_BIN" | sed "s/'/'\\\\''/g")
-  LINE="o.bind(\"SUPER + I\", \"Spark quick capture\", '$QUOTED --capture') $MARK"
+  LINE="o.bind(\"SUPER + ALT + I\", \"Spark quick capture\", '$QUOTED --capture') $MARK"
 else
   # hyprland.conf exec is not a shell. sh -c applies the quotes; the marker
   # stays a comment so it is not passed to Spark as capture text.
   QUOTED=$(printf '%s' "$SPARK_BIN" | sed "s/'/'\\\\''/g")
-  LINE="bind = SUPER, I, exec, sh -c '$QUOTED --capture' # spark-quick-capture"
+  LINE="bind = SUPER ALT, I, exec, sh -c '$QUOTED --capture' # spark-quick-capture"
 fi
 
-if grep -Eq 'SUPER, I|SUPER \+ I|Super\+I' "$FILE"; then
-  echo "Warning: $FILE already mentions Super+I. Spark's in-app portal shortcut can also bind Super+I, so both may fire." >&2
+if grep -Eq 'SUPER ALT, I|SUPER \+ ALT \+ I|Super\+Alt\+I' "$FILE"; then
+  echo "Warning: $FILE already mentions Super+Alt+I. Spark's in-app portal shortcut can also bind Super+Alt+I, so both may fire." >&2
 fi
 
 cp "$FILE" "$FILE.bak.spark"
 printf '\n%s\n' "$LINE" >> "$FILE"
 echo "Added to $FILE (backup: $FILE.bak.spark):"
 echo "  $LINE"
-echo "Reload Hyprland config (omarchy menu → reload, or log out/in) to activate Super+I."
+echo "Reload Hyprland config (omarchy menu → reload, or log out/in) to activate Super+Alt+I."

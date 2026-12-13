@@ -227,6 +227,7 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("summarize_mode_default", "distill"),
         ("follow_omarchy_theme", "1"),
         ("dictation_hotkey_mode", "hold"),
+        ("triage_enabled", "0"),
         ("wake_word_enabled", "0"),
         ("wake_word_model_path", ""),
     ];
@@ -457,7 +458,9 @@ impl Db {
         conn.execute(
             "INSERT INTO provider (id,kind,name,base_url,api_key,default_model,enabled) VALUES (?1,?2,?3,?4,?5,?6,?7)
              ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,base_url=excluded.base_url,
-               api_key=COALESCE(excluded.api_key, provider.api_key), default_model=excluded.default_model, enabled=excluded.enabled",
+               api_key=CASE WHEN excluded.base_url=provider.base_url AND excluded.kind=provider.kind
+                    THEN COALESCE(excluded.api_key, provider.api_key) ELSE excluded.api_key END,
+                default_model=excluded.default_model, enabled=excluded.enabled",
             params![p.id, p.kind, p.name, p.base_url, p.api_key, p.default_model, p.enabled as i64],
         )?;
         Ok(())
@@ -504,15 +507,20 @@ impl Db {
             summarize_mode_default: get("summarize_mode_default", "distill")?,
             follow_omarchy_theme: get("follow_omarchy_theme", "1")? == "1",
             dictation_hotkey_mode: get("dictation_hotkey_mode", "hold")?,
+            triage_enabled: get("triage_enabled", "0")? == "1",
             wake_word_enabled: get("wake_word_enabled", "0")? == "1",
             wake_word_model_path: get("wake_word_model_path", "").ok().filter(|s| !s.is_empty()),
         })
     }
 
     pub fn set_setting(&self, k: &str, v: &str) -> rusqlite::Result<()> {
-        let conn = self.conn();
-        conn.execute("INSERT INTO settings (k,v) VALUES (?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", params![k, v])?;
-        Ok(())
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if k == "active_provider_id" {
+            tx.execute("UPDATE settings SET v='' WHERE k='active_model' AND NOT EXISTS (SELECT 1 FROM settings WHERE k='active_provider_id' AND v=?1)", [v])?;
+        }
+        tx.execute("INSERT INTO settings (k,v) VALUES (?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", params![k, v])?;
+        tx.commit()
     }
 }
 
@@ -608,6 +616,19 @@ mod tests {
         assert_eq!(got.api_key.as_deref(), Some("secret"));
         let view: ProviderView = got.into();
         assert!(view.has_key);
+        let moved = Provider { base_url: "https://different.example/v1".into(), ..p2 };
+        db.upsert_provider(&moved).unwrap();
+        assert!(db.get_provider("groq").unwrap().unwrap().api_key.is_none());
+    }
+
+    #[test]
+    fn provider_change_invalidates_only_a_different_providers_model() {
+        let db = open_memory().unwrap();
+        db.set_setting("active_model", "my-model").unwrap();
+        db.set_setting("active_provider_id", "ollama").unwrap();
+        assert_eq!(db.get_settings().unwrap().active_model, "my-model");
+        db.set_setting("active_provider_id", "nim").unwrap();
+        assert!(db.get_settings().unwrap().active_model.is_empty());
     }
 
     #[test]
@@ -637,6 +658,16 @@ mod tests {
         let db = open_memory().unwrap();
         let version: i64 = db.conn().pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
         assert_eq!(version, 1);
+    }
+
+    #[test]
+    fn triage_requires_explicit_opt_in() {
+        let db = open_memory().unwrap();
+        assert!(!db.get_settings().unwrap().triage_enabled);
+        for (value, expected) in [("1", true), ("0", false), ("yes", false)] {
+            db.set_setting("triage_enabled", value).unwrap();
+            assert_eq!(db.get_settings().unwrap().triage_enabled, expected);
+        }
     }
 
     #[test]

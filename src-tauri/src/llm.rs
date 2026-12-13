@@ -162,6 +162,9 @@ pub async fn ollama_list_models(base_url: &str) -> Result<Vec<ModelInfo>, LlmErr
     if let Some(models) = v.get("models").and_then(|m| m.as_array()) {
         for m in models {
             if let Some(name) = m.get("name").and_then(|n| n.as_str()) {
+                // SystemOne decision models cannot serve /api/chat, including
+                // when they are the most recently pulled Ollama models.
+                if name.split(':').next() == Some("tev1") { continue; }
                 out.push(ModelInfo { id: name.to_string(), label: name.to_string() });
             }
         }

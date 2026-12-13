@@ -45,7 +45,7 @@ impl ShortcutAction {
 
     pub const fn preferred_trigger(self) -> &'static str {
         match self {
-            Self::QuickCapture => "SUPER+I",
+            Self::QuickCapture => "SUPER+ALT+I",
             Self::DictationHold => "SUPER+SHIFT+D",
             Self::DictationToggle => "SUPER+ALT+D",
         }
@@ -309,12 +309,43 @@ pub fn shortcut_bindings(triggers: Vec<(String, String)>) -> Vec<ShortcutBinding
 }
 
 pub fn global_shortcuts_status(state: tauri::State<'_, crate::commands::AppState>) -> Vec<ShortcutBinding> {
-    shortcut_bindings(state.global_shortcuts.all_triggers())
+    let mut bindings = shortcut_bindings(state.global_shortcuts.all_triggers());
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if let Ok(out) = std::process::Command::new("hyprctl").args(["binds", "-j"]).output() {
+            if out.status.success() {
+                if let Some(trigger) = hypr_capture_trigger(&out.stdout) {
+                    bindings.push(ShortcutBinding { action: "desktop-capture".into(), trigger });
+                }
+            }
+        }
+    }
+    bindings
+}
+
+fn hypr_capture_trigger(data: &[u8]) -> Option<String> {
+    let rows = serde_json::from_slice::<Vec<serde_json::Value>>(data).ok()?;
+    let row = rows.iter().find(|b| b["description"] == "Spark quick capture" && b["submap"] == "")?;
+    let mask = row["modmask"].as_u64()?;
+    let key = row["key"].as_str()?;
+    if key.is_empty() || mask & !77 != 0 { return None; }
+    let mut chord: Vec<_> = [(64,"Super"),(4,"Ctrl"),(8,"Alt"),(1,"Shift")].into_iter()
+        .filter_map(|(bit,name)| (mask & bit != 0).then_some(name)).collect();
+    chord.push(key);
+    let conflict = rows.iter().filter(|b| b["submap"] == "" && b["key"] == key && b["modmask"] == mask).count() > 1;
+    Some(format!("{} (Hyprland{})", chord.join("+"), if conflict { ", conflict" } else { "" }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_shortcut_checks_live_chord_and_collisions() {
+        let capture = r#"{"description":"Spark quick capture","modmask":72,"key":"I","submap":""}"#;
+        assert_eq!(hypr_capture_trigger(format!("[{capture}]").as_bytes()).as_deref(), Some("Super+Alt+I (Hyprland)"));
+        assert!(hypr_capture_trigger(format!("[{capture},{capture}]").as_bytes()).unwrap().contains("conflict"));
+        assert!(hypr_capture_trigger(b"[]").is_none());
+    }
 
     #[test]
     fn status_serializes_as_objects_the_ui_reads() {

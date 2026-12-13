@@ -183,7 +183,10 @@ function buildMainLayout() {
         <div class="editor-toolbar">
           <button class="primary btn-summarize" id="btn-summarize">✦ Summarize <span class="kbd-hint" style="opacity:.7;font-weight:400">⌃↵</span></button>
           <button class="ghost btn-triage" id="btn-triage" hidden title="Request a local, advisory capture-kind suggestion">Suggest kind</button>
-          <select id="mode-select" title="summarize mode" aria-label="Summarize mode"></select>
+          <div class="mode-picker" id="mode-picker">
+            <button type="button" id="mode-select" aria-controls="mode-options" aria-expanded="false"></button>
+            <div id="mode-options" role="group" aria-label="Summarize mode" hidden></div>
+          </div>
           <button class="icon btn-mic" id="btn-mic" title="Dictate locally with voxtype">🎙</button>
           <span class="rec-timer" id="rec-timer"></span>
           <button class="ghost icon" id="btn-pin" title="Pin idea" aria-label="Pin idea" aria-pressed="false">📌</button>
@@ -379,10 +382,76 @@ function renderTags() {
   });
 }
 
+// Keep the choices inside the WebView: no transient GTK popup or blur timer.
 function renderModes() {
-  const sel = $("#mode-select") as HTMLSelectElement;
-  sel.innerHTML = S.modes.map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`).join("");
-  sel.value = S.mode;
+  const trigger = $("#mode-select");
+  const list = $("#mode-options");
+  const label = S.modes.find(([id]) => id === S.mode)?.[1] ?? "Choose mode";
+  trigger.textContent = label;
+  trigger.setAttribute("aria-label", `Summarize mode: ${label}`);
+  if (!list.childElementCount) {
+    S.modes.forEach(([id, name], i) => {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.dataset.mode = id;
+      option.textContent = name;
+      option.title = `Ctrl+${i + 1}`;
+      option.addEventListener("click", () => chooseMode(id));
+      list.append(option);
+    });
+  }
+  for (const item of list.querySelectorAll<HTMLButtonElement>("button")) {
+    item.setAttribute("aria-pressed", String(item.dataset.mode === S.mode));
+  }
+}
+
+function toggleModes(open: boolean, restoreFocus = false) {
+  const trigger = $("#mode-select");
+  const list = $("#mode-options");
+  trigger.setAttribute("aria-expanded", String(open));
+  list.hidden = !open;
+  if (open) {
+    const selected = list.querySelector<HTMLButtonElement>('button[aria-pressed="true"]');
+    (selected ?? list.querySelector("button"))?.focus();
+  } else if (restoreFocus) trigger.focus();
+}
+
+let modeWrite = Promise.resolve();
+function chooseMode(id: string) {
+  toggleModes(false, !$("#mode-options").hidden);
+  S.mode = id;
+  renderModes();
+  // Rapid clicks and Ctrl+number shortcuts must persist in the same order.
+  modeWrite = modeWrite.then(async () => {
+    await api.setSetting("summarize_mode_default", id);
+    if (S.settings) S.settings.summarize_mode_default = id;
+  }).catch((err) => toast(`Could not save default mode: ${err}`, true));
+}
+
+function bindModes() {
+  const picker = $("#mode-picker");
+  const list = $("#mode-options");
+  $("#mode-select").addEventListener("click", () => toggleModes(list.hidden));
+  picker.addEventListener("keydown", (ev) => {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing) return;
+    if (ev.key === "Escape" && !list.hidden) {
+      ev.preventDefault(); ev.stopPropagation(); toggleModes(false, true);
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
+    ev.preventDefault();
+    if (list.hidden) { toggleModes(true); return; }
+    const choices = Array.from(list.querySelectorAll("button"));
+    const index = choices.findIndex((b) => b === document.activeElement);
+    const next = ev.key === "Home" ? 0 : ev.key === "End" ? choices.length - 1 :
+      (index + (ev.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length;
+    choices[next]?.focus();
+  });
+  const dismissOutside = (ev: Event) => {
+    if (!list.hidden && ev.target instanceof Node && !picker.contains(ev.target)) toggleModes(false);
+  };
+  document.addEventListener("pointerdown", dismissOutside, true);
+  document.addEventListener("focusin", dismissOutside, true);
 }
 
 function renderProviderPicker() {
@@ -1900,10 +1969,7 @@ async function initMain() {
     }
   });
 
-  $("#mode-select").addEventListener("change", (ev) => {
-    S.mode = (ev.target as HTMLSelectElement).value;
-    void api.setSetting("summarize_mode_default", S.mode);
-  });
+  bindModes();
   $("#history-select").addEventListener("change", (ev) => {
     S.shownSummaryIdx = Number((ev.target as HTMLSelectElement).value);
     renderDistill();
@@ -2040,9 +2106,7 @@ async function initMain() {
       ev.preventDefault();
       const idx = Number(ev.key) - 1;
       if (S.modes[idx]) {
-        S.mode = S.modes[idx][0];
-        renderModes();
-        void api.setSetting("summarize_mode_default", S.mode);
+        if (!ev.repeat) chooseMode(S.modes[idx][0]);
       }
       return;
     }

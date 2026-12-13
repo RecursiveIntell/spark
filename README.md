@@ -64,7 +64,7 @@ Click the microphone button to record, then click again to stop and transcribe. 
 
 ## Enrolled voice
 
-Record five 2.5-second samples while saying ‘Hey Spark.’ A wake capture is saved only when the audio passes basic duration and energy checks and its transcript starts with ‘Hey Spark’ and includes nonempty note text. The listener uses an enrolled spectral template to trigger capture; recognition can miss or mishear speech. Automated tests do not establish accuracy for your voice or room.
+Say ‘Hey Spark’ followed by your note. Wake capture uses an enrolled spectral template and can miss or mishear speech; automated tests do not establish accuracy for your voice or room.
 
 ## Capture
 

@@ -671,3 +671,24 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .capture-head .hint { max-width: 45%; }
   .dialog-header, .dialog-footer { padding: 10px 12px; }
 }
+
+/* Summary modes stay in the same window, anchored above the toolbar. */
+.mode-picker { position: relative; flex: none; }
+#mode-select { min-height: 32px; display: flex; align-items: center; gap: 10px; }
+#mode-select::after { content: "▴"; color: var(--fg); }
+#mode-select[aria-expanded="true"]::after { content: "▾"; }
+#mode-options {
+  position: absolute; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%);
+  z-index: 12; padding: 5px; width: 154px; max-height: min(300px, 48vh); overflow-y: auto;
+  background: var(--bg-lighter); border: 1px solid var(--border-strong);
+  border-radius: 9px; box-shadow: 0 6px 22px rgba(0,0,0,.35);
+}
+#mode-options button {
+  display: flex; justify-content: space-between; width: 100%; min-height: 34px;
+  background: transparent; border-color: transparent; color: var(--fg-bright); font-size: 13px;
+}
+#mode-options button[aria-pressed="true"]::after { content: "✓"; }
+#mode-options button:hover, #mode-options button:focus-visible {
+  background: var(--bg-darker); border-color: var(--accent);
+}
+@media (max-width: 530px) { #mode-options { left: auto; right: -10px; transform: none; } }

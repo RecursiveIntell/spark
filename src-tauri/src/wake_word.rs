@@ -37,11 +37,11 @@ impl Default for WakeWordConfig {
         Self {
             enabled: false,
             wake_word: "Hey Spark".to_string(),
-            silence_timeout_secs: 1.2,
+            silence_timeout_secs: 0.85,
             min_duration_secs: 0.4,
             max_duration_secs: 20.0,
             energy_threshold: 0.02,
-            min_trigger_frames: 3,
+            min_trigger_frames: 2,
         }
     }
 }
@@ -137,16 +137,13 @@ impl VadDecision {
         }
         let voiced = energy.is_finite() && energy > config.energy_threshold;
         if !self.capturing {
-            if self.suppress_until.is_some_and(|until| now < until) {
-                return ListenerAction::None;
+            // Fresh silence can release a held trigger while cooling down.
+            // A missing callback, a poor match, or non-finite data cannot.
+            if energy.is_finite() && !voiced {
+                self.needs_release = false;
             }
-            if self.needs_release {
-                if energy.is_finite() && !voiced {
-                    self.needs_release = false;
-                    self.suppress_until = None;
-                } else {
-                    return ListenerAction::None;
-                }
+            if self.needs_release || self.suppress_until.is_some_and(|until| now < until) {
+                return ListenerAction::None;
             }
             if voiced && similarity.is_finite() && similarity >= match_threshold {
                 self.trigger_frames = self.trigger_frames.saturating_add(1);
@@ -169,9 +166,13 @@ impl VadDecision {
         let started = self.started.unwrap_or(now);
         let duration = now.duration_since(started).as_secs_f64();
         let silent_for = now.duration_since(self.last_speech.unwrap_or(now)).as_secs_f64();
-        if duration >= config.max_duration_secs || silent_for >= config.silence_timeout_secs {
+        let ended_in_silence = !voiced && energy.is_finite() && silent_for >= config.silence_timeout_secs;
+        if duration >= config.max_duration_secs || ended_in_silence {
             let long_enough = self.voiced_frames as f64 * 0.1 >= config.min_duration_secs;
             self.reset_with_cooldown(now);
+            // A completed utterance already supplied the release. A clipped or
+            // aborted one still needs a fresh quiet frame to prevent loops.
+            self.needs_release = !(ended_in_silence && long_enough);
             return if long_enough { ListenerAction::Finish } else { ListenerAction::Abort };
         }
         ListenerAction::None
@@ -611,7 +612,8 @@ async fn run_listener(app: AppHandle, manager: WakeWordManager) {
                     let _ = app.emit_to("main", "spark://wake-word-error", error);
                 }
                 clear_live_samples(&manager);
-                decision.reset_with_cooldown(Instant::now());
+                // tick() started cooldown at the end of speech. Transcription
+                // is serialized here and counts towards that time.
             }
         }
         set_capturing(&manager, false);
@@ -840,6 +842,36 @@ mod tests {
         assert_eq!(decision.tick(t0 + Duration::from_millis(4400), 0.2, 0.99, 0.84, &config, false), ListenerAction::None);
         assert_eq!(decision.tick(t0 + Duration::from_millis(4500), 0.2, 0.99, 0.84, &config, false), ListenerAction::None);
         assert_eq!(decision.tick(t0 + Duration::from_millis(4600), 0.2, 0.99, 0.84, &config, false), ListenerAction::Start);
+    }
+
+    #[test]
+    fn complete_utterance_is_ready_after_overlapping_transcription() {
+        let cfg = WakeWordConfig::default();
+        let mut decision = VadDecision::default();
+        let now = Instant::now();
+        let mut tick = |ms, energy| decision.tick(now + Duration::from_millis(ms), energy, 0.96, 0.84, &cfg, false);
+        assert_eq!(tick(0, 0.2), ListenerAction::None);
+        assert_eq!(tick(100, 0.2), ListenerAction::Start);
+        for t in [200, 300, 400] { assert_eq!(tick(t, 0.2), ListenerAction::None); }
+        assert_eq!(tick(1200, 0.0), ListenerAction::None);
+        assert_eq!(tick(1300, 0.0), ListenerAction::Finish);
+        // Three seconds of transcription, then an immediate new command.
+        assert_eq!(tick(4400, 0.2), ListenerAction::None);
+        assert_eq!(tick(4500, 0.2), ListenerAction::Start);
+    }
+
+    #[test]
+    fn clipped_speech_needs_quiet_not_a_dip_in_similarity() {
+        let cfg = cfg();
+        let mut decision = VadDecision::default();
+        let now = Instant::now();
+        let mut tick = |ms, energy, score| decision.tick(now + Duration::from_millis(ms), energy, score, 0.84, &cfg, false);
+        for t in [0, 100, 200, 300] { tick(t, 0.2, 0.95); }
+        assert_eq!(tick(5300, 0.2, 0.95), ListenerAction::Finish);
+        for score in [0.2, 0.99, 0.99, 0.99, 0.99] { assert_eq!(tick(8500, 0.2, score), ListenerAction::None); }
+        assert_eq!(tick(8600, 0.0, 0.0), ListenerAction::None);
+        for t in [8700, 8800] { assert_eq!(tick(t, 0.2, 0.95), ListenerAction::None); }
+        assert_eq!(tick(8900, 0.2, 0.95), ListenerAction::Start);
     }
 
     #[test]

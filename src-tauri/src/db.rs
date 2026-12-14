@@ -231,6 +231,9 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("triage_enabled", "0"),
         ("wake_word_enabled", "0"),
         ("wake_word_model_path", ""),
+        // Tailscale web bridge. Off by default: nothing listens on the network
+        // until the operator turns it on in Settings.
+        ("bridge_enabled", "0"),
     ];
     for (k, v) in defaults {
         conn.execute(
@@ -244,6 +247,16 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
 impl Db {
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.0.lock().expect("db mutex poisoned")
+    }
+
+    /// Read one raw setting value, or None if it is absent. Used for bridge
+    /// configuration, which is parsed by its owner rather than here.
+    pub fn raw_setting(&self, key: &str) -> Option<String> {
+        self.conn()
+            .query_row("SELECT v FROM settings WHERE k=?1", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok()
     }
 
     // ---- clusters ----

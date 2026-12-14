@@ -37,12 +37,15 @@ thiserror = "2"
 log = "0.4"
 cpal = "0.15"
 hound = "3.5"
+axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "query"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.1", features = ["global_shortcuts"] }
 
 [dev-dependencies]
+http-body-util = "0.1.5"
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 codegen-units = 1

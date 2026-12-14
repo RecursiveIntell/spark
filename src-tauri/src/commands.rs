@@ -37,7 +37,7 @@ pub fn list_clusters(state: State<'_, AppState>) -> CmdResult<Vec<Cluster>> {
     state.db.list_clusters().map_err(e)
 }
 
-fn sanitize_color(color: Option<String>) -> String {
+pub(crate) fn sanitize_color(color: Option<String>) -> String {
     match color {
         Some(c)
             if c.len() == 7
@@ -954,6 +954,61 @@ pub async fn triage_capture(
         return Err("Kind suggestions are off in Settings".into());
     }
     crate::decisions::triage_capture(&text).await.map_err(e)
+}
+
+// ---- Tailscale web bridge: pairing (desktop-only) ----
+/// Revoke a paired device. Its token stops working on the next request.
+#[tauri::command]
+pub fn bridge_revoke_device(name: String) -> CmdResult<bool> {
+    crate::bridge_control::revoke(&name)
+}
+
+/// Paired device names. Never returns tokens or hashes.
+#[tauri::command]
+pub fn bridge_list_devices() -> CmdResult<Vec<String>> {
+    let shared = crate::bridge_control::shared_devices()?;
+    let reg = shared.read().map_err(|_| "device registry lock poisoned".to_string())?;
+    Ok(reg.devices.iter().map(|d| d.name.clone()).collect())
+}
+
+/// The UI compiled into this binary, as a lookup the bridge can serve.
+pub fn embedded_assets(app: &AppHandle) -> crate::bridge_server::AssetFn {
+    let resolver = app.asset_resolver();
+    Arc::new(move |path: &str| {
+        resolver
+            .get(path.to_string())
+            .map(|a| (a.bytes.to_vec(), a.mime_type.to_string()))
+    })
+}
+
+/// Bridge state for Settings: on/off, the phone URL, paired devices, and why it
+/// cannot be enabled when Tailscale is missing.
+#[tauri::command]
+pub fn bridge_status(state: State<'_, AppState>) -> crate::bridge_control::BridgeStatus {
+    crate::bridge_control::status(&state.db)
+}
+
+/// Turn the bridge on or off. Enabling publishes Spark to the tailnet over HTTPS.
+#[tauri::command]
+pub fn bridge_set_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> CmdResult<crate::bridge_control::BridgeStatus> {
+    if enabled {
+        crate::bridge_control::enable(&state.db, embedded_assets(&app))
+    } else {
+        crate::bridge_control::disable(&state.db)
+    }
+}
+
+/// Pair a device and return the ready-to-open phone link. The token appears
+/// only in this response, inside the URL fragment, and is never stored.
+#[tauri::command]
+pub fn bridge_pair_phone(state: State<'_, AppState>, name: String) -> CmdResult<String> {
+    let info = crate::bridge::tailnet_info()?;
+    let token = crate::bridge_control::pair(&name)?;
+    Ok(crate::bridge_control::phone_url(&info, crate::bridge_control::port(&state.db), Some(&token)))
 }
 
 // ---- wake-word detection ----

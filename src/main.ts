@@ -1,5 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, bridgeReady, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakePrompt, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, bridgeReady, IS_PHONE, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakePrompt, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { createHideOnClose } from "./main-close";
 import { captureEscapeAction, shouldAdoptCaptureIdea, canReceiveVoiceDraft } from "./capture-policy";
@@ -1261,10 +1261,10 @@ async function renderSettings() {
         <span class="p-name">${escapeHtml(p.name)}</span>
         <span class="p-kind">${p.kind === "ollama" ? "local" : "openai-compatible"}</span>
         <span class="spacer"></span>
-        ${p.id !== "ollama" ? `<button class="ghost icon p-delete" title="Remove provider">🗑</button>` : ""}
+        ${p.id !== "ollama" && !IS_PHONE ? `<button class="ghost icon p-delete" title="Remove provider">🗑</button>` : ""}
       </div>
       <div class="provider-grid">
-        <label>Base URL</label><input class="p-url" value="${escapeHtml(p.base_url)}" />
+        <label>Base URL</label><input class="p-url" value="${escapeHtml(p.base_url)}" ${IS_PHONE ? 'readonly title="Change the address on your computer"' : ""} />
         <label>Model</label><input class="p-model" value="${escapeHtml(p.default_model)}" placeholder="default model id" />
         ${p.kind === "openai_compat" ? `<label>API key</label><input class="p-key" type="password" placeholder="${p.has_key ? "•••••••• (stored — leave blank to keep)" : "paste key"}" />` : ""}
       </div>
@@ -1279,7 +1279,8 @@ async function renderSettings() {
     <div class="settings-section">
       <h3>LLM providers</h3>
       ${cards}
-      <button id="add-provider">+ Add OpenAI-compatible provider</button>
+      ${IS_PHONE ? `<div class="hint">Add, remove, or change a provider's address on your computer. Here you can pick a model, set a key, and test.</div>`
+        : `<button id="add-provider">+ Add OpenAI-compatible provider</button>`}
       <div style="font-size:11px;color:var(--muted);margin-top:8px">
         Presets: NVIDIA NIM (integrate.api.nvidia.com/v1), OpenRouter (openrouter.ai/api/v1, use :free models),
         Groq (api.groq.com/openai/v1), Gemini (generativelanguage.googleapis.com/v1beta/openai).
@@ -1294,7 +1295,7 @@ async function renderSettings() {
       </div>
       <p>Uses local TEV models only when clicked. Not needed for capture or summaries.</p>
     </div>
-    <div class="settings-section">
+    <div class="settings-section desktop-only">
       <h3>Appearance</h3>
       <div class="settings-row">
         <input type="checkbox" id="follow-theme" ${S.settings?.follow_omarchy_theme ? "checked" : ""} />
@@ -1306,7 +1307,7 @@ async function renderSettings() {
       <h3>Dictation</h3>
       <div style="font-size:12px;color:var(--fg-bright)" id="dictation-info">checking…</div>
     </div>
-    <div class="settings-section">
+    <div class="settings-section desktop-only">
       <h3>Wake word</h3>
       <div class="settings-row">
         <label>Status</label>
@@ -1335,11 +1336,11 @@ async function renderSettings() {
       </div>
       <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” and wait for Quick Capture to show Listening, then dictate a draft. Say “Hey Spark” and your note in one breath to save directly to Inbox. Speech is transcribed locally and may be misheard. When enabled, listening resumes on launch and continues in the tray. Choose Quit to exit. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
     </div>
-    <div class="settings-section">
+    <div class="settings-section desktop-only">
       <h3>Phone &amp; iPad</h3>
       <div id="bridge-body" class="hint">checking…</div>
     </div>
-    <div class="settings-section">
+    <div class="settings-section desktop-only">
       <h3>Global shortcuts</h3>
       <div class="settings-row">
         <label>Quick Capture</label>
@@ -1362,7 +1363,7 @@ async function renderSettings() {
       <div id="shortcut-owner-note" class="hint"></div>
       <div class="hint">Dictation behaviour is fixed by the row you bind: <b>hold</b> records while the key is held, <b>toggle</b> starts on the first press and stops on the next. Numpad keys are bound by physical position, so they work the same with NumLock on or off.</div>
     </div>
-    <div class="settings-section kbd-help">
+    <div class="settings-section kbd-help desktop-only">
       <h3>Keyboard</h3>
       <table>
         <tr><td><kbd>Ctrl+Enter</kbd></td><td>Summarize / stop stream</td></tr>
@@ -1416,7 +1417,7 @@ async function renderSettings() {
     });
   });
 
-  body.querySelector("#add-provider")!.addEventListener("click", async () => {
+  body.querySelector("#add-provider")?.addEventListener("click", async () => {
     const name = prompt("Provider name (e.g. OpenRouter, Groq, Gemini):");
     if (!name) return;
     const url = prompt("Base URL (OpenAI-compatible, ending in /v1):", "https://openrouter.ai/api/v1");
@@ -1428,19 +1429,19 @@ async function renderSettings() {
     } catch (err) { toast(`could not add provider: ${err}`, true); }
   });
 
-  const follow = body.querySelector("#follow-theme") as HTMLInputElement;
-  follow.addEventListener("change", async () => {
+  const follow = body.querySelector("#follow-theme") as HTMLInputElement | null;
+  follow?.addEventListener("change", async () => {
     await api.setSetting("follow_omarchy_theme", follow.checked ? "1" : "0");
     S.settings = await api.getSettings();
     await applyTheme();
   });
-  body.querySelector("#reload-theme")!.addEventListener("click", async () => {
+  body.querySelector("#reload-theme")?.addEventListener("click", async () => {
     await applyTheme();
     toast("theme reloaded from Omarchy");
   });
 
   // Phone & iPad (Tailscale web bridge). Desktop only.
-  void (async () => {
+  if (!IS_PHONE) void (async () => {
     const box = body.querySelector("#bridge-body") as HTMLElement | null;
     if (!box) return;
     const render = (st: import("./api").BridgeStatus) => {
@@ -1542,7 +1543,9 @@ async function renderSettings() {
   })();
 
   const di = body.querySelector("#dictation-info") as HTMLElement;
-  try {
+  if (IS_PHONE) {
+    di.textContent = "Press 🎙 to record with this device's microphone; press again to stop. Your computer transcribes it with its local model, so audio never goes to an outside service.";
+  } else try {
     const st = await api.dictationStatus();
     di.innerHTML = st.recorder_available && st.transcriber_available
       ? `Ready: <b>pw-record</b> → <b>voxtype transcribe</b> (your configured local model).<br>
@@ -1563,6 +1566,10 @@ async function renderSettings() {
       toast(`Could not save suggestion setting: ${err}`, true);
     } finally { triage.disabled = false; }
   });
+
+  // Everything below wires the global-shortcut and wake-word sections, which
+  // belong to the computer and are not rendered on a phone.
+  if (IS_PHONE) return;
 
   // Global shortcuts status
   //
@@ -2145,7 +2152,8 @@ async function initMain() {
     $("#status-dictation").textContent = "";
     toast(`dictation shortcut: ${message}`, true);
   });
-  const showVoiceState = async () => {
+  // The "Hey Spark" listener runs on the computer; its status means nothing on a phone.
+  const showVoiceState = IS_PHONE ? async () => {} : async () => {
     try {
       const { state, enabled } = await api.wakeWordStatus();
       $("#status-wake").textContent = state === "Idle" ? (enabled ? "Voice paused" : "") : `Voice: ${state}`;

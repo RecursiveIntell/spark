@@ -127,6 +127,37 @@ pub(crate) fn recordings_dir() -> Result<PathBuf, SttError> {
     Ok(base)
 }
 
+/// Delete recordings left behind by a crash or a forced quit. Each recording
+/// is normally removed as soon as it is transcribed, so anything older than an
+/// hour is an orphan holding private audio.
+pub fn sweep_stale_recordings() -> usize {
+    let Ok(dir) = recordings_dir() else { return 0 };
+    sweep_dir(&dir, std::time::Duration::from_secs(3600))
+}
+
+fn sweep_dir(dir: &std::path::Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("spark-") && name.ends_with(".wav")) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= older_than);
+        if meta.is_file() && old && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 // Linux binds PDEATHSIG to the spawning thread. Transient pool workers may
 // retire mid-recording; one persistent launcher owns all recorder spawns.
 fn spawn_recorder(mut cmd: Command) -> std::io::Result<Child> {
@@ -461,4 +492,17 @@ mod tests {
         assert!(!text.contains("Processing "));
         println!("STT pipeline OK: {duration:.2}s audio, transcript chars={}", text.len());
     }
+    #[test]
+    fn stale_recordings_are_swept_and_others_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = dir.path().join("spark-abc.wav");
+        let other = dir.path().join("notes.txt");
+        std::fs::write(&wav, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+        assert_eq!(sweep_dir(dir.path(), std::time::Duration::from_secs(3600)), 0, "fresh files stay");
+        assert_eq!(sweep_dir(dir.path(), std::time::Duration::ZERO), 1);
+        assert!(!wav.exists());
+        assert!(other.exists());
+    }
+
 }

@@ -211,12 +211,25 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
     }
     // NVIDIA NIM preset — Josh's preferred hosted provider (Nemotron 3.5 Lightning).
     // OpenAI-compatible; needs an API key from build.nvidia.com.
+    // Seeded once. Deleting the preset in Settings must stick, so a missing
+    // row on a database that was already set up means "removed", not "new".
     let has_nim: bool = conn
         .query_row("SELECT COUNT(*) FROM provider WHERE id='nim'", [], |r| {
             r.get::<_, i64>(0)
         })
         .map(|c| c > 0)?;
-    if !has_nim {
+    let nim_seeded: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM settings WHERE k IN ('nim_preset_seeded','active_provider_id')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|c| c > 0)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO settings (k,v) VALUES ('nim_preset_seeded','1')",
+        [],
+    )?;
+    if !has_nim && !nim_seeded {
         conn.execute(
             "INSERT INTO provider (id,kind,name,base_url,api_key,default_model,enabled) VALUES ('nim','openai_compat','NVIDIA NIM','https://integrate.api.nvidia.com/v1',NULL,'nvidia/nemotron-3.5-lightning-30b-a3b',1)",
             [],
@@ -957,6 +970,21 @@ mod tests {
             db.get_idea(&idea.id).unwrap().unwrap().body,
             "capture, revised"
         );
+    }
+
+    #[test]
+    fn a_deleted_nim_preset_stays_deleted_after_restart() {
+        let dir = std::env::temp_dir().join(format!("spark-nim-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spark.db");
+        {
+            let db = open(&path).unwrap();
+            assert!(db.get_provider("nim").unwrap().is_some(), "a fresh database gets the preset");
+            db.delete_provider("nim").unwrap();
+        }
+        let db = open(&path).unwrap();
+        assert!(db.get_provider("nim").unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

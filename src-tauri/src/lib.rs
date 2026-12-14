@@ -183,6 +183,12 @@ pub fn run() -> Result<(), String> {
             // Tailscale web bridge: off unless the operator enabled it. Bind
             // address comes from settings and is re-checked to be a tailnet IP.
             spawn_bridge_if_enabled(handle.clone(), db_arc.as_ref().clone());
+            std::thread::spawn(|| {
+                let n = stt::sweep_stale_recordings();
+                if n > 0 {
+                    eprintln!("spark: removed {n} leftover dictation recording(s)");
+                }
+            });
             if start_with_capture {
                 if let Some(w) = app.get_webview_window("capture") {
                     let _ = w.show();

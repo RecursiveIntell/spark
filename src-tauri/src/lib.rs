@@ -371,22 +371,41 @@ impl ksni::Tray for SparkTray {
 /// Reads `bridge_enabled` and `bridge_bind` from the settings table (the single
 /// source of truth). The bind address must be a tailnet IP; anything else is
 /// logged and refused, and nothing listens.
+///
+/// Runs in the background and keeps trying for a while: at login Tailscale is
+/// often not connected yet when Spark starts, and one failed attempt used to
+/// leave the web app down for the whole session.
 fn spawn_bridge_if_enabled(app: AppHandle, db: crate::db::Db) {
     if db.raw_setting("bridge_enabled").as_deref() != Some("1") {
         return;
     }
-    let info = match bridge::tailnet_info() {
-        Ok(i) => i,
-        Err(err) => {
-            eprintln!("spark-bridge: not started: {err}");
-            return;
+    tauri::async_runtime::spawn(async move {
+        // About ten minutes: 5s, 10s, then every 20s.
+        let mut delay = std::time::Duration::from_secs(5);
+        for attempt in 0..32 {
+            let db2 = db.clone();
+            let app2 = app.clone();
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                if db2.raw_setting("bridge_enabled").as_deref() != Some("1") {
+                    return Ok(true); // turned off meanwhile; nothing to do
+                }
+                let info = bridge::tailnet_info()?;
+                let assets = commands::embedded_assets(&app2);
+                let port = bridge_control::port(&db2);
+                bridge_control::start(db2, &info, port, assets).map(|_| true)
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            match result {
+                Ok(_) => return,
+                Err(err) => {
+                    eprintln!("spark-bridge: not started (attempt {}): {err}", attempt + 1);
+                }
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(20));
         }
-    };
-    let assets = commands::embedded_assets(&app);
-    let port = bridge_control::port(&db);
-    if let Err(err) = bridge_control::start(db, &info, port, assets) {
-        eprintln!("spark-bridge: not started: {err}");
-    }
+    });
 }
 
 fn build_tray(app: AppHandle) {

@@ -829,7 +829,7 @@ pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Val
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn cancel_dictation(state: State<'_, AppState>) -> CmdResult<()> {
     let rec = state.recording.lock().map_err(e)?.take();
     if let Some(rec) = rec {
@@ -904,13 +904,13 @@ pub fn global_shortcuts_status(
 
 // ---- native (Hyprland) shortcut ownership ----
 /// Whether this session can assign persistent Hyprland bindings.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_shortcuts_available() -> bool {
     crate::hypr_keys::available()
 }
 
 /// Live Hyprland bindings for Spark's own actions.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_shortcuts_status() -> CmdResult<Vec<crate::hypr_keys::ShortcutBinding>> {
     if !crate::hypr_keys::available() {
         return Err("Native Hyprland shortcuts are not available in this session".into());
@@ -924,7 +924,7 @@ pub fn native_shortcuts_status() -> CmdResult<Vec<crate::hypr_keys::ShortcutBind
 }
 
 /// Assign a persistent Hyprland chord to a Spark action.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_shortcut_assign(action: String, chord: String) -> CmdResult<String> {
     if !crate::hypr_keys::available() {
         return Err("Native Hyprland shortcuts are not available in this session".into());
@@ -933,7 +933,7 @@ pub fn native_shortcut_assign(action: String, chord: String) -> CmdResult<String
 }
 
 /// Remove Spark's own Hyprland binding for an action.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn native_shortcut_remove(action: String) -> CmdResult<String> {
     if !crate::hypr_keys::available() {
         return Err("Native Hyprland shortcuts are not available in this session".into());
@@ -1002,13 +1002,13 @@ pub fn embedded_assets(app: &AppHandle) -> crate::bridge_server::AssetFn {
 
 /// Bridge state for Settings: on/off, the phone URL, paired devices, and why it
 /// cannot be enabled when Tailscale is missing.
-#[tauri::command]
-pub fn bridge_status(state: State<'_, AppState>) -> crate::bridge_control::BridgeStatus {
-    crate::bridge_control::status(&state.db)
+#[tauri::command(async)]
+pub fn bridge_status(state: State<'_, AppState>) -> CmdResult<crate::bridge_control::BridgeStatus> {
+    Ok(crate::bridge_control::status(&state.db))
 }
 
 /// Turn the bridge on or off. Enabling publishes Spark to the tailnet over HTTPS.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn bridge_set_enabled(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1023,7 +1023,7 @@ pub fn bridge_set_enabled(
 
 /// Create a one-time pairing link and QR code for a named device. Nothing
 /// lasting is in it: the code works once and expires in minutes.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn bridge_offer_pairing(
     state: State<'_, AppState>,
     name: String,

@@ -74,6 +74,44 @@ Say ‘Hey Spark’ followed by your note. Wake capture uses an enrolled spectra
 - CLI: `./scripts/spark-cli "idea text"`, or pipe stdin. Spark must be running.
 - The optional `scripts/install-hotkey.sh` installer adds a Hyprland binding only when explicitly run. Repository installation does not modify Hyprland configuration.
 
+## Phone and iPad (web app over Tailscale)
+
+Spark can serve its own interface to your phone or iPad over your Tailscale network. Nothing is reachable from the public internet: the page is published only inside your tailnet, over HTTPS, and every device is paired by you on the computer.
+
+### One-time setup
+
+1. Install Tailscale on the computer and on the phone or iPad, signed in to the same tailnet. `tailscale status` on the computer should list both.
+2. In the Tailscale admin console, under **DNS**, turn on **MagicDNS** and **HTTPS Certificates**. Spark's address is your machine's MagicDNS name, for example `https://<machine>.<tailnet>.ts.net:8444/`.
+3. Let your user run `tailscale serve` without sudo (Spark calls it for you):
+
+   ```bash
+   sudo tailscale set --operator=$USER
+   ```
+
+4. In Spark on the computer, open **Settings → Phone & iPad** and choose **Turn on**. Settings then shows the address. Spark publishes it with `tailscale serve --bg --https=8444`, and listens itself only on the computer's tailnet address (port 8445). **Turn off** removes the published address and stops the listener.
+
+If **Turn on** stops with a message about HTTPS certificates or Serve not being enabled, open the admin link in that message, turn the feature on, and try again. If Tailscale isn't connected yet when Spark starts (common right after login), Spark keeps trying in the background for about ten minutes.
+
+### Pairing a device
+
+Each device gets its own key, made on the device and never sent anywhere; a copied link or token doesn't work on another device. Pair in either of two ways:
+
+- **QR code:** type a name for the device in Settings, choose **Show QR code**, and scan it with the phone's camera within 5 minutes.
+- **On the device:** open the Spark address in Safari (or another browser). The page shows a six-digit code. In Settings on the computer, check that the same code is listed under **Devices asking to pair**, name the device, and choose **Approve**.
+
+To install Spark on the Home Screen, open the address in Safari, tap **Share → Add to Home Screen**, then open the new icon. iOS gives an installed app its own storage, separate from Safari, so the Home Screen app pairs once more, using the six-digit code.
+
+Paired devices stay paired until you choose **Revoke** in Settings.
+
+### What works on the phone
+
+- Writing, editing, pinning, tagging, searching and deleting ideas, and switching clusters. Changes made on one device show on the other when you return to it.
+- Summaries. They run on the computer with its providers; API keys never leave the computer.
+- Dictation with the phone's microphone. The recording is sent to the computer and transcribed there with your local voxtype model, so it needs dictation working on the computer.
+- Exporting an idea as Markdown through the share sheet.
+
+Adding or removing a provider, or changing a provider's address, is only possible on the computer. The computer must be on, awake, and running Spark for the phone to reach it.
+
 ## Repository boundary
 
 Generated dependencies, Cargo build output, packaged binaries, local receipts, notes databases, and credentials are not included. `docs/HOSTILE-AUDIT-2026-11-19.md` records the earlier audit and its remaining acceptance debt. Subsequent repairs should be proposed through focused pull requests with their own verification evidence.

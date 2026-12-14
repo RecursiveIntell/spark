@@ -625,7 +625,9 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 .settings-row, .provider-actions, .provider-card .p-head, .capture-actions { flex-wrap: wrap; }
 .settings-row select { max-width: 100%; min-width: 0; }
 .provider-grid { grid-template-columns: 78px minmax(0, 1fr); }
-.dialog { max-width: calc(100vw - 24px); max-height: calc(100vh - 32px); }
+/* The overlay already pads 12vh above the dialog; leave room below too so
+   the Settings footer (Done) is never cut off. */
+.dialog { max-width: calc(100vw - 24px); max-height: calc(88vh - 16px); }
 .capture-status:not(:empty) { order: 5; flex: 1 0 100%; }
 .capture-actions button { flex-shrink: 0; min-height: 36px; }
 .capture-actions #cap-save { min-width: 99px; font-size: 14px; font-weight: 700; }
@@ -721,7 +723,7 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 @supports (height: 100dvh) {
   #app { height: 100dvh; }
   .capture-wrap { height: 100dvh; }
-  .dialog { max-height: calc(100dvh - 32px); }
+  .dialog { max-height: calc(88dvh - 16px); }
 }
 
 /* Installed as a Home Screen app the page runs edge to edge, under the notch and

@@ -21,6 +21,11 @@ elif [[ "${1:-}" != "--remove" ]]; then
 fi
 HYPR_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr"
 
+# POSIX single-quote one shell word: ' becomes '\''.
+shq() { local q="'\\''"; printf "'%s'" "${1//\'/$q}"; }
+# Escape for a Lua double-quoted string.
+luaq() { local s="${1//\\/\\\\}"; printf '%s' "${s//\"/\\\"}"; }
+
 if [[ -f "$HYPR_DIR/bindings.lua" ]]; then
   MODE=lua; FILE="$HYPR_DIR/bindings.lua"
 elif [[ -f "$HYPR_DIR/hyprland.conf" ]]; then
@@ -28,14 +33,20 @@ elif [[ -f "$HYPR_DIR/hyprland.conf" ]]; then
 else
   echo "No Hyprland bindings file found in $HYPR_DIR" >&2; exit 1
 fi
+# Edit the real file, not a symlink to it (sed -i would replace the link).
+FILE="$(readlink -f "$FILE")"
+BACKUP="$FILE.bak.spark-$(date +%Y%m%d-%H%M%S)"
 
 if [[ "${1:-}" == "--remove" ]]; then
-  if grep -Eq -- "$MARK_RE" "$FILE"; then
-    cp "$FILE" "$FILE.bak.spark"
-    sed -E -i "/$MARK_RE/d" "$FILE"
-    echo "Removed Spark bind from $FILE. Reload Hyprland config to apply."
+  # Only this script's own bind (it runs `spark --capture`). A Quick Capture
+  # shortcut set in Spark's Settings uses `--shortcut` and is left alone.
+  OWN_RE="--capture.*$MARK_RE"
+  if grep -Eq -- "$OWN_RE" "$FILE"; then
+    cp "$FILE" "$BACKUP"
+    sed -E -i "/$OWN_RE/d" "$FILE"
+    echo "Removed Spark bind from $FILE (backup: $BACKUP). Reload Hyprland config to apply."
   else
-    echo "No Spark bind present."
+    echo "No bind from this script present. (Shortcuts set in Spark's Settings are changed there.)"
   fi
   exit 0
 fi
@@ -44,34 +55,34 @@ fi
 # hyprland.conf has no "--" comments, so Spark received the marker as capture
 # text. Drop those lines and write a current bind below.
 if [[ "$MODE" == "conf" ]] && grep -Eq -- '^bind = .* -- spark-quick-capture$' "$FILE"; then
-  cp "$FILE" "$FILE.bak.spark-old-bind"
+  cp "$FILE" "$BACKUP"
   sed -E -i '/^bind = .* -- spark-quick-capture$/d' "$FILE"
-  echo "Removed an outdated Spark bind from $FILE (backup: $FILE.bak.spark-old-bind)."
+  echo "Removed an outdated Spark bind from $FILE (backup: $BACKUP)."
 fi
 
 if grep -Eq -- "$MARK_RE" "$FILE"; then
-  echo "Spark bind already present in $FILE — nothing to do."
+  echo "A Spark Quick Capture bind is already in $FILE — nothing to do."
+  echo "(To change its keys, use Settings → Shortcuts in Spark.)"
   exit 0
 fi
 
+CMD="$(shq "$SPARK_BIN") --capture"
 if [[ "$MODE" == "lua" ]]; then
-  # Omarchy Lua DSL: o.bind(keys, description, command). Quote the binary so
-  # spaces in $HOME do not break the binding.
-  QUOTED=$(printf '%s' "$SPARK_BIN" | sed "s/'/'\\\\''/g")
-  LINE="o.bind(\"SUPER + ALT + I\", \"Spark quick capture\", '$QUOTED --capture') $MARK"
+  # Omarchy Lua DSL: o.bind(keys, description, command). The command string is
+  # handed to the shell as is, so the path is shell-quoted, then Lua-escaped.
+  # Spark's Settings → Shortcuts recognizes this line and can replace it.
+  LINE="o.bind(\"SUPER + ALT + I\", \"Spark quick capture\", \"$(luaq "$CMD")\") $MARK"
 else
-  # hyprland.conf exec is not a shell. sh -c applies the quotes; the marker
-  # stays a comment so it is not passed to Spark as capture text.
-  QUOTED=$(printf '%s' "$SPARK_BIN" | sed "s/'/'\\\\''/g")
-  LINE="bind = SUPER ALT, I, exec, sh -c '$QUOTED --capture' # spark-quick-capture"
+  # The marker stays a comment so it is not passed to Spark as capture text.
+  LINE="bind = SUPER ALT, I, exec, sh -c $(shq "$CMD") # spark-quick-capture"
 fi
 
 if grep -Eq 'SUPER ALT, I|SUPER \+ ALT \+ I|Super\+Alt\+I' "$FILE"; then
   echo "Warning: $FILE already mentions Super+Alt+I. Spark's in-app portal shortcut can also bind Super+Alt+I, so both may fire." >&2
 fi
 
-cp "$FILE" "$FILE.bak.spark"
+cp "$FILE" "$BACKUP"
 printf '\n%s\n' "$LINE" >> "$FILE"
-echo "Added to $FILE (backup: $FILE.bak.spark):"
+echo "Added to $FILE (backup: $BACKUP):"
 echo "  $LINE"
 echo "Reload Hyprland config (omarchy menu → reload, or log out/in) to activate Super+Alt+I."

@@ -1185,7 +1185,7 @@ async function pickShortcutChord(body: HTMLElement, action: string): Promise<str
     <div class="dialog-header"><span>Shortcut for ${escapeHtml(label)}</span></div>
     <div class="dialog-body">
       <p style="margin-bottom:10px">Press the key or chord you want to use, then choose <b>Use this chord</b>.</p>
-      <p id="sc-pick-readout" style="font-family:var(--mono);font-size:13px;color:var(--fg-bright);min-height:22px">waiting for a key…</p>
+      <p id="sc-pick-readout" role="status" aria-live="polite" style="font-family:var(--mono);font-size:13px;color:var(--fg-bright);min-height:22px">waiting for a key…</p>
       <p class="hint" style="margin-top:8px">Numpad keys are captured by physical position, so they work the same with NumLock on or off. A bare letter is rejected — use a modifier with it.</p>
     </div>
     <div class="dialog-footer">
@@ -1200,10 +1200,24 @@ async function pickShortcutChord(body: HTMLElement, action: string): Promise<str
   const cancelBtn = dialog.querySelector("#sc-pick-cancel") as HTMLButtonElement;
 
   let captured: string | null = null;
+  let finish: (value: string | null) => void = () => {};
   const onKey = (ev: KeyboardEvent) => {
-    ev.preventDefault();
+    // Nothing behind the picker (settings, editor, global shortcuts) sees keys.
     ev.stopPropagation();
-    if (ev.key === "Escape") return; // Escape cancels below, via the button or this key.
+    const noMods = !ev.ctrlKey && !ev.altKey && !ev.metaKey;
+    if (ev.key === "Escape") { ev.preventDefault(); finish(null); return; }
+    // Bare Tab, Enter and Space operate the picker's own buttons; they can't be
+    // shortcuts anyway (the backend needs a modifier for them).
+    if (noMods && ev.key === "Tab") {
+      ev.preventDefault();
+      const order = [cancelBtn, applyBtn].filter((b) => !b.disabled);
+      const i = order.indexOf(document.activeElement as HTMLButtonElement);
+      const next = order[(i + (ev.shiftKey ? -1 : 1) + order.length) % order.length] ?? cancelBtn;
+      next.focus();
+      return;
+    }
+    if (noMods && !ev.shiftKey && (ev.key === "Enter" || ev.key === " ")) return;
+    ev.preventDefault();
     const chord = chordFromKeyEvent(ev.code, {
       ctrl: ev.ctrlKey,
       alt: ev.altKey,
@@ -1219,11 +1233,12 @@ async function pickShortcutChord(body: HTMLElement, action: string): Promise<str
     captured = chord;
     readout.textContent = formatChord(chord);
     applyBtn.disabled = false;
+    applyBtn.focus();
   };
   document.addEventListener("keydown", onKey, true);
 
   return await new Promise<string | null>((resolve) => {
-    const finish = (value: string | null) => {
+    finish = (value: string | null) => {
       document.removeEventListener("keydown", onKey, true);
       overlay.remove();
       resolve(value);
@@ -1231,12 +1246,7 @@ async function pickShortcutChord(body: HTMLElement, action: string): Promise<str
     cancelBtn.addEventListener("click", () => finish(null));
     overlay.addEventListener("click", (ev) => { if (ev.target === overlay) finish(null); });
     applyBtn.addEventListener("click", () => finish(captured));
-    // Escape is handled here rather than by the global key handler.
-    const onEscape = (ev: KeyboardEvent) => {
-      if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); }
-    };
-    document.addEventListener("keydown", onEscape, true);
-    applyBtn.focus();
+    cancelBtn.focus();
   });
 }
 
@@ -1644,7 +1654,11 @@ async function renderSettings() {
         }
       } catch (err) {
         toast(`shortcut setup failed: ${err}`, true);
-      } finally { btn.disabled = false; }
+      } finally {
+        btn.disabled = false;
+        // The picker is gone; put focus back where the user started.
+        if (document.contains(btn)) btn.focus();
+      }
     });
   };
   wireConfigure("configure-sc", "quick-capture");

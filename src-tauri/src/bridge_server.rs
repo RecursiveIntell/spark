@@ -299,7 +299,30 @@ pub fn router_with_ui(
             let assets = assets.clone();
             async move { static_response(req.uri().path(), assets.as_ref()) }
         })
+        .layer(middleware::map_response(security_headers))
         .with_state(state)
+}
+
+/// The page's content policy. The UI is one bundled module script and its
+/// stylesheet, all served from this origin; nothing inline, nothing remote.
+pub const PHONE_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+
+/// Headers every bridge response carries: no MIME sniffing, no framing by
+/// another site, no referrer leaking the tailnet address, and the content
+/// policy on pages.
+async fn security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, header::HeaderValue::from_static("nosniff"));
+    h.insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, header::HeaderValue::from_static("no-referrer"));
+    let is_html = h
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/html"));
+    if is_html {
+        h.insert(header::CONTENT_SECURITY_POLICY, header::HeaderValue::from_static(PHONE_CSP));
+    }
+    resp
 }
 
 /// Serve one embedded UI file. `/api/*` never falls through to static files, a
@@ -312,7 +335,11 @@ pub fn static_response(path: &str, assets: Option<&AssetFn>) -> Response {
     let Some(assets) = assets else { return not_found() };
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
+    // The app's asset lookup answers a missing file with index.html. A request
+    // for a missing script or image must get a 404, not the page.
+    let wants_file = rel.rsplit('/').next().is_some_and(|last| last.contains('.')) && !rel.ends_with(".html");
     match assets(rel) {
+        Some((_, mime)) if wants_file && mime.starts_with("text/html") => not_found(),
         Some((bytes, mime)) => (
             [
                 (header::CONTENT_TYPE, mime),
@@ -644,6 +671,33 @@ mod tests {
         let app = router_with_ui(state_with("ipad", "tok"), test_db(), Some(fake_assets()));
         let req = Request::builder().uri("/nope.css").body(Body::empty()).unwrap();
         assert_eq!(status(app, req).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pages_carry_a_content_policy_and_every_response_is_hardened() {
+        let app = router_with_ui(state_with("ipad", "tok"), test_db(), Some(fake_assets()));
+        let page = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(page.headers()[header::CONTENT_SECURITY_POLICY], PHONE_CSP);
+        assert_eq!(page.headers()[header::X_FRAME_OPTIONS], "DENY");
+        let api = app
+            .oneshot(Request::builder().uri("/api/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(api.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert!(api.headers().get(header::CONTENT_SECURITY_POLICY).is_none());
+    }
+
+    #[test]
+    fn a_missing_file_is_a_404_not_the_page() {
+        // Mirrors the app's resolver: anything unknown comes back as index.html.
+        let assets: AssetFn = Arc::new(|_p: &str| Some((b"<html></html>".to_vec(), "text/html".to_string())));
+        assert_eq!(static_response("/assets/gone.js", Some(&assets)).status(), StatusCode::NOT_FOUND);
+        assert_eq!(static_response("/", Some(&assets)).status(), StatusCode::OK);
+        assert_eq!(static_response("/index.html", Some(&assets)).status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -1517,11 +1517,17 @@ async function renderSettings() {
     };
     // Devices that asked to be paired (an installed Home Screen app, for example).
     // The operator confirms the six digits match the device's screen, then approves.
+    // Redrawn only when the set of requests changes, so a name being typed
+    // into a row (and its focus) survives the 2-second refresh.
+    let shownRequests = "";
     const renderRequests = async () => {
       const slot = box.querySelector("#bridge-requests") as HTMLElement | null;
       if (!slot) return;
       let reqs: import("./api").PairingRequestView[] = [];
       try { reqs = await api.bridgePendingRequests(); } catch { return; }
+      const key = reqs.map(r => `${r.id}:${r.code}`).join("|");
+      if (key === shownRequests && slot.isConnected) return;
+      shownRequests = key;
       if (!reqs.length) { slot.innerHTML = ""; return; }
       slot.innerHTML = `<div class="hint"><b>Devices asking to pair.</b> Approve only if the code on the device's screen matches.</div>` +
         reqs.map(r => `
@@ -1546,6 +1552,7 @@ async function renderSettings() {
     };
     const requestTimer = setInterval(() => {
       if (!document.body.contains(box)) { clearInterval(requestTimer); return; }
+      if ($("#settings-overlay").classList.contains("hidden")) return; // nobody is looking
       void renderRequests();
     }, 2000);
     try { render(await api.bridgeStatus()); void renderRequests(); }

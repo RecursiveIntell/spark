@@ -138,6 +138,18 @@ pub fn offer_pairing(db: &Db, name: &str) -> Result<PairingOffer, String> {
     if db.raw_setting("bridge_enabled").as_deref() != Some("1") {
         return Err("turn phone access on before pairing a device".into());
     }
+    // Refuse now rather than after the device has scanned the code: a bound
+    // device with this name would make the redeem fail and burn the code.
+    let taken = shared_devices()?
+        .read()
+        .map(|r| r.devices.iter().any(|d| d.name == name.trim() && !d.public_key.is_empty()))
+        .unwrap_or(false);
+    if taken {
+        return Err(format!(
+            "a device named {} is already paired; pick another name or revoke it first",
+            name.trim()
+        ));
+    }
     let info = bridge::tailnet_info()?;
     let code = bridge::new_token()?;
     let now = std::time::SystemTime::now()

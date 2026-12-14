@@ -513,14 +513,82 @@ pub fn parse_tailnet_info(json: &str) -> Result<TailnetInfo, String> {
 
 /// Ask the local Tailscale daemon who this machine is on the tailnet.
 pub fn tailnet_info() -> Result<TailnetInfo, String> {
-    let out = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-        .map_err(|e| format!("tailscale is not available: {e}"))?;
-    if !out.status.success() {
-        return Err("tailscale is not running or not logged in".into());
+    let out = run_with_timeout(
+        std::process::Command::new("tailscale").args(["status", "--json"]),
+        std::time::Duration::from_secs(5),
+    )
+    .map_err(|e| format!("tailscale is not available: {e}"))?;
+    match out.status {
+        Some(s) if s.success() => {}
+        Some(_) => return Err("tailscale is not running or not logged in".into()),
+        None => return Err("tailscale did not answer within 5 seconds".into()),
     }
-    parse_tailnet_info(&String::from_utf8_lossy(&out.stdout))
+    parse_tailnet_info(&out.stdout)
+}
+
+/// Output of a child process run with a deadline.
+pub struct TimedOutput {
+    /// `None` when the deadline passed and the child was killed.
+    pub status: Option<std::process::ExitStatus>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Run a command, killing it if it outlives `limit`. Tailscale commands can
+/// wait indefinitely (for example `serve` waiting for the tailnet admin to
+/// enable HTTPS), and Spark must never hang on them.
+pub fn run_with_timeout(
+    cmd: &mut std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<TimedOutput> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    // Its own process group, so a timeout also stops anything it started
+    // (otherwise a grandchild keeps the output pipes open).
+    let mut child = cmd
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut out = child.stdout.take();
+    let mut err = child.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = out.as_mut() {
+            let _ = o.read_to_string(&mut s);
+        }
+        s
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(e) = err.as_mut() {
+            let _ = e.read_to_string(&mut s);
+        }
+        s
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break Some(st);
+        }
+        if std::time::Instant::now() >= deadline {
+            // SAFETY: plain syscall on the group this function created.
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    Ok(TimedOutput {
+        status,
+        stdout: out_t.join().unwrap_or_default(),
+        stderr: err_t.join().unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -546,6 +614,31 @@ pub(crate) mod tests {
         use p256::ecdsa::signature::Signer;
         let sig: p256::ecdsa::Signature = test_signing_key().sign(&proof_message(method, path, ts, nonce));
         hex::encode(sig.to_bytes())
+    }
+
+    #[test]
+    fn a_slow_command_is_killed_at_its_deadline() {
+        let started = std::time::Instant::now();
+        let out = run_with_timeout(
+            std::process::Command::new("sh").args(["-c", "echo early; sleep 5"]),
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap();
+        assert!(out.status.is_none());
+        assert_eq!(out.stdout.trim(), "early");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_quick_command_reports_its_status_and_output() {
+        let out = run_with_timeout(
+            std::process::Command::new("sh").args(["-c", "echo hi; echo oops >&2; exit 3"]),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(out.status.and_then(|s| s.code()), Some(3));
+        assert_eq!(out.stdout.trim(), "hi");
+        assert_eq!(out.stderr.trim(), "oops");
     }
 
     #[test]

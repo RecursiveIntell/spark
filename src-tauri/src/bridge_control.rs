@@ -17,6 +17,18 @@ pub const DEFAULT_PORT: u16 = 8444;
 const BACKEND_OFFSET: u16 = 1;
 
 static TASK: Mutex<Option<tauri::async_runtime::JoinHandle<()>>> = Mutex::new(None);
+/// Why the listener last stopped or failed to start, shown in Settings.
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_last_error(e: Option<String>) {
+    if let Ok(mut g) = LAST_ERROR.lock() {
+        *g = e;
+    }
+}
+
+fn last_error() -> Option<String> {
+    LAST_ERROR.lock().ok().and_then(|g| g.clone())
+}
 
 /// The one in-memory device registry. The listener authenticates against it and
 /// the pairing commands mutate it, so pairing and revoking take effect on the
@@ -179,8 +191,9 @@ pub fn phone_url(info: &TailnetInfo, port: u16) -> String {
 }
 
 fn running() -> bool {
+    // A handle alone is not enough: a failed bind ends the task at once.
     TASK.lock()
-        .map(|t| t.as_ref().is_some_and(|_| true))
+        .map(|t| t.as_ref().is_some_and(|h| !h.inner().is_finished()))
         .unwrap_or(false)
 }
 
@@ -190,9 +203,11 @@ pub fn status(db: &Db) -> BridgeStatus {
         Ok(info) => (Some(phone_url(&info, port(db))), None),
         Err(e) => (None, Some(e)),
     };
+    let running = running();
+    let problem = problem.or_else(|| if enabled && !running { last_error() } else { None });
     BridgeStatus {
         enabled,
-        running: running(),
+        running,
         url,
         devices: shared_devices()
             .ok()
@@ -203,18 +218,31 @@ pub fn status(db: &Db) -> BridgeStatus {
 }
 
 fn serve_cmd(args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new("tailscale")
-        .arg("serve")
-        .args(args)
-        .output()
-        .map_err(|e| format!("tailscale is not available: {e}"))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "tailscale serve failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+    let out = bridge::run_with_timeout(
+        std::process::Command::new("tailscale").arg("serve").args(args),
+        std::time::Duration::from_secs(20),
+    )
+    .map_err(|e| format!("tailscale is not available: {e}"))?;
+    match out.status {
+        Some(s) if s.success() => Ok(()),
+        Some(_) => Err(format!("tailscale serve failed: {}", out.stderr.trim())),
+        // `tailscale serve` waits here when Serve/HTTPS is not enabled for the
+        // tailnet yet, printing the admin page to visit.
+        None => Err(serve_timeout_message(&format!("{}\n{}", out.stdout, out.stderr))),
+    }
+}
+
+/// Explain a `tailscale serve` that never finished, passing on the admin
+/// link it printed when there is one.
+fn serve_timeout_message(output: &str) -> String {
+    let link = output
+        .split_whitespace()
+        .find(|w| w.starts_with("https://login.tailscale.com/"));
+    match link {
+        Some(l) => format!(
+            "Tailscale needs HTTPS certificates and Serve turned on for this tailnet. Open {l} to turn them on, then try again."
+        ),
+        None => "tailscale serve did not finish. Check that MagicDNS and HTTPS certificates are on in the Tailscale admin console, and that this user may run `tailscale serve` (sudo tailscale set --operator=$USER).".into(),
     }
 }
 
@@ -231,12 +259,22 @@ pub fn start(db: Db, info: &TailnetInfo, port: u16, assets: AssetFn) -> Result<(
         save: Arc::new(bridge::save_registry),
     };
     let backend = port + BACKEND_OFFSET;
+    set_last_error(None);
     let handle = tauri::async_runtime::spawn(async move {
         if let Err(err) = bridge_server::serve(state, db, ip, backend, Some(assets)).await {
             eprintln!("spark-bridge: {err}");
+            set_last_error(Some(err));
         }
     });
     *TASK.lock().map_err(|_| "bridge lock poisoned")? = Some(handle);
+    // A bind failure (port in use, address not up yet) ends the task almost
+    // at once; report it instead of claiming the bridge is on.
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if !running() {
+            return Err(last_error().unwrap_or_else(|| "the bridge listener stopped".into()));
+        }
+    }
     Ok(())
 }
 
@@ -282,6 +320,15 @@ mod tests {
             ip: "100.83.204.11".into(),
             dns_name: "hp.tail445500.ts.net".into(),
         }
+    }
+
+    #[test]
+    fn a_hung_serve_passes_on_the_admin_link() {
+        let msg = serve_timeout_message(
+            "Serve is not enabled on your tailnet.\nTo enable, visit:\n\n         https://login.tailscale.com/f/serve?node=abc\n",
+        );
+        assert!(msg.contains("https://login.tailscale.com/f/serve?node=abc"), "{msg}");
+        assert!(serve_timeout_message("").contains("tailscale set --operator"));
     }
 
     #[test]

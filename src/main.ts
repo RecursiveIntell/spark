@@ -205,6 +205,7 @@ function buildMainLayout() {
         <div class="distill-body" id="distill-body" aria-label="Summary" role="region"></div>
         <div class="distill-footer">
           <span class="run-meta" id="run-meta"></span>
+          <button class="ghost" id="btn-stop-summary" hidden>◼ Stop</button>
           <button class="ghost" id="btn-copy-summary">Copy</button>
           <button class="ghost" id="btn-export-md">Export .md</button>
         </div>
@@ -277,8 +278,8 @@ function renderClusters() {
     const select = () => {
       const id = (item as HTMLElement).dataset.cluster || null;
       S.activeCluster = id;
-      void api.setSetting("active_cluster_id", id ?? "");
-      void loadIdeas();
+      void api.setSetting("active_cluster_id", id ?? "").catch(() => { /* only remembers the choice */ });
+      void loadIdeas().catch(err => toast(`could not load ideas: ${err}`, true));
       renderClusters();
     };
     item.addEventListener("click", select);
@@ -487,6 +488,8 @@ function renderDistill() {
   const hist = $("#history-select") as HTMLSelectElement;
 
   const streamingHere = S.streaming && S.runIdea === S.current?.id;
+  // On a phone the Summary pane hides the editor's Stop button, so offer one here.
+  ($("#btn-stop-summary") as HTMLButtonElement).hidden = !streamingHere;
   if (!S.summaries[S.shownSummaryIdx]) S.shownSummaryIdx = 0;
   hist.disabled = streamingHere || !S.summaries.length;
   ($("#btn-copy-summary") as HTMLButtonElement).disabled = streamingHere ? !S.streamText : !S.summaries.length;
@@ -875,6 +878,7 @@ async function recoverMissingIdeaInner(orphan: Idea): Promise<Idea | null> {
     S.summaries = [];
     S.shownSummaryIdx = 0;
     setSaveState(S.dirty ? "dirty" : "saved");
+    renderPin(); // the new idea starts unpinned; don't keep showing the old pin
   }
   try {
     await refreshClusters();
@@ -959,6 +963,9 @@ async function startSummarizeAttempt(recoveryAttempted: boolean) {
       if (!currentText.trim()) throw new Error("nothing to summarize — the buffer is empty");
 
       S.streaming = true;
+      // Streaming now guards against a double start; a press after a Stop
+      // must not be ignored while the cancelled call is still returning.
+      summarizeStarting = false;
       S.streamText = "";
       // Generate the id before invoke: stream events may arrive during await.
       const runId = crypto.randomUUID();
@@ -1441,9 +1448,14 @@ async function renderSettings() {
 
   const follow = body.querySelector("#follow-theme") as HTMLInputElement | null;
   follow?.addEventListener("change", async () => {
-    await api.setSetting("follow_omarchy_theme", follow.checked ? "1" : "0");
-    S.settings = await api.getSettings();
-    await applyTheme();
+    try {
+      await api.setSetting("follow_omarchy_theme", follow.checked ? "1" : "0");
+      S.settings = await api.getSettings();
+      await applyTheme();
+    } catch (err) {
+      follow.checked = !follow.checked;
+      toast(`could not change the theme setting: ${err}`, true);
+    }
   });
   body.querySelector("#reload-theme")?.addEventListener("click", async () => {
     await applyTheme();
@@ -2274,7 +2286,7 @@ async function initMain() {
     }
     hideOverlay("cluster-overlay");
     S.activeCluster = c.id;
-    void api.setSetting("active_cluster_id", c.id);
+    void api.setSetting("active_cluster_id", c.id).catch(() => { /* only remembers the choice */ });
     await refreshClusters();
     await loadIdeas();
   });
@@ -2348,6 +2360,7 @@ async function initMain() {
     } catch (err) { renderModelPicker(); toast(`Could not select model: ${err}`, true); }
     finally { model.disabled = false; }
   });
+  $("#btn-stop-summary").addEventListener("click", () => { if (S.streaming) void startSummarize(); });
   $("#btn-copy-summary").addEventListener("click", async () => {
     const s = S.summaries[S.shownSummaryIdx];
     const text = S.streaming && S.runIdea === S.current?.id ? S.streamText : s?.content;
@@ -2362,7 +2375,7 @@ async function initMain() {
     if (!await saved()) return;
     try {
       const path = await api.saveMarkdownFile(S.current.id);
-      toast(`exported → ${path}`);
+      if (path !== "cancelled") toast(`exported → ${path}`);
     } catch (err) { toast(`export failed: ${err}`, true); }
   });
   $("#btn-settings").addEventListener("click", () => void openSettings());
@@ -2493,8 +2506,17 @@ async function initMain() {
   const st = await api.dictationStatus();
   if (!st.recorder_available || !st.transcriber_available) {
     ($("#btn-mic") as HTMLButtonElement).disabled = true;
-    ($("#btn-mic") as HTMLButtonElement).title = "Dictation unavailable (needs pw-record + voxtype)";
+    ($("#btn-mic") as HTMLButtonElement).title = IS_PHONE
+      ? "Dictation unavailable: your computer's transcriber isn't set up"
+      : "Dictation unavailable (needs pw-record + voxtype)";
+  } else if (IS_PHONE) {
+    ($("#btn-mic") as HTMLButtonElement).title = "Dictate with this device's microphone";
   }
+  // Leaving the app (switching apps on a phone, closing the tab) must not lose
+  // the last edits still waiting out the save delay.
+  const flushOnLeave = () => { if (S.dirty) { clearTimeout(S.saveTimer); void flushSave(); } };
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushOnLeave(); });
+  window.addEventListener("pagehide", flushOnLeave);
 }
 
 // ---------------------------------------------------------------------------

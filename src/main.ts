@@ -1,5 +1,5 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakePrompt, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, bridgeReady, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakePrompt, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { createHideOnClose } from "./main-close";
 import { captureEscapeAction, shouldAdoptCaptureIdea, canReceiveVoiceDraft } from "./capture-policy";
@@ -1443,7 +1443,7 @@ async function renderSettings() {
   void (async () => {
     const box = body.querySelector("#bridge-body") as HTMLElement | null;
     if (!box) return;
-    const render = (st: import("./api").BridgeStatus, pairedUrl?: string) => {
+    const render = (st: import("./api").BridgeStatus) => {
       const devices = st.devices.length
         ? st.devices.map(d => `<div class="settings-row"><label>${escapeHtml(d)}</label><button class="ghost" data-revoke="${escapeHtml(d)}">Revoke</button></div>`).join("")
         : `<div class="hint">No devices paired yet.</div>`;
@@ -1454,23 +1454,15 @@ async function renderSettings() {
         </div>
         <div class="hint">${st.problem ? `Unavailable: ${escapeHtml(st.problem)}` :
           st.enabled ? `On. Reachable only from devices on your Tailscale network at <code>${escapeHtml(st.url ?? "")}</code>.` :
-          "Off. Nothing is listening on the network. Turning it on publishes Spark to your tailnet over HTTPS; every device still needs its own token."}</div>
+          "Off. Nothing is listening on the network. Turning it on publishes Spark to your tailnet over HTTPS. Each device is tied to a key that never leaves it, so a copied link or token does not work anywhere else."}</div>
         ${st.enabled ? `
           <div class="settings-row">
             <input id="bridge-name" placeholder="Device name (e.g. iPad)" maxlength="64" style="flex:1">
-            <button class="ghost" id="bridge-pair">Pair device</button>
+            <button class="ghost" id="bridge-pair">Show QR code</button>
           </div>
           <div id="bridge-link"></div>
+          <div id="bridge-requests"></div>
           ${devices}` : ""}`;
-      if (pairedUrl) {
-        const link = box.querySelector("#bridge-link") as HTMLElement;
-        link.innerHTML = `<div class="hint">Open this link on the device <b>once</b>. It is shown only now and contains the device's token.</div>
-          <input id="bridge-url" readonly style="width:100%;font-family:var(--mono);font-size:11px" value="${escapeHtml(pairedUrl)}">
-          <button class="ghost" id="bridge-copy">Copy link</button>`;
-        (box.querySelector("#bridge-copy") as HTMLButtonElement).onclick = async () => {
-          await navigator.clipboard.writeText(pairedUrl); toast("link copied");
-        };
-      }
       (box.querySelector("#bridge-toggle") as HTMLButtonElement | null)?.addEventListener("click", async (ev) => {
         const btn = ev.currentTarget as HTMLButtonElement; btn.disabled = true;
         try { render(await api.bridgeSetEnabled(!st.enabled)); }
@@ -1482,16 +1474,70 @@ async function renderSettings() {
         if (!name) { toast("name the device first", true); return; }
         btn.disabled = true;
         try {
-          const url = await api.bridgePairPhone(name);
-          render(await api.bridgeStatus(), url);
-        } catch (err) { toast(`pairing failed: ${err}`, true); btn.disabled = false; }
+          const offer = await api.bridgeOfferPairing(name);
+          const link = box.querySelector("#bridge-link") as HTMLElement;
+          // The QR arrives as SVG from our own backend; show it as an image so it
+          // is never parsed as page markup.
+          const qr = "data:image/svg+xml;base64," + btoa(offer.qr_svg);
+          link.innerHTML = `
+            <div class="hint">Scan with the camera on <b>${escapeHtml(name)}</b>. It opens Spark and pairs that device. This code works once and expires in ${Math.round(offer.expires_in_secs / 60)} minutes.</div>
+            <img alt="QR code to pair ${escapeHtml(name)}" src="${qr}" style="width:240px;height:240px;background:#fff;padding:8px;border-radius:8px;display:block;margin:8px 0">
+            <div class="settings-row"><span id="bridge-wait" class="hint">Waiting for the device…</span>
+              <button class="ghost" id="bridge-copy">Copy link</button></div>`;
+          (box.querySelector("#bridge-copy") as HTMLButtonElement).onclick = async () => {
+            await navigator.clipboard.writeText(offer.url); toast("link copied");
+          };
+          // Watch for the device to appear so the screen can confirm it worked.
+          const deadline = Date.now() + offer.expires_in_secs * 1000;
+          const poll = setInterval(async () => {
+            if (!document.body.contains(link) || Date.now() > deadline) { clearInterval(poll); return; }
+            try {
+              const st = await api.bridgeStatus();
+              if (st.devices.includes(name)) { clearInterval(poll); toast(`${name} paired`); render(st); }
+            } catch { /* keep waiting */ }
+          }, 1500);
+        } catch (err) { toast(`pairing failed: ${err}`, true); }
+        finally { btn.disabled = false; }
       });
       box.querySelectorAll<HTMLButtonElement>("[data-revoke]").forEach(b => b.addEventListener("click", async () => {
         try { await api.bridgeRevokeDevice(b.dataset.revoke!); render(await api.bridgeStatus()); toast("device revoked"); }
         catch (err) { toast(`revoke failed: ${err}`, true); }
       }));
     };
-    try { render(await api.bridgeStatus()); }
+    // Devices that asked to be paired (an installed Home Screen app, for example).
+    // The operator confirms the six digits match the device's screen, then approves.
+    const renderRequests = async () => {
+      const slot = box.querySelector("#bridge-requests") as HTMLElement | null;
+      if (!slot) return;
+      let reqs: import("./api").PairingRequestView[] = [];
+      try { reqs = await api.bridgePendingRequests(); } catch { return; }
+      if (!reqs.length) { slot.innerHTML = ""; return; }
+      slot.innerHTML = `<div class="hint"><b>Devices asking to pair.</b> Approve only if the code on the device's screen matches.</div>` +
+        reqs.map(r => `
+          <div class="settings-row" data-req="${escapeHtml(r.id)}">
+            <label><b style="font-family:var(--mono);letter-spacing:.12em">${escapeHtml(r.code)}</b> ${escapeHtml(r.label)}</label>
+            <input class="req-name" value="${escapeHtml(r.label)}" maxlength="64" style="width:130px">
+            <button class="ghost req-approve">Approve</button>
+            <button class="ghost req-deny">Deny</button>
+          </div>`).join("");
+      slot.querySelectorAll<HTMLElement>("[data-req]").forEach(row => {
+        const id = row.dataset.req!;
+        (row.querySelector(".req-approve") as HTMLButtonElement).onclick = async () => {
+          const name = (row.querySelector(".req-name") as HTMLInputElement).value.trim();
+          if (!name) { toast("name the device first", true); return; }
+          try { await api.bridgeApproveRequest(id, name); toast(`${name} paired`); render(await api.bridgeStatus()); }
+          catch (err) { toast(`approve failed: ${err}`, true); }
+        };
+        (row.querySelector(".req-deny") as HTMLButtonElement).onclick = async () => {
+          await api.bridgeDenyRequest(id).catch(() => {}); void renderRequests();
+        };
+      });
+    };
+    const requestTimer = setInterval(() => {
+      if (!document.body.contains(box)) { clearInterval(requestTimer); return; }
+      void renderRequests();
+    }, 2000);
+    try { render(await api.bridgeStatus()); void renderRequests(); }
     catch { (body.querySelector("#bridge-body") as HTMLElement).closest(".settings-section")?.remove(); }
   })();
 
@@ -2429,7 +2475,7 @@ const isCapture = new URLSearchParams(window.location.search).has("capture");
 if (isCapture) {
   void applyTheme().then(buildCaptureLayout);
 } else {
-  void initMain().catch((err) => {
+  void bridgeReady.then(() => initMain()).catch((err) => {
     document.body.innerHTML = `<pre style="color:#de6145;padding:20px">Spark failed to start:\n${escapeHtml(String(err))}</pre>`;
   });
 }

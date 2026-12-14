@@ -1002,13 +1002,32 @@ pub fn bridge_set_enabled(
     }
 }
 
-/// Pair a device and return the ready-to-open phone link. The token appears
-/// only in this response, inside the URL fragment, and is never stored.
+/// Create a one-time pairing link and QR code for a named device. Nothing
+/// lasting is in it: the code works once and expires in minutes.
 #[tauri::command]
-pub fn bridge_pair_phone(state: State<'_, AppState>, name: String) -> CmdResult<String> {
-    let info = crate::bridge::tailnet_info()?;
-    let token = crate::bridge_control::pair(&name)?;
-    Ok(crate::bridge_control::phone_url(&info, crate::bridge_control::port(&state.db), Some(&token)))
+pub fn bridge_offer_pairing(
+    state: State<'_, AppState>,
+    name: String,
+) -> CmdResult<crate::bridge_control::PairingOffer> {
+    crate::bridge_control::offer_pairing(&state.db, &name)
+}
+
+/// Devices asking to be paired, each with the six-digit code both screens show.
+#[tauri::command]
+pub fn bridge_pending_requests() -> Vec<crate::bridge::RequestView> {
+    crate::bridge_control::pending_requests()
+}
+
+/// Approve a pairing request under a name. Only a human at the desktop can do
+/// this; no `/api` route reaches it.
+#[tauri::command]
+pub fn bridge_approve_request(id: String, name: String) -> CmdResult<()> {
+    crate::bridge_control::approve_request(&id, &name)
+}
+
+#[tauri::command]
+pub fn bridge_deny_request(id: String) -> bool {
+    crate::bridge_control::deny_request(&id)
 }
 
 // ---- wake-word detection ----

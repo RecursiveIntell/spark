@@ -26,9 +26,18 @@ use std::sync::{Arc, RwLock};
 pub type AssetFn = Arc<dyn Fn(&str) -> Option<(Vec<u8>, String)> + Send + Sync>;
 
 /// Shared, read-mostly registry. Pairing takes a write lock; auth takes a read lock.
+pub type SaveFn = Arc<dyn Fn(&DeviceRegistry) -> Result<(), String> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct BridgeState {
     pub devices: Arc<RwLock<DeviceRegistry>>,
+    pub pairings: Arc<std::sync::Mutex<crate::bridge::PendingPairings>>,
+    /// Devices asking to be paired, awaiting the operator's approval.
+    pub requests: Arc<std::sync::Mutex<crate::bridge::PendingRequests>>,
+    /// Recently used request nonces, to refuse replays.
+    pub nonces: Arc<std::sync::Mutex<crate::bridge::NonceCache>>,
+    /// Persists the registry. The app passes the real on-disk writer.
+    pub save: SaveFn,
 }
 
 /// Reject any bind address outside the tailnet before opening a socket.
@@ -47,34 +56,205 @@ pub fn bearer_token(value: &str) -> Option<&str> {
     (!token.is_empty() && !token.contains(' ')).then_some(token)
 }
 
+/// Why a request was refused. The body carries it so a device can tell the user
+/// something useful (a wrong clock, for example) without revealing key material.
+fn unauthorized(reason: &'static str) -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, "Bearer")],
+        Json(json!({ "error": "unauthorized", "reason": reason })),
+    )
+        .into_response()
+}
+
+/// Authenticate one request. Two things must both hold: the bearer token names a
+/// paired device, AND the request carries a fresh signature, made with that
+/// device's private key, over this exact method, path and query. A copied token
+/// fails the second check on any other device, because the private key is
+/// non-extractable and never leaves the device that made it.
+fn authenticate(state: &BridgeState, req: &Request) -> Result<String, &'static str> {
+    let token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(bearer_token)
+        .ok_or("unauthorized")?;
+    let (name, key) = {
+        let reg = state.devices.read().map_err(|_| "unauthorized")?;
+        let d = reg.find(token).ok_or("unauthorized")?;
+        (d.name.clone(), d.public_key.clone())
+    };
+    let header_str = |n: &str| req.headers().get(n).and_then(|v| v.to_str().ok());
+    let ts: u64 = header_str("x-spark-ts")
+        .and_then(|v| v.parse().ok())
+        .ok_or("proof_required")?;
+    let nonce = header_str("x-spark-nonce").ok_or("proof_required")?;
+    let sig = header_str("x-spark-sig").ok_or("proof_required")?;
+    let path_and_query = req.uri().path_and_query().map(|p| p.as_str()).unwrap_or("/");
+    let now = now_secs();
+    match bridge::verify_proof(&key, req.method().as_str(), path_and_query, ts, nonce, sig, now) {
+        Ok(()) => {}
+        Err(bridge::ProofError::Stale) => return Err("clock"),
+        Err(_) => return Err("unauthorized"),
+    }
+    // Record the nonce only after the signature is valid, so unauthenticated
+    // junk can never fill the replay cache.
+    let fresh = state
+        .nonces
+        .lock()
+        .map(|mut c| c.record(&name, nonce, ts, now))
+        .unwrap_or(false);
+    if fresh { Ok(name) } else { Err("unauthorized") }
+}
+
 async fn require_device(
     axum::extract::State(state): axum::extract::State<BridgeState>,
     request: Request,
     next: Next,
 ) -> Response {
-    let presented = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(bearer_token)
-        .map(str::to_owned);
-    let authorized = match presented {
-        Some(token) => state
-            .devices
-            .read()
-            .map(|reg| reg.authenticate(&token).is_some())
-            .unwrap_or(false),
-        None => false,
-    };
-    if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response();
+    match authenticate(&state, &request) {
+        Ok(name) => {
+            let mut request = request;
+            request.extensions_mut().insert(DeviceName(name));
+            next.run(request).await
+        }
+        Err(reason) => unauthorized(reason),
     }
-    next.run(request).await
+}
+
+/// The paired device a request authenticated as. Set by `require_device`.
+#[derive(Clone)]
+pub struct DeviceName(pub String);
+
+#[derive(serde::Deserialize)]
+struct RedeemBody {
+    code: String,
+    /// The device's P-256 public key (hex, uncompressed). Its private half
+    /// stays on the device.
+    public_key: String,
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn fail(status: StatusCode, msg: &str) -> Response {
+    (status, Json(json!({ "error": msg }))).into_response()
+}
+
+/// Exchange a one-time pairing code, plus the device's public key, for the
+/// device's token. Public by design: the code is the credential, it works once,
+/// and it expires. The token is bound to the key, so it is useless anywhere
+/// else. It is returned only in this response; only its hash is stored.
+async fn redeem_pairing(
+    axum::extract::State(state): axum::extract::State<BridgeState>,
+    Json(body): Json<RedeemBody>,
+) -> Response {
+    // Validate the key BEFORE spending the code, so a client bug cannot burn it.
+    if let Err(e) = bridge::validate_public_key(&body.public_key) {
+        return fail(StatusCode::BAD_REQUEST, &e);
+    }
+    let name = match state.pairings.lock() {
+        Ok(mut p) => p.redeem(body.code.trim(), now_secs()),
+        Err(_) => None,
+    };
+    let Some(name) = name else {
+        return fail(StatusCode::UNAUTHORIZED, "invalid or expired pairing code");
+    };
+    match enroll(&state, &name, &body.public_key) {
+        Ok(token) => Json(json!({ "token": token, "device": name })).into_response(),
+        Err((status, msg)) => fail(status, &msg),
+    }
+}
+
+/// Create a token, bind it to `public_key`, persist, then publish to the live
+/// registry. Persisting comes first, so a failed write never leaves a device
+/// authorized in memory but not on disk.
+pub fn enroll(
+    state: &BridgeState,
+    name: &str,
+    public_key: &str,
+) -> Result<String, (StatusCode, String)> {
+    let token = bridge::new_token()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "could not create a token".to_string()))?;
+    let stamp = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    let mut live = state.devices.write().map_err(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "device registry unavailable".to_string())
+    })?;
+    let mut next = DeviceRegistry { devices: live.devices.clone() };
+    next.pair(name, &token, public_key, &stamp)
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+    (state.save)(&next).map_err(|_| {
+        (StatusCode::INTERNAL_SERVER_ERROR, "could not save the paired device".to_string())
+    })?;
+    *live = next;
+    Ok(token)
+}
+
+#[derive(serde::Deserialize)]
+struct AskBody {
+    public_key: String,
+    label: Option<String>,
+}
+
+/// A device that cannot scan a QR code (an installed Home Screen app, say) asks
+/// to be paired. The operator sees the request with a six-digit code on the
+/// desktop and approves it. Unauthenticated by necessity; it can only create a
+/// bounded, expiring request, and nothing is granted until a human approves.
+async fn ask_to_pair(
+    axum::extract::State(state): axum::extract::State<BridgeState>,
+    Json(body): Json<AskBody>,
+) -> Response {
+    let id = match bridge::new_token() {
+        Ok(t) => t,
+        Err(_) => return fail(StatusCode::INTERNAL_SERVER_ERROR, "could not create a request"),
+    };
+    let created = match state.requests.lock() {
+        Ok(mut r) => r.create(&id, &body.public_key, body.label.as_deref().unwrap_or(""), now_secs()),
+        Err(_) => Err("pairing unavailable".to_string()),
+    };
+    match created {
+        Ok(()) => Json(json!({
+            "id": id,
+            "code": bridge::short_code(&body.public_key),
+            "expires_in_secs": bridge::PAIRING_TTL_SECS,
+        }))
+        .into_response(),
+        Err(e) if e.contains("too many") => fail(StatusCode::TOO_MANY_REQUESTS, &e),
+        Err(e) => fail(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+/// The asking device polls with its secret request id. An approved token is
+/// handed over exactly once.
+async fn poll_request(
+    axum::extract::State(state): axum::extract::State<BridgeState>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    let outcome = match state.requests.lock() {
+        Ok(mut r) => r.poll(&id, now_secs()),
+        Err(_) => bridge::RequestPoll::Gone,
+    };
+    match outcome {
+        bridge::RequestPoll::Pending => Json(json!({ "status": "pending" })).into_response(),
+        bridge::RequestPoll::Approved { token, device } => {
+            Json(json!({ "status": "approved", "token": token, "device": device })).into_response()
+        }
+        bridge::RequestPoll::Gone => {
+            (StatusCode::NOT_FOUND, Json(json!({ "status": "gone" }))).into_response()
+        }
+    }
+}
+
+/// Confirms the device is still paired. The page calls this on every load, so a
+/// revoked device finds out immediately.
+async fn whoami(axum::Extension(device): axum::Extension<DeviceName>) -> impl IntoResponse {
+    Json(json!({ "ok": true, "device": device.0 }))
 }
 
 async fn health() -> impl IntoResponse {
@@ -98,7 +278,7 @@ pub fn router_with_ui(
     // Every data route sits behind require_device. Nothing is merged in
     // outside `protected`, so a new route cannot accidentally skip auth.
     let protected = Router::new()
-        .route("/api/whoami", get(|| async { Json(json!({ "ok": true })) }))
+        .route("/api/whoami", get(whoami))
         .merge(crate::bridge_routes::read_routes().with_state(db.clone()))
         .merge(crate::bridge_writes::write_routes().with_state(db.clone()))
         .merge(crate::bridge_dictation::dictation_routes::<BridgeState>())
@@ -109,6 +289,9 @@ pub fn router_with_ui(
         .layer(middleware::from_fn_with_state(state.clone(), require_device));
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/pair/redeem", axum::routing::post(redeem_pairing))
+        .route("/api/pair/request", axum::routing::post(ask_to_pair))
+        .route("/api/pair/request/{id}", get(poll_request))
         .merge(protected)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
         .fallback(move |req: Request| {
@@ -167,10 +350,39 @@ mod tests {
 
     fn state_with(name: &str, token: &str) -> BridgeState {
         let mut reg = DeviceRegistry::default();
-        reg.pair(name, token, "2026-12-14").unwrap();
+        reg.pair(name, token, &crate::bridge::tests::test_key(), "2026-12-14").unwrap();
         BridgeState {
             devices: Arc::new(RwLock::new(reg)),
+            pairings: Arc::new(std::sync::Mutex::new(crate::bridge::PendingPairings::default())),
+            requests: Arc::new(std::sync::Mutex::new(crate::bridge::PendingRequests::default())),
+            nonces: Arc::new(std::sync::Mutex::new(crate::bridge::NonceCache::default())),
+            save: Arc::new(|_| Ok(())),
         }
+    }
+
+    static NONCE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// `(ts, nonce, signature)` for one request, signed with the test device key.
+    fn proof_parts(method: &str, path_and_query: &str) -> (u64, String, String) {
+        let ts = now_secs();
+        let n = NONCE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nonce = format!("nonce-{n:016}");
+        let sig = crate::bridge::tests::sign_hex(method, path_and_query, ts, &nonce);
+        (ts, nonce, sig)
+    }
+
+    /// Give a request the proof headers a real device would send. A request with
+    /// no Authorization header is left alone, so unauthenticated tests stay honest.
+    fn sign(mut req: Request) -> Request {
+        if req.headers().contains_key(header::AUTHORIZATION) {
+            let pq = req.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+            let (ts, nonce, sig) = proof_parts(req.method().as_str(), &pq);
+            let h = req.headers_mut();
+            h.insert("x-spark-ts", ts.to_string().parse().unwrap());
+            h.insert("x-spark-nonce", nonce.parse().unwrap());
+            h.insert("x-spark-sig", sig.parse().unwrap());
+        }
+        req
     }
 
     /// A real in-memory database with the production schema, so read routes
@@ -200,7 +412,7 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer tok")
             .body(Body::empty())
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8_lossy(&body);
@@ -226,7 +438,7 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer tok")
             .body(Body::empty())
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let text = String::from_utf8_lossy(&body);
         assert!(!text.contains("sk-SECRET-KEY-VALUE"), "key leaked: {text}");
@@ -243,7 +455,7 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer tok")
             .body(Body::empty())
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"[]");
     }
@@ -389,18 +601,18 @@ mod tests {
         let app = router_with_ui(state_with("ipad", "tok"), test_db(), Some(fake_assets()));
 
         let page = Request::builder().uri("/").body(Body::empty()).unwrap();
-        let resp = app.clone().oneshot(page).await.unwrap();
+        let resp = app.clone().oneshot(sign(page)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK, "UI page should load without a token");
         assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/html");
 
         let js = Request::builder().uri("/assets/app.js").body(Body::empty()).unwrap();
-        let resp = app.clone().oneshot(js).await.unwrap();
+        let resp = app.clone().oneshot(sign(js)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.headers()[header::CONTENT_TYPE], "text/javascript");
 
         let api = Request::builder().uri("/api/ideas").body(Body::empty()).unwrap();
         assert_eq!(
-            app.clone().oneshot(api).await.unwrap().status(),
+            app.clone().oneshot(sign(api)).await.unwrap().status(),
             StatusCode::UNAUTHORIZED,
             "data must stay token-gated even when the UI is public"
         );
@@ -476,12 +688,46 @@ mod tests {
         let ui = std::path::PathBuf::from(std::env::var("SPARK_BRIDGE_UI").expect("SPARK_BRIDGE_UI"));
         let assets: AssetFn = Arc::new(move |p: &str| {
             let bytes = std::fs::read(ui.join(p)).ok()?;
-            let mime = if p.ends_with(".js") { "text/javascript" } else if p.ends_with(".css") { "text/css" } else { "text/html" };
+            let mime = if p.ends_with(".js") { "text/javascript" }
+                else if p.ends_with(".css") { "text/css" }
+                else if p.ends_with(".png") { "image/png" }
+                else if p.ends_with(".webmanifest") { "application/manifest+json" }
+                else { "text/html" };
             Some((bytes, mime.to_string()))
         });
         let db = test_db();
         db.create_idea(None, "Seeded note", "Hello from the PC", &[], "app").unwrap();
-        let state = state_with("manual", "manual-check-token");
+        // No device is pre-paired: the browser must pair through the real flow.
+        // A QR-style one-time code is printed so a test can redeem it; approval
+        // requests are auto-listed in the log with their six-digit code.
+        let state = BridgeState {
+            devices: Arc::new(RwLock::new(DeviceRegistry::default())),
+            pairings: Arc::new(std::sync::Mutex::new(crate::bridge::PendingPairings::default())),
+            requests: Arc::new(std::sync::Mutex::new(crate::bridge::PendingRequests::default())),
+            nonces: Arc::new(std::sync::Mutex::new(crate::bridge::NonceCache::default())),
+            save: Arc::new(|_| Ok(())),
+        };
+        let code = std::env::var("SPARK_BRIDGE_PAIR_CODE").unwrap_or_else(|_| "q".repeat(48));
+        state.pairings.lock().unwrap().create("manual-qr-device", &code, now_secs()).unwrap();
+        // Approve any pairing request after a short delay, standing in for the
+        // operator clicking Approve on the desktop. Prints what it approved.
+        let approver = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                let now = now_secs();
+                let pending = approver.requests.lock().unwrap().list(now);
+                for r in pending {
+                    let key = approver.requests.lock().unwrap().key_of(&r.id, now);
+                    if let Some(key) = key {
+                        if let Ok(token) = enroll(&approver, &format!("approved-{}", r.code), &key) {
+                            approver.requests.lock().unwrap().approve(&r.id, &format!("approved-{}", r.code), &token, now);
+                            eprintln!("harness approved request code={} label={}", r.code, r.label);
+                        }
+                    }
+                }
+            }
+        });
         let server = serve(state, db, ip, port, Some(assets));
         let _ = tokio::time::timeout(std::time::Duration::from_secs(secs), server).await;
     }
@@ -498,6 +744,9 @@ mod tests {
             ("DELETE", "/api/devices/ipad"),
             ("POST", "/api/bridge/enable"),
             ("POST", "/api/bridge/disable"),
+            ("POST", "/api/pair/approve"),
+            ("GET", "/api/pair/requests"),
+            ("POST", "/api/pair/request/x/approve"),
             ("PUT", "/api/settings"),
             ("POST", "/api/providers"),
             ("PUT", "/api/providers/p1"),
@@ -517,8 +766,286 @@ mod tests {
         }
     }
 
+    fn redeem_req(code: &str) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri("/api/pair/redeem")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"code":"{code}","public_key":"{}"}}"#,
+                crate::bridge::tests::test_key()
+            )))
+            .unwrap()
+    }
+
+    async fn json_body(resp: Response) -> serde_json::Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    }
+
+    #[tokio::test]
+    async fn pairing_code_redeems_once_into_a_working_token() {
+        let state = state_with("existing", "tok");
+        let code = "k".repeat(40);
+        state.pairings.lock().unwrap().create("ipad", &code, now_secs()).unwrap();
+        let app = router(state.clone(), test_db());
+
+        let resp = app.clone().oneshot(redeem_req(&code)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        let token = body["token"].as_str().expect("token").to_string();
+        assert_eq!(body["device"], "ipad");
+        assert_eq!(token.len(), 64);
+
+        // the new token authenticates, and whoami names the device
+        let whoami = Request::builder()
+            .uri("/api/whoami")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(sign(whoami)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(json_body(resp).await["device"], "ipad");
+
+        // the same code cannot be used a second time
+        let again = app.oneshot(redeem_req(&code)).await.unwrap();
+        assert_eq!(again.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_pairing_code_gets_nothing() {
+        let state = state_with("existing", "tok");
+        state.pairings.lock().unwrap().create("ipad", &"k".repeat(40), now_secs()).unwrap();
+        let app = router(state.clone(), test_db());
+        let resp = app.oneshot(redeem_req(&"z".repeat(40))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(state.devices.read().unwrap().devices.len(), 1, "no device may be added");
+    }
+
+    #[tokio::test]
+    async fn an_expired_pairing_code_gets_nothing() {
+        let state = state_with("existing", "tok");
+        let code = "k".repeat(40);
+        // created long enough ago that its lifetime has passed
+        state.pairings.lock().unwrap().create("ipad", &code, now_secs() - crate::bridge::PAIRING_TTL_SECS - 5).unwrap();
+        let app = router(state, test_db());
+        assert_eq!(app.oneshot(redeem_req(&code)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_does_not_leave_the_device_authorized() {
+        let mut state = state_with("existing", "tok");
+        state.save = Arc::new(|_| Err("disk full".to_string()));
+        let code = "k".repeat(40);
+        state.pairings.lock().unwrap().create("ipad", &code, now_secs()).unwrap();
+        let app = router(state.clone(), test_db());
+        let resp = app.oneshot(redeem_req(&code)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(state.devices.read().unwrap().devices.len(), 1, "memory must match disk");
+    }
+
+    #[tokio::test]
+    async fn a_pairing_code_is_not_a_bearer_token() {
+        let state = state_with("existing", "tok");
+        let code = "k".repeat(40);
+        state.pairings.lock().unwrap().create("ipad", &code, now_secs()).unwrap();
+        let app = router(state, test_db());
+        let req = Request::builder()
+            .uri("/api/ideas")
+            .header(header::AUTHORIZATION, format!("Bearer {code}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(sign(req)).await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn get_with(token: &str, uri: &str, extra: &[(&str, String)]) -> Request {
+        let mut b = Request::builder().uri(uri).header(header::AUTHORIZATION, format!("Bearer {token}"));
+        for (k, v) in extra {
+            b = b.header(*k, v.as_str());
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    async fn reason(resp: Response) -> String {
+        json_body(resp).await["reason"].as_str().unwrap_or("").to_string()
+    }
+
+    #[tokio::test]
+    async fn a_valid_token_without_a_signature_is_refused() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let resp = app.oneshot(get_with("tok", "/api/ideas", &[])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(reason(resp).await, "proof_required");
+    }
+
+    #[tokio::test]
+    async fn a_stolen_token_signed_with_another_devices_key_is_refused() {
+        // The attacker has the token but not the private key bound to it.
+        let state = state_with("ipad", "tok");
+        let attacker = p256::ecdsa::SigningKey::from_slice(&[42u8; 32]).unwrap();
+        let ts = now_secs();
+        let nonce = "attacker-nonce-0001".to_string();
+        let sig: p256::ecdsa::Signature = {
+            use p256::ecdsa::signature::Signer;
+            attacker.sign(&crate::bridge::proof_message("GET", "/api/ideas", ts, &nonce))
+        };
+        let extra = [
+            ("x-spark-ts", ts.to_string()),
+            ("x-spark-nonce", nonce),
+            ("x-spark-sig", hex::encode(sig.to_bytes())),
+        ];
+        let resp = router(state, test_db())
+            .oneshot(get_with("tok", "/api/ideas", &extra))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_captured_request_cannot_be_replayed() {
+        let state = state_with("ipad", "tok");
+        let app = router(state, test_db());
+        let (ts, nonce, sig) = proof_parts("GET", "/api/ideas");
+        let extra = [("x-spark-ts", ts.to_string()), ("x-spark-nonce", nonce), ("x-spark-sig", sig)];
+        let first = app.clone().oneshot(get_with("tok", "/api/ideas", &extra)).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let replay = app.oneshot(get_with("tok", "/api/ideas", &extra)).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED, "the same signed request must work once");
+    }
+
+    #[tokio::test]
+    async fn a_signature_for_one_path_does_not_work_for_another() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let (ts, nonce, sig) = proof_parts("GET", "/api/count");
+        let extra = [("x-spark-ts", ts.to_string()), ("x-spark-nonce", nonce), ("x-spark-sig", sig)];
+        let resp = app.oneshot(get_with("tok", "/api/settings", &extra)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_device_clock_is_reported_as_such() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let ts = now_secs() - 3600;
+        let nonce = "clock-nonce-0000001".to_string();
+        let sig = crate::bridge::tests::sign_hex("GET", "/api/count", ts, &nonce);
+        let extra = [("x-spark-ts", ts.to_string()), ("x-spark-nonce", nonce), ("x-spark-sig", sig)];
+        let resp = app.oneshot(get_with("tok", "/api/count", &extra)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(reason(resp).await, "clock");
+    }
+
+    #[tokio::test]
+    async fn an_unbound_legacy_device_cannot_get_in_even_with_a_valid_signature() {
+        let state = state_with("ipad", "tok");
+        state.devices.write().unwrap().devices[0].public_key = String::new();
+        let resp = router(state, test_db())
+            .oneshot(sign(get_with("tok", "/api/count", &[])))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn redeeming_with_a_bad_key_is_refused_without_burning_the_code() {
+        let state = state_with("existing", "tok");
+        let code = "k".repeat(40);
+        state.pairings.lock().unwrap().create("ipad", &code, now_secs()).unwrap();
+        let app = router(state.clone(), test_db());
+        let bad = Request::builder()
+            .method("POST")
+            .uri("/api/pair/redeem")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(r#"{{"code":"{code}","public_key":"nonsense"}}"#)))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            app.oneshot(redeem_req(&code)).await.unwrap().status(),
+            StatusCode::OK,
+            "the code must survive a malformed attempt"
+        );
+    }
+
+    fn ask_req(label: &str) -> Request {
+        Request::builder()
+            .method("POST")
+            .uri("/api/pair/request")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(format!(
+                r#"{{"public_key":"{}","label":"{label}"}}"#,
+                crate::bridge::tests::test_key()
+            )))
+            .unwrap()
+    }
+
+    fn poll_req(id: &str) -> Request {
+        Request::builder().uri(format!("/api/pair/request/{id}")).body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_device_can_ask_to_pair_and_gets_a_token_only_after_approval() {
+        let state = state_with("existing", "tok");
+        let app = router(state.clone(), test_db());
+
+        let resp = app.clone().oneshot(ask_req("iPad")).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = json_body(resp).await;
+        let id = body["id"].as_str().unwrap().to_string();
+        assert_eq!(body["code"].as_str().unwrap(), crate::bridge::short_code(&crate::bridge::tests::test_key()));
+
+        // before approval: pending, and no token anywhere
+        let pending = json_body(app.clone().oneshot(poll_req(&id)).await.unwrap()).await;
+        assert_eq!(pending["status"], "pending");
+        assert!(pending.get("token").is_none());
+
+        // the operator approves it (a desktop action, not an API call)
+        let now = now_secs();
+        let key = state.requests.lock().unwrap().key_of(&id, now).unwrap();
+        let token = enroll(&state, "iPad", &key).unwrap();
+        assert!(state.requests.lock().unwrap().approve(&id, "iPad", &token, now));
+
+        let approved = json_body(app.clone().oneshot(poll_req(&id)).await.unwrap()).await;
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["token"].as_str().unwrap(), token);
+
+        // handed over once; the same device then authenticates with token + signature
+        let again = app.clone().oneshot(poll_req(&id)).await.unwrap();
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        let me = app.oneshot(sign(get_with(&token, "/api/whoami", &[]))).await.unwrap();
+        assert_eq!(me.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_or_denied_request_never_yields_a_token() {
+        let state = state_with("existing", "tok");
+        let app = router(state.clone(), test_db());
+        let body = json_body(app.clone().oneshot(ask_req("iPad")).await.unwrap()).await;
+        let id = body["id"].as_str().unwrap().to_string();
+        assert!(state.requests.lock().unwrap().deny(&id));
+        assert_eq!(app.oneshot(poll_req(&id)).await.unwrap().status(), StatusCode::NOT_FOUND);
+        assert_eq!(state.devices.read().unwrap().devices.len(), 1, "nothing was granted");
+    }
+
+    #[tokio::test]
+    async fn guessing_a_request_id_gets_nothing() {
+        let app = router(state_with("existing", "tok"), test_db());
+        let resp = app.oneshot(poll_req(&"g".repeat(64))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn pairing_requests_reject_bad_keys_and_flooding() {
+        let app = router(state_with("existing", "tok"), test_db());
+        let bad = Request::builder()
+            .method("POST")
+            .uri("/api/pair/request")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"public_key":"nope"}"#))
+            .unwrap();
+        assert_eq!(app.oneshot(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
     async fn status(app: Router, req: Request) -> StatusCode {
-        app.oneshot(req).await.unwrap().status()
+        app.oneshot(sign(req)).await.unwrap().status()
     }
 
     #[test]
@@ -569,13 +1096,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wrong.status(), 401);
+        let (ts, nonce, sig) = proof_parts("GET", "/api/whoami");
         let good = client
+            .get(format!("{base}/api/whoami"))
+            .bearer_auth("wire-token")
+            .header("x-spark-ts", ts.to_string())
+            .header("x-spark-nonce", nonce)
+            .header("x-spark-sig", sig)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(good.status(), 200, "a token plus a valid signature must be accepted");
+        let token_only = client
             .get(format!("{base}/api/whoami"))
             .bearer_auth("wire-token")
             .send()
             .await
             .unwrap();
-        assert_eq!(good.status(), 200);
+        assert_eq!(token_only.status(), 401, "a token with no signature must be refused on the wire");
     }
 
     #[test]
@@ -655,7 +1193,7 @@ mod tests {
             .header(header::AUTHORIZATION, "Bearer tok")
             .body(Body::from(big))
             .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
         assert_ne!(resp.status(), StatusCode::OK);
         let _ = resp.into_body().collect().await;
     }

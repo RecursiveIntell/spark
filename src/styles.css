@@ -708,3 +708,60 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   content: "● ";
   color: var(--accent);
 }
+
+
+/* ---------------------------------------------------------------------------
+   Phone and tablet (touch) layout. Everything here is scoped to coarse
+   pointers or narrow screens, so the desktop window is unchanged.
+   --------------------------------------------------------------------------- */
+
+/* iOS: 100vh is the tall viewport with toolbars hidden, so the bottom of the page
+   (the Summarize button, the status bar) ends up under the browser chrome.
+   dvh tracks the visible viewport. Browsers without dvh keep the vh rule above. */
+@supports (height: 100dvh) {
+  #app { height: 100dvh; }
+  .capture-wrap { height: 100dvh; }
+  .dialog { max-height: calc(100dvh - 32px); }
+}
+
+/* Installed as a Home Screen app the page runs edge to edge, under the notch and
+   the home indicator. Keep content clear of both. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  #app {
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+    box-sizing: border-box;
+  }
+}
+
+/* Fingers are not mice: give every control the 44px minimum that Apple and
+   Android both specify, and keep the editor's action row reachable. */
+@media (pointer: coarse) {
+  button, select, .btn, [role="button"] { min-height: 44px; }
+  button:not(.panes button):not(#mode-options button) { min-width: 44px; }
+  .icon, #btn-settings, #btn-mic, #btn-pin, #btn-delete, #btn-new-cluster, #btn-new-idea {
+    min-width: 44px; min-height: 44px;
+  }
+  .panes button { min-height: 46px; }
+  input, textarea, select { font-size: 16px; } /* below 16px, iOS zooms the page on focus */
+  .editor-toolbar { flex-wrap: wrap; row-gap: 8px; }
+  .btn-summarize { min-height: 44px; }
+  #mode-options button { min-height: 44px; }
+  #mode-select { min-height: 44px; } /* an ID rule above would otherwise win */
+  .rail-item, .idea-item, .cluster-item { min-height: 48px; }
+}
+
+/* The status bar and toolbar must never be pushed below the visible area. */
+@media (max-width: 860px) {
+  .statusbar { flex-wrap: wrap; row-gap: 2px; padding-bottom: calc(5px + env(safe-area-inset-bottom)); }
+  .editor-pane { padding-bottom: 8px; }
+  .editor-toolbar { position: sticky; bottom: 0; background: var(--bg); padding-block: 6px; z-index: 2; }
+}
+
+/* Landscape phones are short: shrink the header instead of hiding the editor. */
+@media (max-height: 480px) and (orientation: landscape) {
+  .header { padding-block: 4px; }
+  .editor-body { min-height: 60px; }
+}

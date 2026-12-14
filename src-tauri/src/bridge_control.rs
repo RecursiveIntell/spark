@@ -31,20 +31,117 @@ pub fn shared_devices() -> Result<Arc<RwLock<bridge::DeviceRegistry>>, String> {
     Ok(DEVICES.get_or_init(|| loaded).clone())
 }
 
-/// Pair a device: persist, then publish to the live registry. Returns the
-/// one-time token.
-pub fn pair(name: &str) -> Result<String, String> {
-    let shared = shared_devices()?;
-    let token = bridge::new_token()?;
-    let stamp = time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_default();
-    let mut reg = shared.write().map_err(|_| "device registry lock poisoned")?;
-    let mut next = bridge::DeviceRegistry { devices: reg.devices.clone() };
-    next.pair(name, &token, &stamp)?;
-    bridge::save_registry(&next)?;
-    *reg = next;
-    Ok(token)
+/// Pending one-time pairing codes, shared with the listener's redeem endpoint.
+static PAIRINGS: std::sync::OnceLock<Arc<Mutex<bridge::PendingPairings>>> = std::sync::OnceLock::new();
+
+pub fn shared_pairings() -> Arc<Mutex<bridge::PendingPairings>> {
+    PAIRINGS.get_or_init(|| Arc::new(Mutex::new(bridge::PendingPairings::default()))).clone()
+}
+
+/// Devices asking to be paired, shared with the listener's request endpoints.
+static REQUESTS: std::sync::OnceLock<Arc<Mutex<bridge::PendingRequests>>> = std::sync::OnceLock::new();
+
+pub fn shared_requests() -> Arc<Mutex<bridge::PendingRequests>> {
+    REQUESTS.get_or_init(|| Arc::new(Mutex::new(bridge::PendingRequests::default()))).clone()
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Requests waiting for the operator, each with the six-digit code to compare.
+pub fn pending_requests() -> Vec<bridge::RequestView> {
+    shared_requests().lock().map(|mut r| r.list(now_secs())).unwrap_or_default()
+}
+
+/// Approve a request under `name`: bind the device's key, persist, and hold the
+/// token for the device to collect once.
+pub fn approve_request(id: &str, name: &str) -> Result<(), String> {
+    let now = now_secs();
+    let requests = shared_requests();
+    let key = requests
+        .lock()
+        .map_err(|_| "pairing state unavailable".to_string())?
+        .key_of(id, now)
+        .ok_or("that request expired or no longer exists")?;
+    let state = BridgeState {
+        devices: shared_devices()?,
+        pairings: shared_pairings(),
+        requests: requests.clone(),
+        nonces: Arc::new(Mutex::new(bridge::NonceCache::default())),
+        save: Arc::new(bridge::save_registry),
+    };
+    let token = bridge_server::enroll(&state, name, &key).map_err(|(_, m)| m)?;
+    let handed = requests
+        .lock()
+        .map_err(|_| "pairing state unavailable".to_string())?
+        .approve(id, name.trim(), &token, now);
+    if !handed {
+        // The request lapsed between the two steps; do not leave a device nobody can collect.
+        let _ = revoke(name.trim());
+        return Err("that request expired before it could be approved".into());
+    }
+    Ok(())
+}
+
+pub fn deny_request(id: &str) -> bool {
+    shared_requests().lock().map(|mut r| r.deny(id)).unwrap_or(false)
+}
+
+/// What the desktop shows to pair a device: the link and a QR code of it.
+#[derive(Debug, Serialize)]
+pub struct PairingOffer {
+    pub url: String,
+    /// SVG markup for the QR code, sized by the page.
+    pub qr_svg: String,
+    pub expires_in_secs: u64,
+}
+
+/// The link a device opens to redeem a pairing code. The code sits in the URL
+/// fragment, which browsers never send to a server. It is valid once and for
+/// `PAIRING_TTL_SECS`, so the link is not a lasting credential.
+pub fn pairing_url(info: &TailnetInfo, port: u16, code: &str) -> String {
+    format!("https://{}:{}/#pair={}", info.dns_name, port, code)
+}
+
+/// Render a QR code as SVG. Pure, so it can be tested by decoding it.
+pub fn qr_svg(data: &str) -> Result<String, String> {
+    let code = qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| format!("could not build QR code: {e}"))?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(260, 260)
+        .quiet_zone(true)
+        .dark_color(qrcode::render::svg::Color("#000000"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build())
+}
+
+/// Create a one-time pairing offer for a named device. The device binds its own
+/// key when it redeems the code, so the QR code itself carries no key material.
+pub fn offer_pairing(db: &Db, name: &str) -> Result<PairingOffer, String> {
+    if db.raw_setting("bridge_enabled").as_deref() != Some("1") {
+        return Err("turn phone access on before pairing a device".into());
+    }
+    let info = bridge::tailnet_info()?;
+    let code = bridge::new_token()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    shared_pairings()
+        .lock()
+        .map_err(|_| "pairing state unavailable".to_string())?
+        .create(name, &code, now)?;
+    let url = pairing_url(&info, port(db), &code);
+    Ok(PairingOffer {
+        qr_svg: qr_svg(&url)?,
+        url,
+        expires_in_secs: bridge::PAIRING_TTL_SECS,
+    })
 }
 
 /// Revoke a device: persist, then publish. Its token stops working immediately.
@@ -76,14 +173,9 @@ pub fn port(db: &Db) -> u16 {
         .unwrap_or(DEFAULT_PORT)
 }
 
-/// The URL a phone opens. The token, when given, travels in the fragment, which
-/// browsers never send to a server.
-pub fn phone_url(info: &TailnetInfo, port: u16, token: Option<&str>) -> String {
-    let base = format!("https://{}:{}/", info.dns_name, port);
-    match token {
-        Some(t) => format!("{base}#token={t}"),
-        None => base,
-    }
+/// The plain URL of the bridge, with no credential in it.
+pub fn phone_url(info: &TailnetInfo, port: u16) -> String {
+    format!("https://{}:{}/", info.dns_name, port)
 }
 
 fn running() -> bool {
@@ -95,7 +187,7 @@ fn running() -> bool {
 pub fn status(db: &Db) -> BridgeStatus {
     let enabled = db.raw_setting("bridge_enabled").as_deref() == Some("1");
     let (url, problem) = match bridge::tailnet_info() {
-        Ok(info) => (Some(phone_url(&info, port(db), None)), None),
+        Ok(info) => (Some(phone_url(&info, port(db))), None),
         Err(e) => (None, Some(e)),
     };
     BridgeStatus {
@@ -133,6 +225,10 @@ pub fn start(db: Db, info: &TailnetInfo, port: u16, assets: AssetFn) -> Result<(
     let ip: std::net::IpAddr = info.ip.parse().map_err(|_| "bad tailnet address".to_string())?;
     let state = BridgeState {
         devices: shared_devices()?,
+        pairings: shared_pairings(),
+        requests: shared_requests(),
+        nonces: Arc::new(Mutex::new(bridge::NonceCache::default())),
+        save: Arc::new(bridge::save_registry),
     };
     let backend = port + BACKEND_OFFSET;
     let handle = tauri::async_runtime::spawn(async move {
@@ -189,16 +285,55 @@ mod tests {
     }
 
     #[test]
-    fn phone_url_puts_the_token_in_the_fragment_only() {
-        let url = phone_url(&info(), 8444, Some("abc123"));
-        assert_eq!(url, "https://hp.tail445500.ts.net:8444/#token=abc123");
-        let (before_fragment, _) = url.split_once('#').unwrap();
-        assert!(!before_fragment.contains("abc123"), "token must not be in the path or query");
+    fn plain_phone_url_carries_no_credential() {
+        assert_eq!(phone_url(&info(), 8444), "https://hp.tail445500.ts.net:8444/");
     }
 
     #[test]
-    fn phone_url_without_a_token_has_no_fragment() {
-        assert_eq!(phone_url(&info(), 8444, None), "https://hp.tail445500.ts.net:8444/");
+    fn pairing_url_puts_the_code_in_the_fragment_only() {
+        let url = pairing_url(&info(), 8444, "abc123");
+        assert_eq!(url, "https://hp.tail445500.ts.net:8444/#pair=abc123");
+        let (before, _) = url.split_once('#').unwrap();
+        assert!(!before.contains("abc123"));
+    }
+
+    #[test]
+    fn the_qr_code_decodes_back_to_exactly_the_pairing_link() {
+        let link = pairing_url(&info(), 8444, &"a1".repeat(32));
+        let svg = qr_svg(&link).unwrap();
+        // Rasterize the SVG and decode it with an independent QR reader.
+        let tmp = std::env::temp_dir().join(format!("qr-{}.svg", std::process::id()));
+        let png = tmp.with_extension("png");
+        std::fs::write(&tmp, &svg).unwrap();
+        let ok = std::process::Command::new("rsvg-convert")
+            .args(["-w", "600", "-o"])
+            .arg(&png)
+            .arg(&tmp)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        // No silent skip: a test that cannot run must say so, not pass. Set
+        // SPARK_ALLOW_NO_RSVG=1 on a machine that genuinely lacks rsvg-convert.
+        if !ok {
+            assert!(
+                std::env::var("SPARK_ALLOW_NO_RSVG").as_deref() == Ok("1"),
+                "rsvg-convert is required for the QR round-trip test (librsvg2-bin)"
+            );
+            return;
+        }
+        let img = image_luma(&png);
+        let mut prepared = rqrr::PreparedImage::prepare(img);
+        let grids = prepared.detect_grids();
+        assert_eq!(grids.len(), 1, "expected one QR code");
+        let (_, content) = grids[0].decode().expect("QR must decode");
+        assert_eq!(content, link);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&png);
+    }
+
+    /// Minimal PNG-to-grayscale loader for the QR round trip.
+    fn image_luma(path: &std::path::Path) -> image::GrayImage {
+        image::open(path).expect("png").to_luma8()
     }
 
     #[test]
@@ -216,11 +351,11 @@ mod tests {
         // Uses the process-wide registry and the real data dir path, so it is
         // exercised through the pure DeviceRegistry operations instead.
         let mut reg = bridge::DeviceRegistry::default();
-        reg.pair("phone", "tok", "t").unwrap();
-        assert_eq!(reg.authenticate("tok"), Some("phone"));
+        reg.pair("phone", "tok", &bridge::tests::test_key(), "t").unwrap();
+        assert_eq!(reg.find("tok").map(|d| d.name.as_str()), Some("phone"));
         let shared = Arc::new(RwLock::new(reg));
         shared.write().unwrap().revoke("phone");
-        assert_eq!(shared.read().unwrap().authenticate("tok"), None);
+        assert_eq!(shared.read().unwrap().find("tok").map(|d| d.name.as_str()), None);
     }
 
     #[test]

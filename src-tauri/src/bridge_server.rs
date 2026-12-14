@@ -335,11 +335,24 @@ pub fn static_response(path: &str, assets: Option<&AssetFn>) -> Response {
     let Some(assets) = assets else { return not_found() };
     let rel = path.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
-    // The app's asset lookup answers a missing file with index.html. A request
-    // for a missing script or image must get a 404, not the page.
-    let wants_file = rel.rsplit('/').next().is_some_and(|last| last.contains('.')) && !rel.ends_with(".html");
-    match assets(rel) {
-        Some((_, mime)) if wants_file && mime.starts_with("text/html") => not_found(),
+    // The app's asset lookup answers a missing file with index.html (typed by
+    // the requested name, so a missing `x.js` even claims to be JavaScript).
+    // A request for anything but the page must get a 404 instead.
+    let found = assets(rel);
+    let is_page_fallback = |bytes: &[u8]| {
+        rel != "index.html" && assets("index.html").is_some_and(|(index, _)| index == bytes)
+    };
+    match found {
+        Some((bytes, _)) if is_page_fallback(&bytes) => not_found(),
+        // Tauri does not know this type and would call it text/html.
+        Some((bytes, _)) if rel.ends_with(".webmanifest") => (
+            [
+                (header::CONTENT_TYPE, "application/manifest+json".to_string()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            bytes,
+        )
+            .into_response(),
         Some((bytes, mime)) => (
             [
                 (header::CONTENT_TYPE, mime),
@@ -693,11 +706,20 @@ mod tests {
 
     #[test]
     fn a_missing_file_is_a_404_not_the_page() {
-        // Mirrors the app's resolver: anything unknown comes back as index.html.
-        let assets: AssetFn = Arc::new(|_p: &str| Some((b"<html></html>".to_vec(), "text/html".to_string())));
+        // Mirrors the app's resolver: anything unknown comes back as index.html,
+        // typed by the requested file name.
+        let assets: AssetFn = Arc::new(|p: &str| match p {
+            "manifest.webmanifest" => Some((b"{\"name\":\"Spark\"}".to_vec(), "text/html".to_string())),
+            _ if p.ends_with(".js") => Some((b"<html></html>".to_vec(), "text/javascript".to_string())),
+            _ => Some((b"<html></html>".to_vec(), "text/html".to_string())),
+        });
         assert_eq!(static_response("/assets/gone.js", Some(&assets)).status(), StatusCode::NOT_FOUND);
+        assert_eq!(static_response("/assets/", Some(&assets)).status(), StatusCode::NOT_FOUND);
         assert_eq!(static_response("/", Some(&assets)).status(), StatusCode::OK);
         assert_eq!(static_response("/index.html", Some(&assets)).status(), StatusCode::OK);
+        let manifest = static_response("/manifest.webmanifest", Some(&assets));
+        assert_eq!(manifest.status(), StatusCode::OK);
+        assert_eq!(manifest.headers()[header::CONTENT_TYPE], "application/manifest+json");
     }
 
     #[tokio::test]
@@ -1334,6 +1356,10 @@ mod tests {
         else {
             return;
         };
+        // No tailscale0 device (a CI machine, a PC without Tailscale): skip.
+        if !out.status.success() {
+            return;
+        }
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let Some(ip) = text
             .split_whitespace()

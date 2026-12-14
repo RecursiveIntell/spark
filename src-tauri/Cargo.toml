@@ -38,12 +38,16 @@ log = "0.4"
 cpal = "0.15"
 hound = "3.5"
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json", "query"] }
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.1", features = ["global_shortcuts"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rqrr = "0.11.0"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 

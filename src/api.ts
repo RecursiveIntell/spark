@@ -3,6 +3,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { createBridgeApi, createBus, transcribeWav, DESKTOP_ONLY, type BridgeConfig } from "./bridge-client";
+import {
+  decideAuth, redeemPairingCode, askToPair, pollPairingRequest, checkPairing, generateDeviceKey, signRequest,
+  indexedDbStore, deviceLabel, withoutFragment, isStandalone, requestPersistentStorage,
+  type Identity,
+} from "./bridge-auth";
 import { startRecording, canRecord, type PhoneRecorder } from "./bridge-dictation";
 
 // The desktop app runs inside Tauri. A phone or iPad opens the same UI in a
@@ -51,6 +56,8 @@ export interface Settings {
   wake_word_enabled: boolean; wake_word_model_path: string | null;
 }
 
+export interface PairingRequestView { id: string; code: string; label: string; expires_in_secs: number; }
+export interface PairingOffer { url: string; qr_svg: string; expires_in_secs: number; }
 export interface BridgeStatus {
   enabled: boolean; running: boolean; url: string | null; devices: string[]; problem: string | null;
 }
@@ -160,7 +167,10 @@ const tauriApi = {
   // Tailscale web bridge (desktop only: it is what lets a phone open Spark)
   bridgeStatus: () => invoke<BridgeStatus>("bridge_status"),
   bridgeSetEnabled: (enabled: boolean) => invoke<BridgeStatus>("bridge_set_enabled", { enabled }),
-  bridgePairPhone: (name: string) => invoke<string>("bridge_pair_phone", { name }),
+  bridgeOfferPairing: (name: string) => invoke<PairingOffer>("bridge_offer_pairing", { name }),
+  bridgePendingRequests: () => invoke<PairingRequestView[]>("bridge_pending_requests"),
+  bridgeApproveRequest: (id: string, name: string) => invoke<void>("bridge_approve_request", { id, name }),
+  bridgeDenyRequest: (id: string) => invoke<boolean>("bridge_deny_request", { id }),
   bridgeRevokeDevice: (name: string) => invoke<boolean>("bridge_revoke_device", { name }),
 
   showCapture: () => invoke<void>("show_capture"),
@@ -177,26 +187,140 @@ const tauriApi = {
 // ---------------------------------------------------------------------------
 // Browser (phone/iPad) backend: the Tailscale bridge.
 // ---------------------------------------------------------------------------
-const TOKEN_KEY = "spark.bridge.token";
+const store = IN_TAURI ? null : indexedDbStore();
 
-/** Device token: URL fragment (never sent to a server) > saved > one-time prompt. */
-function deviceToken(): string {
-  const frag = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token");
-  if (frag) {
-    localStorage.setItem(TOKEN_KEY, frag);
-    history.replaceState(null, "", window.location.pathname + window.location.search);
-    return frag;
+/** Resolves once this page has a working, paired device identity. */
+export let bridgeReady: Promise<void> = Promise.resolve();
+
+/** `fetch` that signs every request with this device's private key. */
+function signedFetch(identity: { current: Identity | null }): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const id = identity.current;
+    if (!id) return fetch(input, init);
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, window.location.origin);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const proof = await signRequest(id.privateKey, method, url.pathname + url.search);
+    const headers = new Headers(init?.headers);
+    for (const [k, v] of Object.entries(proof)) headers.set(k, v);
+    return fetch(input, { ...init, headers });
+  }) as typeof fetch;
+}
+
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/** Pairing UI is an overlay. It must not replace the page: the app's own shell
+ *  (#app) has to still exist when pairing succeeds and startup continues. */
+function showPairingScreen(html: string) {
+  let overlay = document.getElementById("pair-overlay");
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "pair-overlay";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;" +
+      "padding:24px;box-sizing:border-box;overflow:auto;background:var(--bg,#0f1315);color:var(--fg-bright,#e6e6e6);font-family:inherit";
+    overlay.innerHTML = '<div id="pair-box" style="max-width:420px;width:100%;line-height:1.5"></div>';
+    document.body.appendChild(overlay);
   }
-  const saved = localStorage.getItem(TOKEN_KEY);
-  if (saved) return saved;
-  const typed = window.prompt("Paste this device's Spark token (shown once when the device was paired):") ?? "";
-  if (typed.trim()) localStorage.setItem(TOKEN_KEY, typed.trim());
-  return typed.trim();
+  (document.getElementById("pair-box") as HTMLElement).innerHTML = html;
+}
+
+function hidePairingScreen() {
+  document.getElementById("pair-overlay")?.remove();
+}
+
+const esc = (t: string) => t.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+
+function pairingMessage(title: string, body: string, extra = "") {
+  showPairingScreen(`<h1 style="font-size:20px;margin:0 0 12px">${esc(title)}</h1><p style="margin:0 0 12px">${esc(body)}</p>${extra}`);
+}
+
+/** Never resolves: the app must not start without a paired identity. */
+const never = () => new Promise<void>(() => {});
+
+/** Pair by asking the desktop, showing a six-digit code both screens display. */
+async function pairByApproval(baseUrl: string, identity: { current: Identity | null }): Promise<void> {
+  const key = await generateDeviceKey();
+  const label = deviceLabel(navigator.userAgent, navigator.maxTouchPoints, isStandalone());
+  let req;
+  try {
+    req = await askToPair(baseUrl, key.publicKey, label);
+  } catch (err) {
+    pairingMessage("Could not reach Spark", err instanceof Error ? err.message : String(err),
+      `<button id="retry" style="padding:10px 16px">Try again</button>`);
+    document.getElementById("retry")!.onclick = () => location.reload();
+    return never();
+  }
+  pairingMessage("Approve this device on your computer",
+    "Open Spark on your computer, go to Settings, then Phone and iPad, and approve this device. Make sure the code below matches.",
+    `<div style="font:700 40px/1.2 ui-monospace,monospace;letter-spacing:.15em;margin:8px 0 12px">${esc(req.code)}</div>
+     <p style="margin:0;opacity:.7;font-size:13px">Waiting for approval. This request expires in ${Math.round(req.expires_in_secs / 60)} minutes.</p>`);
+  const deadline = Date.now() + req.expires_in_secs * 1000;
+  while (Date.now() < deadline) {
+    await wait(2000);
+    let state;
+    try { state = await pollPairingRequest(baseUrl, req.id); } catch { continue; }
+    if (state.status === "approved") {
+      const id: Identity = { token: state.token, privateKey: key.privateKey, publicKey: key.publicKey };
+      await store!.save(id);
+      identity.current = id;
+      void requestPersistentStorage();
+      hidePairingScreen();
+      return;
+    }
+    if (state.status === "gone") break;
+  }
+  pairingMessage("That request is over", "It expired or was declined on the computer.",
+    `<button id="again" style="padding:10px 16px">Ask again</button>`);
+  document.getElementById("again")!.onclick = () => location.reload();
+  return never();
+}
+
+async function establishIdentity(baseUrl: string, identity: { current: Identity | null }): Promise<void> {
+  let stored: Identity | null = null;
+  try { stored = await store!.load(); } catch { /* storage unavailable: treated as unpaired */ }
+  const step = decideAuth(window.location.hash, stored);
+
+  if (step.kind === "redeem") {
+    try {
+      const key = await generateDeviceKey();
+      const { token } = await redeemPairingCode(baseUrl, step.code, key.publicKey);
+      const id: Identity = { token, privateKey: key.privateKey, publicKey: key.publicKey };
+      await store!.save(id);
+      identity.current = id;
+      void requestPersistentStorage();
+    } catch (err) {
+      pairingMessage("Could not pair", err instanceof Error ? err.message : String(err));
+      return never();
+    } finally {
+      // The one-time code must not linger in the address bar or history.
+      history.replaceState(null, "", withoutFragment(window.location.pathname, window.location.search));
+    }
+    return;
+  }
+
+  if (step.kind === "needs-pairing") return pairByApproval(baseUrl, identity);
+
+  identity.current = stored;
+  const verdict = await checkPairing(baseUrl, stored!);
+  if (verdict === "revoked") {
+    await store!.clear().catch(() => {});
+    identity.current = null;
+    return pairByApproval(baseUrl, identity); // offer a fresh approval rather than a dead end
+  }
+  if (verdict === "clock") {
+    pairingMessage("This device's clock is wrong", "Spark checks the time on every request. Turn on automatic date and time in your device settings, then reopen Spark.");
+    return never();
+  }
+  // "ok", "offline" and "error" all keep the pairing: only an explicit refusal ends it.
 }
 
 function createBrowserApi(): typeof tauriApi {
-  const cfg: BridgeConfig = { baseUrl: window.location.origin, token: deviceToken() };
-  const bridge = createBridgeApi(cfg, fetch.bind(window), bus);
+  const identity: { current: Identity | null } = { current: null };
+  const cfg: BridgeConfig = { baseUrl: window.location.origin, token: "" };
+  const signed = signedFetch(identity);
+  bridgeReady = establishIdentity(cfg.baseUrl, identity).then(() => { cfg.token = identity.current?.token ?? ""; });
+  const bridge = createBridgeApi(cfg, signed, bus);
   // Anything not provided by the bridge fails clearly instead of calling Tauri.
   const unavailable = Object.fromEntries(
     Object.keys(tauriApi).map((k) => [k, () => Promise.reject(new Error(DESKTOP_ONLY))]),
@@ -217,7 +341,7 @@ function createBrowserApi(): typeof tauriApi {
       transcribing = true;
       try {
         const { wav, seconds } = await active.stop();
-        const { text } = await transcribeWav(cfg, wav, fetch.bind(window));
+        const { text } = await transcribeWav(cfg, wav, signed);
         return { text, duration_secs: seconds };
       } finally { transcribing = false; }
     },

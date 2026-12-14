@@ -1336,6 +1336,10 @@ async function renderSettings() {
       <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” and wait for Quick Capture to show Listening, then dictate a draft. Say “Hey Spark” and your note in one breath to save directly to Inbox. Speech is transcribed locally and may be misheard. When enabled, listening resumes on launch and continues in the tray. Choose Quit to exit. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
     </div>
     <div class="settings-section">
+      <h3>Phone &amp; iPad</h3>
+      <div id="bridge-body" class="hint">checking…</div>
+    </div>
+    <div class="settings-section">
       <h3>Global shortcuts</h3>
       <div class="settings-row">
         <label>Quick Capture</label>
@@ -1434,6 +1438,62 @@ async function renderSettings() {
     await applyTheme();
     toast("theme reloaded from Omarchy");
   });
+
+  // Phone & iPad (Tailscale web bridge). Desktop only.
+  void (async () => {
+    const box = body.querySelector("#bridge-body") as HTMLElement | null;
+    if (!box) return;
+    const render = (st: import("./api").BridgeStatus, pairedUrl?: string) => {
+      const devices = st.devices.length
+        ? st.devices.map(d => `<div class="settings-row"><label>${escapeHtml(d)}</label><button class="ghost" data-revoke="${escapeHtml(d)}">Revoke</button></div>`).join("")
+        : `<div class="hint">No devices paired yet.</div>`;
+      box.innerHTML = `
+        <div class="settings-row">
+          <label>Open Spark on your phone or iPad</label>
+          <button class="ghost" id="bridge-toggle" ${st.problem && !st.enabled ? "disabled" : ""}>${st.enabled ? "Turn off" : "Turn on"}</button>
+        </div>
+        <div class="hint">${st.problem ? `Unavailable: ${escapeHtml(st.problem)}` :
+          st.enabled ? `On. Reachable only from devices on your Tailscale network at <code>${escapeHtml(st.url ?? "")}</code>.` :
+          "Off. Nothing is listening on the network. Turning it on publishes Spark to your tailnet over HTTPS; every device still needs its own token."}</div>
+        ${st.enabled ? `
+          <div class="settings-row">
+            <input id="bridge-name" placeholder="Device name (e.g. iPad)" maxlength="64" style="flex:1">
+            <button class="ghost" id="bridge-pair">Pair device</button>
+          </div>
+          <div id="bridge-link"></div>
+          ${devices}` : ""}`;
+      if (pairedUrl) {
+        const link = box.querySelector("#bridge-link") as HTMLElement;
+        link.innerHTML = `<div class="hint">Open this link on the device <b>once</b>. It is shown only now and contains the device's token.</div>
+          <input id="bridge-url" readonly style="width:100%;font-family:var(--mono);font-size:11px" value="${escapeHtml(pairedUrl)}">
+          <button class="ghost" id="bridge-copy">Copy link</button>`;
+        (box.querySelector("#bridge-copy") as HTMLButtonElement).onclick = async () => {
+          await navigator.clipboard.writeText(pairedUrl); toast("link copied");
+        };
+      }
+      (box.querySelector("#bridge-toggle") as HTMLButtonElement | null)?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget as HTMLButtonElement; btn.disabled = true;
+        try { render(await api.bridgeSetEnabled(!st.enabled)); }
+        catch (err) { toast(`phone access: ${err}`, true); btn.disabled = false; }
+      });
+      (box.querySelector("#bridge-pair") as HTMLButtonElement | null)?.addEventListener("click", async (ev) => {
+        const btn = ev.currentTarget as HTMLButtonElement;
+        const name = (box.querySelector("#bridge-name") as HTMLInputElement).value.trim();
+        if (!name) { toast("name the device first", true); return; }
+        btn.disabled = true;
+        try {
+          const url = await api.bridgePairPhone(name);
+          render(await api.bridgeStatus(), url);
+        } catch (err) { toast(`pairing failed: ${err}`, true); btn.disabled = false; }
+      });
+      box.querySelectorAll<HTMLButtonElement>("[data-revoke]").forEach(b => b.addEventListener("click", async () => {
+        try { await api.bridgeRevokeDevice(b.dataset.revoke!); render(await api.bridgeStatus()); toast("device revoked"); }
+        catch (err) { toast(`revoke failed: ${err}`, true); }
+      }));
+    };
+    try { render(await api.bridgeStatus()); }
+    catch { (body.querySelector("#bridge-body") as HTMLElement).closest(".settings-section")?.remove(); }
+  })();
 
   const di = body.querySelector("#dictation-info") as HTMLElement;
   try {

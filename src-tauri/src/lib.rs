@@ -4,6 +4,13 @@ mod commands;
 mod db;
 mod decisions;
 mod global_shortcuts;
+mod bridge;
+mod bridge_server;
+mod bridge_routes;
+mod bridge_writes;
+mod bridge_summarize;
+mod bridge_control;
+mod bridge_dictation;
 mod hypr_keys;
 mod llm;
 mod models;
@@ -172,6 +179,9 @@ pub fn run() -> Result<(), String> {
                 shortcut_socket::spawn_listener(handle.clone(), manager);
             }
             build_tray(handle.clone());
+            // Tailscale web bridge: off unless the operator enabled it. Bind
+            // address comes from settings and is re-checked to be a tailnet IP.
+            spawn_bridge_if_enabled(handle.clone(), db_arc.as_ref().clone());
             if start_with_capture {
                 if let Some(w) = app.get_webview_window("capture") {
                     let _ = w.show();
@@ -261,6 +271,11 @@ pub fn run() -> Result<(), String> {
             commands::quit_app,
             commands::capture_saved,
             commands::triage_capture,
+            commands::bridge_revoke_device,
+            commands::bridge_list_devices,
+            commands::bridge_status,
+            commands::bridge_set_enabled,
+            commands::bridge_pair_phone,
             commands::wake_word_start,
             commands::wake_word_stop,
             commands::wake_word_status,
@@ -344,6 +359,29 @@ impl ksni::Tray for SparkTray {
             }
             .into(),
         ]
+    }
+}
+
+/// Start the Tailscale web bridge if the operator enabled it. Off by default.
+///
+/// Reads `bridge_enabled` and `bridge_bind` from the settings table (the single
+/// source of truth). The bind address must be a tailnet IP; anything else is
+/// logged and refused, and nothing listens.
+fn spawn_bridge_if_enabled(app: AppHandle, db: crate::db::Db) {
+    if db.raw_setting("bridge_enabled").as_deref() != Some("1") {
+        return;
+    }
+    let info = match bridge::tailnet_info() {
+        Ok(i) => i,
+        Err(err) => {
+            eprintln!("spark-bridge: not started: {err}");
+            return;
+        }
+    };
+    let assets = commands::embedded_assets(&app);
+    let port = bridge_control::port(&db);
+    if let Err(err) = bridge_control::start(db, &info, port, assets) {
+        eprintln!("spark-bridge: not started: {err}");
     }
 }
 

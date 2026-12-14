@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildRequest, parseSse, streamSummary, createBridgeApi, createBus, transcribeWav, BridgeError, DESKTOP_ONLY } from "../src/bridge-client.ts";
+
+const cfg = { baseUrl: "https://hp.tail445500.ts.net:8444/", token: "tok-123" };
+
+test("requests carry the device token and a normalized URL", () => {
+  const { url, init } = buildRequest(cfg, "GET", "/api/ideas");
+  assert.equal(url, "https://hp.tail445500.ts.net:8444/api/ideas");
+  assert.equal((init.headers as Record<string, string>).Authorization, "Bearer tok-123");
+  assert.equal(init.body, undefined);
+});
+
+test("JSON bodies are serialized with a content type", () => {
+  const { init } = buildRequest(cfg, "POST", "/api/ideas", { title: "x" });
+  assert.equal(init.body, JSON.stringify({ title: "x" }));
+  assert.equal((init.headers as Record<string, string>)["Content-Type"], "application/json");
+});
+
+test("SSE parser reads event names and multi-line data", () => {
+  const text = 'event: spark://token\ndata: {"delta":"hi"}\n\nevent: spark://done\ndata: {"a":\ndata: 1}\n\n';
+  const parsed = parseSse(text);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].event, "spark://token");
+  assert.equal(parsed[1].event, "spark://done");
+  assert.equal(parsed[1].data, '{"a":\n1}');
+});
+
+test("summary stream delivers tokens, done, in order, across chunk boundaries", async () => {
+  const frames = [
+    'event: spark://token\ndata: {"run_id":"r1","delta":"he"}\n\n',
+    'event: spark://token\ndata: {"run_id":"r1","delta":"llo"}\n\nevent: spark://do',
+    'ne\ndata: {"run_id":"r1","summary":{"content":"hello"}}\n\n',
+  ];
+  const encoder = new TextEncoder();
+  const body = new ReadableStream({
+    start(controller) {
+      for (const f of frames) controller.enqueue(encoder.encode(f));
+      controller.close();
+    },
+  });
+  const fakeFetch = async () => new Response(body, { status: 200 });
+  const seen: Array<[string, unknown]> = [];
+  await streamSummary(cfg, "idea-1", { mode: "distill", run_id: "r1" }, (ev, data) => seen.push([ev, data]), fakeFetch as typeof fetch);
+  assert.deepEqual(seen.map((s) => s[0]), ["spark://token", "spark://token", "spark://done"]);
+  assert.equal((seen[1][1] as { delta: string }).delta, "llo");
+});
+
+test("summary request sends the client run_id so the UI can match events", async () => {
+  let sent = "";
+  const fakeFetch = async (_url: string, init: RequestInit) => {
+    sent = String(init.body);
+    return new Response(new ReadableStream({ start(c) { c.close(); } }), { status: 200 });
+  };
+  await streamSummary(cfg, "idea-1", { mode: "distill", run_id: "client-run-42" }, () => {}, fakeFetch as typeof fetch);
+  assert.equal(JSON.parse(sent).run_id, "client-run-42");
+});
+
+test("a failed bridge call surfaces the server's error message", async () => {
+  const fakeFetch = async () => new Response(JSON.stringify({ error: "idea changed elsewhere" }), { status: 409 });
+  const api = createBridgeApi(cfg, fakeFetch as typeof fetch);
+  await assert.rejects(api.updateIdea({ id: "i", title: "t", body: "b", tags: [], cluster_id: null, pinned: false, expected_updated_at: "x" }), (err: unknown) => {
+    assert.ok(err instanceof BridgeError);
+    assert.equal((err as BridgeError).status, 409);
+    assert.equal((err as BridgeError).message, "idea changed elsewhere");
+    return true;
+  });
+});
+
+test("desktop-only operations reject clearly instead of calling the bridge", async () => {
+  let called = false;
+  const fakeFetch = async () => { called = true; return new Response("{}", { status: 200 }); };
+  const api = createBridgeApi(cfg, fakeFetch as typeof fetch);
+  await assert.rejects(api.dictationStatus(), new RegExp(DESKTOP_ONLY.slice(0, 20)));
+  await assert.rejects(api.wakeWordStatus(), new RegExp(DESKTOP_ONLY.slice(0, 20)));
+  assert.equal(called, false, "desktop-only calls must not reach the network");
+});
+
+test("list ideas passes the cluster filter and limit as query parameters", async () => {
+  let url = "";
+  const fakeFetch = async (u: string) => { url = u; return new Response("[]", { status: 200 }); };
+  const api = createBridgeApi(cfg, fakeFetch as typeof fetch);
+  await api.listIdeas("c-9", 50);
+  assert.match(url, /cluster_id=c-9/);
+  assert.match(url, /limit=50/);
+});
+
+test("bus delivers to subscribers and unsubscribes cleanly", () => {
+  const bus = createBus();
+  const seen: unknown[] = [];
+  const off = bus.on("e", (p) => seen.push(p));
+  bus.emit("e", 1);
+  off();
+  bus.emit("e", 2);
+  assert.deepEqual(seen, [1]);
+});
+
+test("summarize routes stream events onto the bus with the client run id", async () => {
+  const enc = new TextEncoder();
+  const body = new ReadableStream({ start(c) {
+    c.enqueue(enc.encode('event: spark://token\ndata: {"run_id":"r9","delta":"x"}\n\n'));
+    c.enqueue(enc.encode('event: spark://done\ndata: {"run_id":"r9","summary":{}}\n\n'));
+    c.close();
+  } });
+  const bus = createBus();
+  const events: string[] = [];
+  bus.on("spark://token", () => events.push("token"));
+  bus.on("spark://done", () => events.push("done"));
+  const api = createBridgeApi(cfg, (async () => new Response(body, { status: 200 })) as typeof fetch, bus);
+  const id = await api.summarize({ idea_id: "i", mode: "distill", run_id: "r9" });
+  assert.equal(id, "r9");
+  assert.deepEqual(events, ["token", "done"]);
+});
+
+test("a failed summary request becomes an error event, not a thrown crash", async () => {
+  const bus = createBus();
+  let msg = "";
+  bus.on("spark://error", (p) => { msg = p.message; });
+  const api = createBridgeApi(cfg, (async () => new Response("{}", { status: 404 })) as typeof fetch, bus);
+  await api.summarize({ idea_id: "i", mode: "distill", run_id: "r1" });
+  assert.match(msg, /404/);
+});
+
+test("WAV upload sends audio/wav with the device token and returns the transcript", async () => {
+  let seen: { ct?: string; auth?: string; len?: number } = {};
+  const fakeFetch = async (_u: string, init: RequestInit) => {
+    const h = init.headers as Record<string, string>;
+    seen = { ct: h["Content-Type"], auth: h.Authorization, len: (init.body as Uint8Array).length };
+    return new Response(JSON.stringify({ text: "hello world" }), { status: 200 });
+  };
+  const out = await transcribeWav(cfg, new Uint8Array(100), fakeFetch as typeof fetch);
+  assert.equal(out.text, "hello world");
+  assert.equal(seen.ct, "audio/wav");
+  assert.equal(seen.auth, "Bearer tok-123");
+  assert.equal(seen.len, 100);
+});
+
+test("a phone cannot reach the bridge's own admin controls", async () => {
+  // The bridge client must never expose enable/pair/revoke. Those exist only as
+  // desktop commands, so a paired device cannot mint tokens or turn the bridge off.
+  const api = createBridgeApi(cfg, (async () => new Response("{}", { status: 200 })) as typeof fetch) as Record<string, unknown>;
+  for (const name of ["bridgeSetEnabled", "bridgePairPhone", "bridgeRevokeDevice", "bridgeStatus"]) {
+    assert.equal(api[name], undefined, `${name} must not exist on the browser client`);
+  }
+});

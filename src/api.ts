@@ -1,12 +1,26 @@
 // Typed wrapper over the Tauri command surface + streaming events.
 import { invoke } from "@tauri-apps/api/core";
-import { emitTo, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { emitTo, listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { createBridgeApi, createBus, transcribeWav, DESKTOP_ONLY, type BridgeConfig } from "./bridge-client";
+import { startRecording, canRecord, type PhoneRecorder } from "./bridge-dictation";
+
+// The desktop app runs inside Tauri. A phone or iPad opens the same UI in a
+// plain browser, where there is no Tauri runtime and the Tailscale bridge is
+// the backend instead. The desktop path below is unchanged.
+const IN_TAURI = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const bus = createBus();
+
+function listen<T>(event: string, handler: (e: { payload: T }) => void, opts?: { target: string }): Promise<UnlistenFn> {
+  if (IN_TAURI) return tauriListen<T>(event, handler, opts);
+  const off = bus.on(event, (payload) => handler({ payload: payload as T }));
+  return Promise.resolve(off);
+}
 
 // The backend sends dictation-hotkey events to one window with emit_to. A
 // plain listen() hears every target, so both windows would act on them.
 function thisWindow() {
-  return { target: getCurrentWebviewWindow().label };
+  return IN_TAURI ? { target: getCurrentWebviewWindow().label } : undefined;
 }
 
 export interface Cluster {
@@ -35,6 +49,10 @@ export interface Settings {
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   triage_enabled: boolean;
   wake_word_enabled: boolean; wake_word_model_path: string | null;
+}
+
+export interface BridgeStatus {
+  enabled: boolean; running: boolean; url: string | null; devices: string[]; problem: string | null;
 }
 
 export interface ShortcutBinding {
@@ -72,7 +90,7 @@ export interface TriageResult {
   first: DecisionOutcome; second: DecisionOutcome | null;
 }
 
-export const api = {
+const tauriApi = {
   listClusters: () => invoke<Cluster[]>("list_clusters"),
   createCluster: (name: string, color?: string, description?: string) =>
     invoke<Cluster>("create_cluster", { name, color, description }),
@@ -139,6 +157,12 @@ export const api = {
   shortcutKeycodeName: (keycode: number) => invoke<string>("shortcut_keycode_name", { keycode }),
   shortcutState: () => invoke<{ hold_owns_recording: boolean }>("shortcut_state"),
 
+  // Tailscale web bridge (desktop only: it is what lets a phone open Spark)
+  bridgeStatus: () => invoke<BridgeStatus>("bridge_status"),
+  bridgeSetEnabled: (enabled: boolean) => invoke<BridgeStatus>("bridge_set_enabled", { enabled }),
+  bridgePairPhone: (name: string) => invoke<string>("bridge_pair_phone", { name }),
+  bridgeRevokeDevice: (name: string) => invoke<boolean>("bridge_revoke_device", { name }),
+
   showCapture: () => invoke<void>("show_capture"),
   hideCapture: () => invoke<void>("hide_capture"),
   hideMain: () => getCurrentWebviewWindow().hide(),
@@ -149,6 +173,62 @@ export const api = {
   // Advisory only: returns a suggested kind; never moves/tags/certifies anything.
   triageCapture: (text: string) => invoke<TriageResult>("triage_capture", { text }),
 };
+
+// ---------------------------------------------------------------------------
+// Browser (phone/iPad) backend: the Tailscale bridge.
+// ---------------------------------------------------------------------------
+const TOKEN_KEY = "spark.bridge.token";
+
+/** Device token: URL fragment (never sent to a server) > saved > one-time prompt. */
+function deviceToken(): string {
+  const frag = new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token");
+  if (frag) {
+    localStorage.setItem(TOKEN_KEY, frag);
+    history.replaceState(null, "", window.location.pathname + window.location.search);
+    return frag;
+  }
+  const saved = localStorage.getItem(TOKEN_KEY);
+  if (saved) return saved;
+  const typed = window.prompt("Paste this device's Spark token (shown once when the device was paired):") ?? "";
+  if (typed.trim()) localStorage.setItem(TOKEN_KEY, typed.trim());
+  return typed.trim();
+}
+
+function createBrowserApi(): typeof tauriApi {
+  const cfg: BridgeConfig = { baseUrl: window.location.origin, token: deviceToken() };
+  const bridge = createBridgeApi(cfg, fetch.bind(window), bus);
+  // Anything not provided by the bridge fails clearly instead of calling Tauri.
+  const unavailable = Object.fromEntries(
+    Object.keys(tauriApi).map((k) => [k, () => Promise.reject(new Error(DESKTOP_ONLY))]),
+  );
+  let recorder: PhoneRecorder | null = null;
+  let transcribing = false;
+  const dictation = {
+    dictationStatus: async () => ({ recording: recorder !== null, transcribing, recorder_available: canRecord(), transcriber_available: true }),
+    startDictation: async () => {
+      if (recorder) throw new Error("already recording");
+      recorder = await startRecording();
+      return { recording: true };
+    },
+    stopDictation: async () => {
+      if (!recorder) throw new Error("not recording");
+      const active = recorder;
+      recorder = null;
+      transcribing = true;
+      try {
+        const { wav, seconds } = await active.stop();
+        const { text } = await transcribeWav(cfg, wav, fetch.bind(window));
+        return { text, duration_secs: seconds };
+      } finally { transcribing = false; }
+    },
+    cancelDictation: async () => { recorder?.cancel(); recorder = null; },
+    hideMain: async () => {},
+    saveMarkdownFile: () => Promise.reject(new Error(DESKTOP_ONLY)),
+  };
+  return { ...unavailable, ...bridge, ...dictation } as unknown as typeof tauriApi;
+}
+
+export const api: typeof tauriApi = IN_TAURI ? tauriApi : createBrowserApi();
 
 export interface StreamToken { run_id: string; delta: string; }
 export interface StreamDone { run_id: string; summary: Summary; }
@@ -173,7 +253,7 @@ export function onCaptureClose(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://close-capture", () => fn(), thisWindow());
 }
 export function requestMainQuit(): Promise<void> {
-  return emitTo("main", "spark://quit-requested", {});
+  return IN_TAURI ? emitTo("main", "spark://quit-requested", {}) : Promise.resolve();
 }
 export function onQuitRequested(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://quit-requested", () => fn(), thisWindow());

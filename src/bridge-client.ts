@@ -1,0 +1,188 @@
+// Browser transport for the Tailscale web bridge.
+//
+// Runs only when Spark's UI is opened in a plain browser (an iPad or phone
+// over the tailnet). The desktop app never loads this path. It implements the
+// same operations the desktop `api` exposes, against the bridge's HTTP routes,
+// with the device token sent as a bearer header.
+//
+// Desktop-only operations (dictation, wake word, global shortcuts, window
+// control, quit) are not implemented here. They reject with a clear message,
+// and the UI already guards those calls with try/catch.
+
+export const DESKTOP_ONLY = "This feature is only available in the Spark desktop app.";
+
+export interface BridgeConfig {
+  baseUrl: string; // e.g. "https://hp.tail445500.ts.net:8444"
+  token: string;   // the device token shown once at pairing
+}
+
+export class BridgeError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** Build the request for one bridge call. Exported for tests. */
+export function buildRequest(cfg: BridgeConfig, method: string, path: string, body?: unknown): { url: string; init: RequestInit } {
+  const headers: Record<string, string> = { Authorization: `Bearer ${cfg.token}` };
+  const init: RequestInit = { method, headers };
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  return { url: cfg.baseUrl.replace(/\/$/, "") + path, init };
+}
+
+async function call<T>(cfg: BridgeConfig, method: string, path: string, body?: unknown, fetchImpl: typeof fetch = fetch): Promise<T> {
+  const { url, init } = buildRequest(cfg, method, path, body);
+  const res = await fetchImpl(url, init);
+  if (!res.ok) {
+    let message = `request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data && typeof data.error === "string") message = data.error;
+    } catch { /* keep the generic message */ }
+    throw new BridgeError(res.status, message);
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+/**
+ * Parse Server-Sent Events text into {event, data} records. Pure, so it can be
+ * tested without a network. Handles multi-line data and blank-line separators.
+ */
+export function parseSse(text: string): Array<{ event: string; data: string }> {
+  const out: Array<{ event: string; data: string }> = [];
+  for (const block of text.split(/\n\n/)) {
+    let event = "message";
+    const data: string[] = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+    }
+    if (data.length) out.push({ event, data: data.join("\n") });
+  }
+  return out;
+}
+
+/**
+ * Stream a summary. Calls `onEvent` for each spark:// event as it arrives and
+ * resolves when the stream ends. Uses fetch streaming so tokens render live.
+ */
+export async function streamSummary(
+  cfg: BridgeConfig,
+  ideaId: string,
+  body: { mode: string; provider_id?: string; model?: string; text?: string; run_id: string },
+  onEvent: (event: string, data: unknown) => void,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  const { url, init } = buildRequest(cfg, "POST", `/api/ideas/${encodeURIComponent(ideaId)}/summarize`, body);
+  const res = await fetchImpl(url, init);
+  if (!res.ok || !res.body) {
+    throw new BridgeError(res.status, `summary request failed (${res.status})`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    // Only complete event blocks are parsed; the tail waits for more bytes.
+    const cut = buffer.lastIndexOf("\n\n");
+    if (cut === -1) continue;
+    const complete = buffer.slice(0, cut + 2);
+    buffer = buffer.slice(cut + 2);
+    for (const rec of parseSse(complete)) {
+      try {
+        onEvent(rec.event, JSON.parse(rec.data));
+      } catch {
+        onEvent("spark://error", { run_id: body.run_id, message: "malformed stream event" });
+      }
+    }
+  }
+}
+
+/** Tiny in-page event bus. Stands in for Tauri events in the browser. */
+export function createBus() {
+  const handlers = new Map<string, Set<(payload: any) => void>>();
+  return {
+    on(event: string, fn: (payload: any) => void): () => void {
+      let set = handlers.get(event);
+      if (!set) handlers.set(event, (set = new Set()));
+      set.add(fn);
+      return () => { set!.delete(fn); };
+    },
+    emit(event: string, payload: unknown) {
+      for (const fn of [...(handlers.get(event) ?? [])]) fn(payload);
+    },
+  };
+}
+export type Bus = ReturnType<typeof createBus>;
+
+/** Upload a WAV for transcription on the PC. Returns the transcript. */
+export async function transcribeWav(cfg: BridgeConfig, wav: Uint8Array, fetchImpl: typeof fetch = fetch): Promise<{ text: string }> {
+  const { url, init } = buildRequest(cfg, "POST", "/api/dictation");
+  const headers = { ...(init.headers as Record<string, string>), "Content-Type": "audio/wav" };
+  const res = await fetchImpl(url, { ...init, headers, body: wav as unknown as BodyInit });
+  if (!res.ok) {
+    let message = `transcription failed (${res.status})`;
+    try { const d = await res.json(); if (typeof d?.error === "string") message = d.error; } catch { /* generic */ }
+    throw new BridgeError(res.status, message);
+  }
+  return (await res.json()) as { text: string };
+}
+
+/** The HTTP operations the phone UI uses. Mirrors the desktop `api` names. */
+export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fetch, bus: Bus = createBus()) {
+  const get = <T>(path: string) => call<T>(cfg, "GET", path, undefined, fetchImpl);
+  const send = <T>(method: string, path: string, body?: unknown) => call<T>(cfg, method, path, body, fetchImpl);
+  const desktopOnly = async () => { throw new Error(DESKTOP_ONLY); };
+  return {
+    listClusters: () => get<unknown[]>("/api/clusters"),
+    createCluster: (name: string, color?: string, description?: string) =>
+      send<unknown>("POST", "/api/clusters", { name, color, description }),
+    renameCluster: (id: string, name: string) => send<void>("PUT", `/api/clusters/${encodeURIComponent(id)}/name`, { name }),
+    archiveCluster: (id: string) => send<void>("POST", `/api/clusters/${encodeURIComponent(id)}/archive`),
+    listIdeas: (clusterId: string | null, limit = 200) =>
+      get<unknown[]>(`/api/ideas?${new URLSearchParams({ ...(clusterId ? { cluster_id: clusterId } : {}), limit: String(limit) })}`),
+    getIdea: (id: string) => get<unknown | null>(`/api/ideas/${encodeURIComponent(id)}`),
+    createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[] }) =>
+      send<unknown>("POST", "/api/ideas", input),
+    updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string }) =>
+      send<{ updated_at: string }>("PUT", `/api/ideas/${encodeURIComponent(input.id)}`, input),
+    deleteIdea: (id: string) => send<void>("DELETE", `/api/ideas/${encodeURIComponent(id)}`),
+    search: (query: string, limit = 30) => get<unknown[]>(`/api/search?${new URLSearchParams({ q: query, limit: String(limit) })}`),
+    countIdeas: () => get<{ count: number }>("/api/count").then((r) => r.count),
+    listSummaries: (ideaId: string) => get<unknown[]>(`/api/ideas/${encodeURIComponent(ideaId)}/summaries`),
+    listModes: () => get<[string, string][]>("/api/modes"),
+    listProviders: () => get<unknown[]>("/api/providers"),
+    getSettings: () => get<unknown>("/api/settings"),
+    summarize: async (input: { idea_id: string; mode: string; provider_id?: string; model?: string; text?: string; run_id?: string }) => {
+      const runId = input.run_id || crypto.randomUUID();
+      // Resolves when the stream ends, like the desktop command does.
+      await streamSummary(cfg, input.idea_id, { mode: input.mode, provider_id: input.provider_id, model: input.model, text: input.text, run_id: runId },
+        (event, data) => bus.emit(event, data), fetchImpl)
+        .catch((err: unknown) => bus.emit("spark://error", { run_id: runId, message: err instanceof Error ? err.message : String(err) }));
+      return runId;
+    },
+    cancelSummarize: (runId: string) => send<void>("POST", `/api/summaries/${encodeURIComponent(runId)}/cancel`),
+    // Desktop-only: these never reach the bridge.
+    dictationStatus: desktopOnly,
+    startDictation: desktopOnly,
+    stopDictation: desktopOnly,
+    cancelDictation: desktopOnly,
+    wakeWordStatus: desktopOnly,
+    globalShortcutsStatus: desktopOnly,
+    nativeShortcutsAvailable: async () => false,
+    getTheme: desktopOnly,
+    triageCapture: desktopOnly,
+    showCapture: desktopOnly,
+    hideCapture: desktopOnly,
+    focusMain: desktopOnly,
+    quitApp: desktopOnly,
+  };
+}

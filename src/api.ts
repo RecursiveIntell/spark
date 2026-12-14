@@ -33,7 +33,6 @@ export interface ProviderView {
 export interface Settings {
   active_provider_id: string; active_model: string; active_cluster_id: string | null;
   summarize_mode_default: string; follow_omarchy_theme: boolean;
-  dictation_hotkey_mode: "hold" | "toggle";
   triage_enabled: boolean;
   wake_word_enabled: boolean; wake_word_model_path: string | null;
 }
@@ -54,6 +53,7 @@ export interface DictationStatus {
 }
 
 export interface WakeWordStatus {
+  any_voice: boolean;
   enabled: boolean; state: string; wake_word: string;
   silence_timeout_secs: number; min_duration_secs: number; max_duration_secs: number;
   energy_threshold: number; min_trigger_frames: number;
@@ -116,8 +116,6 @@ export const api = {
   startDictation: () => invoke<{ recording: boolean }>("start_dictation"),
   stopDictation: () => invoke<{ text: string; duration_secs: number }>("stop_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
-  configureDictationHotkey: () => invoke<string>("configure_dictation_hotkey"),
-  dictationHotkeyStatus: () => invoke<string | null>("dictation_hotkey_status"),
 
   // Wake word detection
   wakeWordStart: () => invoke<string>("wake_word_start"),
@@ -130,6 +128,16 @@ export const api = {
   // Unified global shortcuts (quick capture + dictation)
   configureGlobalShortcut: (action: string) => invoke<string>("configure_global_shortcut", { action }),
   globalShortcutsStatus: () => invoke<ShortcutBinding[]>("global_shortcuts_status"),
+
+  // Native (Hyprland) shortcut ownership
+  nativeShortcutsAvailable: () => invoke<boolean>("native_shortcuts_available"),
+  nativeShortcutsStatus: () => invoke<ShortcutBinding[]>("native_shortcuts_status"),
+  nativeShortcutAssign: (action: string, chord: string) =>
+    invoke<string>("native_shortcut_assign", { action, chord }),
+  nativeShortcutRemove: (action: string) => invoke<string>("native_shortcut_remove", { action }),
+  shortcutChordFromKey: (code: string) => invoke<string>("shortcut_chord_from_key", { code }),
+  shortcutKeycodeName: (keycode: number) => invoke<string>("shortcut_keycode_name", { keycode }),
+  shortcutState: () => invoke<{ hold_owns_recording: boolean }>("shortcut_state"),
 
   showCapture: () => invoke<void>("show_capture"),
   hideCapture: () => invoke<void>("hide_capture"),
@@ -185,6 +193,12 @@ export function onDictationHotkeyStopped(fn: (result: DictationHotkeyResult) => 
 }
 export function onDictationHotkeyError(fn: (message: string) => void): Promise<UnlistenFn> {
   return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload), thisWindow());
+}
+type WakePrompt = {
+  phase: "listening" | "transcribing" | "quiet" | "failed" | "draft"; text: string;
+} | { phase: "saved"; text: string; id: string; updated: string };
+export function onWakePrompt(fn: (prompt: WakePrompt) => void): Promise<UnlistenFn> {
+  return listen<WakePrompt>("spark://wake-prompt", e => fn(e.payload), thisWindow());
 }
 export function onWakeWordRecordingStarted(fn: () => void): Promise<UnlistenFn> {
   return listen("spark://wake-word-recording-started", () => fn(), thisWindow());

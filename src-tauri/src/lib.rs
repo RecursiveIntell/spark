@@ -3,20 +3,22 @@ mod capture;
 mod commands;
 mod db;
 mod decisions;
+mod global_shortcuts;
+mod hypr_keys;
 mod llm;
 mod models;
-mod hotkey;
 mod prompts;
+pub mod shortcut_socket;
+pub mod shortcuts;
 mod stt;
 mod theme;
-mod global_shortcuts;
 mod voice_template;
 mod wake_word;
 
 pub use capture::capture_ping;
 pub use decisions::{triage_capture, CascadeResult};
-pub use global_shortcuts::{GlobalShortcuts, ShortcutAction};
-pub use hotkey::Mode;
+pub use global_shortcuts::GlobalShortcuts;
+pub use shortcuts::{Edge, ShortcutAction, ShortcutManager};
 pub use wake_word::{WakeWordConfig, WakeWordManager, WakeWordState};
 
 // build.rs hashes ../dist into this env var so frontend-only edits recompile
@@ -34,11 +36,16 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 /// first and hands the request to main, which owns the final save barrier.
 fn request_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        if commands::dictation_is_active(&state) || state.wake_word.is_capturing() || state.wake_word.is_enrolling() {
+        if commands::dictation_is_active(&state)
+            || state.wake_word.is_capturing()
+            || state.wake_word.is_enrolling()
+        {
             // A tray request can arrive while both editors are hidden.
             if let Some(main) = app.get_webview_window("main") {
                 if !main.is_visible().unwrap_or(false)
-                    && !app.get_webview_window("capture").is_some_and(|w| w.is_visible().unwrap_or(false))
+                    && !app
+                        .get_webview_window("capture")
+                        .is_some_and(|w| w.is_visible().unwrap_or(false))
                 {
                     let _ = main.show();
                     let _ = main.set_focus();
@@ -67,7 +74,11 @@ pub fn apply_webkit_workaround() {
         }
         // overwrite=0: a value the user set on purpose (for example
         // WEBKIT_DISABLE_DMABUF_RENDERER=0) wins over this default.
-        libc::setenv(c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(), c"1".as_ptr(), 0);
+        libc::setenv(
+            c"WEBKIT_DISABLE_COMPOSITING_MODE".as_ptr(),
+            c"1".as_ptr(),
+            0,
+        );
         libc::setenv(c"WEBKIT_DISABLE_DMABUF_RENDERER".as_ptr(), c"1".as_ptr(), 0);
     }
     eprintln!("SPARK_WEBKIT_ENV_FIX: compositing disabled; set SPARK_WEBKIT_COMPOSITING=1 to keep the GPU process");
@@ -80,7 +91,8 @@ pub fn run() -> Result<(), String> {
         .ok_or("Cannot locate a private Spark data directory")?
         .join("spark")
         .join("spark.db");
-    let database = db::open(&db_path).map_err(|e| format!("failed to open spark database: {}", e))?;
+    let database =
+        db::open(&db_path).map_err(|e| format!("failed to open spark database: {}", e))?;
     let db_arc = Arc::new(database);
 
     tauri::Builder::default()
@@ -98,7 +110,13 @@ pub fn run() -> Result<(), String> {
                 let _ = w.show();
                 let _ = w.set_focus();
             }
-            let text: String = args.iter().skip(1).filter(|a| !a.starts_with("--")).cloned().collect::<Vec<_>>().join(" ");
+            let text: String = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
             if !text.trim().is_empty() {
                 if let Err(err) = capture::send_capture(&text, true, false) {
                     log::error!("forwarded capture was not saved: {err}");
@@ -112,14 +130,20 @@ pub fn run() -> Result<(), String> {
                 cancels: Mutex::new(HashMap::new()),
                 recording: Mutex::new(None),
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
-                hotkeys: crate::hotkey::HotkeyManager::default(),
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
+                shortcuts: crate::shortcuts::ShortcutManager::default(),
                 wake_word: crate::wake_word::WakeWordManager::default(),
             };
             // Restore persisted wake-word config into the manager.
             {
-                let s = db_arc.get_settings().map_err(|e| format!("settings: {e}"))?;
-                let cfg = crate::wake_word::WakeWordConfig { enabled: s.wake_word_enabled, ..Default::default() };
+                let s = db_arc
+                    .get_settings()
+                    .map_err(|e| format!("settings: {e}"))?;
+                let cfg = crate::wake_word::WakeWordConfig {
+                    enabled: s.wake_word_enabled,
+                    any_voice: s.wake_word_any_voice,
+                    ..Default::default()
+                };
                 let model = s.wake_word_model_path.map(std::path::PathBuf::from);
                 state.wake_word.set_config(cfg);
                 state.wake_word.set_model_path(model);
@@ -132,13 +156,21 @@ pub fn run() -> Result<(), String> {
             if resume_wake_word {
                 let app_for = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Err(err) = crate::wake_word::WakeWordManager::start(app_for, wake_manager).await {
+                    if let Err(err) =
+                        crate::wake_word::WakeWordManager::start(app_for, wake_manager).await
+                    {
                         eprintln!("spark: wake word not resumed: {err}");
                     }
                 });
             }
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());
+            // Shortcut socket: the Hyprland binding talks to the running app
+            // through this, never by starting a second instance.
+            {
+                let manager = app.state::<AppState>().shortcuts.clone();
+                shortcut_socket::spawn_listener(handle.clone(), manager);
+            }
             build_tray(handle.clone());
             if start_with_capture {
                 if let Some(w) = app.get_webview_window("capture") {
@@ -156,7 +188,8 @@ pub fn run() -> Result<(), String> {
                     .try_state::<AppState>()
                     .map(|s| {
                         s.recording.lock().map(|g| g.is_some()).unwrap_or(false)
-                            || s.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+                            || s.dictation_transcribing
+                                .load(std::sync::atomic::Ordering::Acquire)
                             || (window.label() == "main" && s.wake_word.is_enrolling())
                     })
                     .unwrap_or(false);
@@ -165,7 +198,9 @@ pub fn run() -> Result<(), String> {
                     // microphone is active. Keep the window visible and explain.
                     api.prevent_close();
                     let _ = window.set_focus();
-                    let _ = window.app_handle().emit("spark://dictation-close-blocked", ());
+                    let _ = window
+                        .app_handle()
+                        .emit("spark://dictation-close-blocked", ());
                 } else if window.label() == "capture" {
                     // Closing quick-capture just hides it (keeps the app alive).
                     api.prevent_close();
@@ -211,10 +246,15 @@ pub fn run() -> Result<(), String> {
             commands::start_dictation,
             commands::stop_dictation,
             commands::cancel_dictation,
-            commands::configure_dictation_hotkey,
-            commands::dictation_hotkey_status,
             commands::configure_global_shortcut,
             commands::global_shortcuts_status,
+            commands::native_shortcuts_available,
+            commands::native_shortcuts_status,
+            commands::native_shortcut_assign,
+            commands::native_shortcut_remove,
+            commands::shortcut_chord_from_key,
+            commands::shortcut_keycode_name,
+            commands::shortcut_state,
             commands::show_capture,
             commands::hide_capture,
             commands::focus_main,
@@ -249,27 +289,60 @@ impl SparkTray {
 }
 
 impl ksni::Tray for SparkTray {
-    fn id(&self) -> String { "com.recursiveintell.spark".into() }
-    fn title(&self) -> String { "Spark".into() }
-    fn icon_name(&self) -> String { "spark".into() }
+    fn id(&self) -> String {
+        "com.recursiveintell.spark".into()
+    }
+    fn title(&self) -> String {
+        "Spark".into()
+    }
+    fn icon_name(&self) -> String {
+        "spark".into()
+    }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let Some(image) = self.0.default_window_icon() else { return Vec::new() };
+        let Some(image) = self.0.default_window_icon() else {
+            return Vec::new();
+        };
         let mut data = image.rgba().to_vec();
         for pixel in data.as_chunks_mut::<4>().0 {
             pixel.rotate_right(1); // StatusNotifierItem expects network-order ARGB.
         }
-        vec![ksni::Icon { width: image.width() as i32, height: image.height() as i32, data }]
+        vec![ksni::Icon {
+            width: image.width() as i32,
+            height: image.height() as i32,
+            data,
+        }]
     }
     fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip { title: "Spark".into(), description: "Idea capture".into(), ..Default::default() }
+        ksni::ToolTip {
+            title: "Spark".into(),
+            description: "Idea capture".into(),
+            ..Default::default()
+        }
     }
-    fn activate(&mut self, _: i32, _: i32) { self.open("main"); }
+    fn activate(&mut self, _: i32, _: i32) {
+        self.open("main");
+    }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
         vec![
-            StandardItem { label: "Open Spark".into(), activate: Box::new(|s: &mut Self| s.open("main")), ..Default::default() }.into(),
-            StandardItem { label: "Quick capture".into(), activate: Box::new(|s: &mut Self| s.open("capture")), ..Default::default() }.into(),
-            StandardItem { label: "Quit".into(), activate: Box::new(|s: &mut Self| request_quit(&s.0)), ..Default::default() }.into(),
+            StandardItem {
+                label: "Open Spark".into(),
+                activate: Box::new(|s: &mut Self| s.open("main")),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quick capture".into(),
+                activate: Box::new(|s: &mut Self| s.open("capture")),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "Quit".into(),
+                activate: Box::new(|s: &mut Self| request_quit(&s.0)),
+                ..Default::default()
+            }
+            .into(),
         ]
     }
 }

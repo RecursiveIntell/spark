@@ -18,10 +18,10 @@ pub struct AppState {
     pub recording: Mutex<Option<crate::stt::Recording>>,
     /// True while the stopped WAV is being transcribed.
     pub dictation_transcribing: std::sync::atomic::AtomicBool,
-    /// Opt-in global shortcut portal state (legacy single dictation hotkey).
-    pub hotkeys: crate::hotkey::HotkeyManager,
     /// Unified global shortcuts manager (quick capture + dictation).
     pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
+    /// Single owner of shortcut dispatch semantics (hold/toggle rules).
+    pub shortcuts: crate::shortcuts::ShortcutManager,
     /// Wake-word detection with VAD.
     pub wake_word: crate::wake_word::WakeWordManager,
 }
@@ -39,14 +39,32 @@ pub fn list_clusters(state: State<'_, AppState>) -> CmdResult<Vec<Cluster>> {
 
 fn sanitize_color(color: Option<String>) -> String {
     match color {
-        Some(c) if c.len() == 7 && c.starts_with('#') && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) => c,
+        Some(c)
+            if c.len() == 7
+                && c.starts_with('#')
+                && c[1..].chars().all(|ch| ch.is_ascii_hexdigit()) =>
+        {
+            c
+        }
         _ => "#798186".into(),
     }
 }
 
 #[tauri::command]
-pub fn create_cluster(state: State<'_, AppState>, name: String, color: Option<String>, description: Option<String>) -> CmdResult<Cluster> {
-    state.db.create_cluster(&name, &sanitize_color(color), &description.unwrap_or_default()).map_err(e)
+pub fn create_cluster(
+    state: State<'_, AppState>,
+    name: String,
+    color: Option<String>,
+    description: Option<String>,
+) -> CmdResult<Cluster> {
+    state
+        .db
+        .create_cluster(
+            &name,
+            &sanitize_color(color),
+            &description.unwrap_or_default(),
+        )
+        .map_err(e)
 }
 #[tauri::command]
 pub fn rename_cluster(state: State<'_, AppState>, id: String, name: String) -> CmdResult<()> {
@@ -59,8 +77,15 @@ pub fn archive_cluster(state: State<'_, AppState>, id: String) -> CmdResult<()> 
 
 // ---- ideas ----
 #[tauri::command]
-pub fn list_ideas(state: State<'_, AppState>, cluster_id: Option<String>, limit: Option<i64>) -> CmdResult<Vec<IdeaListItem>> {
-    state.db.list_ideas(cluster_id.as_deref(), limit.unwrap_or(200)).map_err(e)
+pub fn list_ideas(
+    state: State<'_, AppState>,
+    cluster_id: Option<String>,
+    limit: Option<i64>,
+) -> CmdResult<Vec<IdeaListItem>> {
+    state
+        .db
+        .list_ideas(cluster_id.as_deref(), limit.unwrap_or(200))
+        .map_err(e)
 }
 #[tauri::command]
 pub fn get_idea(state: State<'_, AppState>, id: String) -> CmdResult<Option<Idea>> {
@@ -76,13 +101,16 @@ pub struct NewIdea {
 }
 #[tauri::command]
 pub fn create_idea(state: State<'_, AppState>, input: NewIdea) -> CmdResult<Idea> {
-    state.db.create_idea(
-        input.cluster_id.as_deref(),
-        &input.title.unwrap_or_default(),
-        &input.body.unwrap_or_default(),
-        &input.tags.unwrap_or_default(),
-        &input.source.unwrap_or_else(|| "app".into()),
-    ).map_err(e)
+    state
+        .db
+        .create_idea(
+            input.cluster_id.as_deref(),
+            &input.title.unwrap_or_default(),
+            &input.body.unwrap_or_default(),
+            &input.tags.unwrap_or_default(),
+            &input.source.unwrap_or_else(|| "app".into()),
+        )
+        .map_err(e)
 }
 #[derive(Deserialize)]
 pub struct UpdateIdea {
@@ -97,26 +125,35 @@ pub struct UpdateIdea {
 }
 #[tauri::command]
 pub fn update_idea(state: State<'_, AppState>, input: UpdateIdea) -> CmdResult<String> {
-    state.db.update_idea(crate::db::IdeaUpdate {
-        id: &input.id,
-        title: &input.title,
-        body: &input.body,
-        tags: &input.tags,
-        cluster_id: input.cluster_id.as_deref(),
-        pinned: input.pinned,
-        expected_updated_at: &input.expected_updated_at,
-    }).map_err(|err| match err {
-        crate::db::IdeaWriteError::Missing => "idea not found — it may have been deleted".to_string(),
-        crate::db::IdeaWriteError::Conflict => "idea changed elsewhere".to_string(),
-        crate::db::IdeaWriteError::Sqlite(other) => other.to_string(),
-    })
+    state
+        .db
+        .update_idea(crate::db::IdeaUpdate {
+            id: &input.id,
+            title: &input.title,
+            body: &input.body,
+            tags: &input.tags,
+            cluster_id: input.cluster_id.as_deref(),
+            pinned: input.pinned,
+            expected_updated_at: &input.expected_updated_at,
+        })
+        .map_err(|err| match err {
+            crate::db::IdeaWriteError::Missing => {
+                "idea not found — it may have been deleted".to_string()
+            }
+            crate::db::IdeaWriteError::Conflict => "idea changed elsewhere".to_string(),
+            crate::db::IdeaWriteError::Sqlite(other) => other.to_string(),
+        })
 }
 #[tauri::command]
 pub fn delete_idea(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.db.delete_idea(&id).map_err(e)
 }
 #[tauri::command]
-pub fn search(state: State<'_, AppState>, query: String, limit: Option<i64>) -> CmdResult<Vec<SearchResult>> {
+pub fn search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+) -> CmdResult<Vec<SearchResult>> {
     state.db.search(&query, limit.unwrap_or(30)).map_err(e)
 }
 #[tauri::command]
@@ -135,13 +172,22 @@ pub fn delete_summary(state: State<'_, AppState>, id: String) -> CmdResult<()> {
 }
 #[tauri::command]
 pub fn list_modes() -> Vec<(String, String)> {
-    prompts::MODES.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    prompts::MODES
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
 }
 
 // ---- providers / settings ----
 #[tauri::command]
 pub fn list_providers(state: State<'_, AppState>) -> CmdResult<Vec<ProviderView>> {
-    Ok(state.db.list_providers().map_err(e)?.into_iter().map(ProviderView::from).collect())
+    Ok(state
+        .db
+        .list_providers()
+        .map_err(e)?
+        .into_iter()
+        .map(ProviderView::from)
+        .collect())
 }
 /// Provider URLs receive the API key as a Bearer token. Require https, or
 /// plain http only for loopback (local Ollama). Reject anything else so a
@@ -169,9 +215,15 @@ pub struct ProviderInput {
     pub enabled: Option<bool>,
 }
 #[tauri::command]
-pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdResult<ProviderView> {
+pub fn upsert_provider(
+    state: State<'_, AppState>,
+    input: ProviderInput,
+) -> CmdResult<ProviderView> {
     validate_base_url(&input.base_url)?;
-    let id = input.id.filter(|s| !s.is_empty()).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let id = input
+        .id
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let p = Provider {
         id: id.clone(),
         kind: input.kind,
@@ -182,15 +234,27 @@ pub fn upsert_provider(state: State<'_, AppState>, input: ProviderInput) -> CmdR
         enabled: input.enabled.unwrap_or(true),
     };
     state.db.upsert_provider(&p).map_err(e)?;
-    Ok(state.db.get_provider(&id).map_err(e)?.map(ProviderView::from).ok_or("provider not found after upsert")?)
+    Ok(state
+        .db
+        .get_provider(&id)
+        .map_err(e)?
+        .map(ProviderView::from)
+        .ok_or("provider not found after upsert")?)
 }
 #[tauri::command]
 pub fn delete_provider(state: State<'_, AppState>, id: String) -> CmdResult<()> {
     state.db.delete_provider(&id).map_err(e)
 }
 #[tauri::command]
-pub async fn list_models(state: State<'_, AppState>, provider_id: String) -> CmdResult<Vec<ModelInfo>> {
-    let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+pub async fn list_models(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> CmdResult<Vec<ModelInfo>> {
+    let p = state
+        .db
+        .get_provider(&provider_id)
+        .map_err(e)?
+        .ok_or("provider not found")?;
     llm::list_models(&p).await.map_err(e)
 }
 #[tauri::command]
@@ -199,38 +263,77 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
-    if key == "wake_word_enabled" { return Err("Use wake_word_set_config to change the listener".into()); }
+    if key == "wake_word_enabled" || key == "wake_word_any_voice" {
+        return Err("Use wake_word_set_config to change the listener".into());
+    }
     state.db.set_setting(&key, &value).map_err(e)?;
     if key == "wake_word_model_path" {
-        state.wake_word.set_model_path(if value.is_empty() { None } else { Some(std::path::PathBuf::from(value)) });
+        state.wake_word.set_model_path(if value.is_empty() {
+            None
+        } else {
+            Some(std::path::PathBuf::from(value))
+        });
     }
     Ok(())
 }
 #[tauri::command]
 pub fn get_theme(state: State<'_, AppState>) -> CmdResult<ThemePalette> {
     let s = state.db.get_settings().map_err(e)?;
-    Ok(if s.follow_omarchy_theme { theme::read_omarchy() } else { theme::default_palette() })
+    Ok(if s.follow_omarchy_theme {
+        theme::read_omarchy()
+    } else {
+        theme::default_palette()
+    })
 }
 
 // ---- test connection ----
 fn choose_model(requested: Option<String>, p: &Provider, settings: &Settings) -> Option<String> {
-    requested.filter(|m| !m.trim().is_empty())
-        .or_else(|| (p.id == settings.active_provider_id && !settings.active_model.is_empty()).then(|| settings.active_model.clone()))
+    requested
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            (p.id == settings.active_provider_id && !settings.active_model.is_empty())
+                .then(|| settings.active_model.clone())
+        })
         .or_else(|| (!p.default_model.is_empty()).then(|| p.default_model.clone()))
 }
 
 #[tauri::command]
-pub async fn test_provider(state: State<'_, AppState>, provider_id: String, model: Option<String>) -> CmdResult<String> {
-    let p = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
+pub async fn test_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model: Option<String>,
+) -> CmdResult<String> {
+    let p = state
+        .db
+        .get_provider(&provider_id)
+        .map_err(e)?
+        .ok_or("provider not found")?;
     let settings = state.db.get_settings().map_err(e)?;
     let model = match choose_model(model, &p, &settings) {
         Some(model) => model,
-        None => llm::list_models(&p).await.map_err(e)?.into_iter().next().ok_or("no model to test")?.id,
+        None => {
+            llm::list_models(&p)
+                .await
+                .map_err(e)?
+                .into_iter()
+                .next()
+                .ok_or("no model to test")?
+                .id
+        }
     };
-    let req = ChatRequest { system: "You are terse.".into(), user: "Reply with exactly: OK".into(), model, temperature: 0.0 };
+    let req = ChatRequest {
+        system: "You are terse.".into(),
+        user: "Reply with exactly: OK".into(),
+        model,
+        temperature: 0.0,
+    };
     let start = std::time::Instant::now();
     let out = llm::chat(&p, &req, |_| {}, || false).await.map_err(e)?;
-    Ok(format!("ok in {}ms — {:?}", start.elapsed().as_millis(), out.content.trim()))
+    Ok(format!(
+        "ok in {}ms — {:?}",
+        start.elapsed().as_millis(),
+        out.content.trim()
+    ))
 }
 
 // ---- summarize (streaming) ----
@@ -248,19 +351,39 @@ pub struct SummarizeInput {
 }
 
 #[tauri::command]
-pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: SummarizeInput) -> CmdResult<String> {
+pub async fn summarize(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: SummarizeInput,
+) -> CmdResult<String> {
     if !prompts::is_valid_mode(&input.mode) {
         return Err(format!("unknown mode: {}", input.mode));
     }
     let settings = state.db.get_settings().map_err(e)?;
-    let provider_id = input.provider_id.unwrap_or_else(|| settings.active_provider_id.clone());
-    let provider = state.db.get_provider(&provider_id).map_err(e)?.ok_or("provider not found")?;
-    if !provider.enabled { return Err("provider is disabled".into()); }
+    let provider_id = input
+        .provider_id
+        .unwrap_or_else(|| settings.active_provider_id.clone());
+    let provider = state
+        .db
+        .get_provider(&provider_id)
+        .map_err(e)?
+        .ok_or("provider not found")?;
+    if !provider.enabled {
+        return Err("provider is disabled".into());
+    }
 
     // Resolve the text to summarize.
-    let idea = state.db.get_idea(&input.idea_id).map_err(e)?.ok_or("idea not found")?;
+    let idea = state
+        .db
+        .get_idea(&input.idea_id)
+        .map_err(e)?
+        .ok_or("idea not found")?;
     let text = input.text.unwrap_or_else(|| {
-        if idea.title.is_empty() { idea.body.clone() } else { format!("{}\n\n{}", idea.title, idea.body) }
+        if idea.title.is_empty() {
+            idea.body.clone()
+        } else {
+            format!("{}\n\n{}", idea.title, idea.body)
+        }
     });
     if text.trim().is_empty() {
         return Err("nothing to summarize — the buffer is empty".into());
@@ -270,13 +393,16 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
     let mut model = choose_model(input.model, &provider, &settings);
 
     // Register the cancel flag BEFORE any await so an early Stop still works.
-    let run_id = input.run_id
+    let run_id = input
+        .run_id
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
         let mut runs = state.cancels.lock().map_err(e)?;
-        if runs.contains_key(&run_id) { return Err("summary run already active".into()); }
+        if runs.contains_key(&run_id) {
+            return Err("summary run already active".into());
+        }
         runs.insert(run_id.clone(), cancel_flag.clone());
     }
 
@@ -286,7 +412,13 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
         let listed = loop {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
                 state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
-                let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: "cancelled".into() });
+                let _ = app.emit(
+                    "spark://error",
+                    StreamError {
+                        run_id: run_id.clone(),
+                        message: "cancelled".into(),
+                    },
+                );
                 return Ok(run_id);
             }
             tokio::select! {
@@ -312,14 +444,31 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
 
     let system = prompts::system_prompt(&input.mode);
     let phash = prompts::prompt_hash(&input.mode);
-    let req = ChatRequest { system, user: text, model: model.clone(), temperature: 0.3 };
+    let req = ChatRequest {
+        system,
+        user: text,
+        model: model.clone(),
+        temperature: 0.3,
+    };
 
     let app2 = app.clone();
     let rid = run_id.clone();
     let start = std::time::Instant::now();
-    let result = llm::chat(&provider, &req, move |delta| {
-        let _ = app2.emit("spark://token", StreamToken { run_id: rid.clone(), delta: delta.to_string() });
-    }, || cancel_flag.load(std::sync::atomic::Ordering::Relaxed)).await;
+    let result = llm::chat(
+        &provider,
+        &req,
+        move |delta| {
+            let _ = app2.emit(
+                "spark://token",
+                StreamToken {
+                    run_id: rid.clone(),
+                    delta: delta.to_string(),
+                },
+            );
+        },
+        || cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .await;
 
     if let Ok(mut cancels) = state.cancels.lock() {
         cancels.remove(&run_id);
@@ -342,20 +491,44 @@ pub async fn summarize(app: AppHandle, state: State<'_, AppState>, input: Summar
                 created_at: time::OffsetDateTime::now_utc()
                     .format(&time::format_description::well_known::Rfc3339)
                     .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string()),
-                status: if out.truncated { "truncated".into() } else { "ok".into() },
+                status: if out.truncated {
+                    "truncated".into()
+                } else {
+                    "ok".into()
+                },
             };
-            if summary.content.trim().is_empty() { return Err("Model returned no summary text; nothing was saved".into()); }
+            if summary.content.trim().is_empty() {
+                return Err("Model returned no summary text; nothing was saved".into());
+            }
             state.db.insert_summary(&summary).map_err(e)?;
-            let _ = app.emit("spark://done", StreamDone { run_id: run_id.clone(), summary });
+            let _ = app.emit(
+                "spark://done",
+                StreamDone {
+                    run_id: run_id.clone(),
+                    summary,
+                },
+            );
             Ok(run_id)
         }
         Err(llm::LlmError::Cancelled) => {
-            let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: "cancelled".into() });
+            let _ = app.emit(
+                "spark://error",
+                StreamError {
+                    run_id: run_id.clone(),
+                    message: "cancelled".into(),
+                },
+            );
             Ok(run_id)
         }
         Err(err) => {
             let msg = err.to_string();
-            let _ = app.emit("spark://error", StreamError { run_id: run_id.clone(), message: msg.clone() });
+            let _ = app.emit(
+                "spark://error",
+                StreamError {
+                    run_id: run_id.clone(),
+                    message: msg.clone(),
+                },
+            );
             Err(msg)
         }
     }
@@ -368,7 +541,10 @@ mod tests {
     #[test]
     fn cluster_color_rejects_css_injection() {
         assert_eq!(sanitize_color(Some("#de6145".into())), "#de6145");
-        assert_eq!(sanitize_color(Some("red;background:url(https://evil)".into())), "#798186");
+        assert_eq!(
+            sanitize_color(Some("red;background:url(https://evil)".into())),
+            "#798186"
+        );
         assert_eq!(sanitize_color(None), "#798186");
     }
 
@@ -415,31 +591,61 @@ pub fn save_markdown_file(state: State<'_, AppState>, id: String) -> CmdResult<S
         .join("Markdown")
         .join("spark");
     std::fs::create_dir_all(&dir).map_err(e)?;
-    let slug_src = if idea.title.is_empty() { "idea" } else { &idea.title };
+    let slug_src = if idea.title.is_empty() {
+        "idea"
+    } else {
+        &idea.title
+    };
     let slug: String = slug_src
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .split('-')
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let slug = if slug.is_empty() { "idea".to_string() } else { slug.chars().take(48).collect() };
+    let slug = if slug.is_empty() {
+        "idea".to_string()
+    } else {
+        slug.chars().take(48).collect()
+    };
     let dt = time::OffsetDateTime::now_utc();
     let date = format!(
         "{:04}{:02}{:02}-{:02}{:02}{:02}.{:03}",
-        dt.year(), dt.month() as u8, dt.day(),
-        dt.hour(), dt.minute(), dt.second(), dt.nanosecond() / 1_000_000,
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second(),
+        dt.nanosecond() / 1_000_000,
     );
     let short_id: String = idea.id.chars().take(8).collect();
-    write_unique_export(&dir, &slug, &date.to_string(), &short_id, &md).map(|p| p.display().to_string())
+    write_unique_export(&dir, &slug, &date.to_string(), &short_id, &md)
+        .map(|p| p.display().to_string())
 }
 
-fn write_unique_export(dir: &std::path::Path, slug: &str, date: &str, short_id: &str, md: &str) -> Result<std::path::PathBuf, String> {
+fn write_unique_export(
+    dir: &std::path::Path,
+    slug: &str,
+    date: &str,
+    short_id: &str,
+    md: &str,
+) -> Result<std::path::PathBuf, String> {
     let mut path = dir.join(format!("{slug}-{date}-{short_id}.md"));
     let mut n = 1u32;
     loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
             Ok(mut file) => {
                 use std::io::Write;
                 if let Err(err) = file.write_all(md.as_bytes()) {
@@ -451,7 +657,9 @@ fn write_unique_export(dir: &std::path::Path, slug: &str, date: &str, short_id: 
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 path = dir.join(format!("{slug}-{date}-{short_id}-{n}.md"));
                 n += 1;
-                if n > 999 { return Err("too many export collisions".into()); }
+                if n > 999 {
+                    return Err("too many export collisions".into());
+                }
             }
             Err(err) => return Err(err.to_string()),
         }
@@ -462,7 +670,11 @@ fn export_idea_markdown_inner(state: &State<'_, AppState>, id: &str) -> CmdResul
     let idea = state.db.get_idea(id).map_err(e)?.ok_or("idea not found")?;
     let summaries = state.db.list_summaries(id).map_err(e)?;
     let mut md = String::new();
-    let title = if idea.title.is_empty() { "Untitled idea" } else { &idea.title };
+    let title = if idea.title.is_empty() {
+        "Untitled idea"
+    } else {
+        &idea.title
+    };
     md.push_str(&format!("# {title}\n\n"));
     if !idea.tags.is_empty() {
         md.push_str(&format!("`{}`\n\n", idea.tags.join("` `")));
@@ -470,7 +682,10 @@ fn export_idea_markdown_inner(state: &State<'_, AppState>, id: &str) -> CmdResul
     md.push_str(&idea.body);
     md.push_str("\n\n---\n\n");
     for s in summaries.iter().take(1) {
-        md.push_str(&format!("## Distillation — {} ({}, {})\n\n", s.mode, s.model, s.created_at));
+        md.push_str(&format!(
+            "## Distillation — {} ({}, {})\n\n",
+            s.mode, s.model, s.created_at
+        ));
         md.push_str(&s.content);
         md.push('\n');
     }
@@ -487,12 +702,18 @@ pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult
 /// Used by the wake-word listener to avoid starting a second pw-record on the same device.
 pub fn dictation_is_active(state: &AppState) -> bool {
     state.recording.lock().map(|g| g.is_some()).unwrap_or(false)
-        || state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire)
+        || state
+            .dictation_transcribing
+            .load(std::sync::atomic::Ordering::Acquire)
 }
 
 #[tauri::command(async)]
 pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
-    let recording = state.recording.lock().map(|guard| guard.is_some()).unwrap_or(false);
+    let recording = state
+        .recording
+        .lock()
+        .map(|guard| guard.is_some())
+        .unwrap_or(false);
     Ok(serde_json::json!({
         "recording": recording,
         "transcribing": state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire),
@@ -517,7 +738,10 @@ where
     F: FnOnce() -> Result<crate::stt::Recording, String>,
 {
     let guard = state.recording.lock().map_err(e)?;
-    if state.dictation_transcribing.load(std::sync::atomic::Ordering::Acquire) {
+    if state
+        .dictation_transcribing
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
         return Err("dictation transcription is still finishing".into());
     }
     if guard.is_some() {
@@ -559,7 +783,9 @@ struct TranscribingGuard<'a>(&'a AppState);
 impl Drop for TranscribingGuard<'_> {
     fn drop(&mut self) {
         self.0.wake_word.set_yield_mic(false);
-        self.0.dictation_transcribing.store(false, std::sync::atomic::Ordering::Release);
+        self.0
+            .dictation_transcribing
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -572,7 +798,9 @@ pub async fn stop_dictation_inner(state: &AppState) -> CmdResult<serde_json::Val
     let rec = {
         let mut guard = state.recording.lock().map_err(e)?;
         let rec = guard.take().ok_or("not recording")?;
-        state.dictation_transcribing.store(true, std::sync::atomic::Ordering::Release);
+        state
+            .dictation_transcribing
+            .store(true, std::sync::atomic::Ordering::Release);
         rec
     };
     let _transcribing = TranscribingGuard(state);
@@ -590,16 +818,6 @@ pub fn cancel_dictation(state: State<'_, AppState>) -> CmdResult<()> {
         state.wake_word.set_yield_mic(false);
     }
     Ok(())
-}
-
-#[tauri::command]
-pub async fn configure_dictation_hotkey(state: State<'_, AppState>, app: AppHandle) -> CmdResult<String> {
-    crate::hotkey::configure(app, state.hotkeys.clone()).await
-}
-
-#[tauri::command]
-pub fn dictation_hotkey_status(state: State<'_, AppState>) -> Option<String> {
-    state.hotkeys.status()
 }
 
 // ---- window / capture ----
@@ -622,7 +840,10 @@ pub fn hide_capture(app: AppHandle) -> CmdResult<()> {
 /// Called by the main window once it has saved, after a quit request.
 #[tauri::command]
 pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    if dictation_is_active(&state) || state.wake_word.is_capturing() || state.wake_word.is_enrolling() {
+    if dictation_is_active(&state)
+        || state.wake_word.is_capturing()
+        || state.wake_word.is_enrolling()
+    {
         return Err("Finish the voice recording before quitting".into());
     }
     state.wake_word.stop().await?;
@@ -632,9 +853,13 @@ pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> CmdResult<(
 
 #[tauri::command]
 pub fn capture_saved(app: AppHandle, idea_id: String, summarize: bool) -> CmdResult<()> {
-    app.emit("spark://captured", serde_json::json!({
-        "idea_id": idea_id, "summarize": summarize, "show": false, "quick": true
-    })).map_err(e)
+    app.emit(
+        "spark://captured",
+        serde_json::json!({
+            "idea_id": idea_id, "summarize": summarize, "show": false, "quick": true
+        }),
+    )
+    .map_err(e)
 }
 #[tauri::command]
 pub fn focus_main(app: AppHandle) -> CmdResult<()> {
@@ -652,8 +877,67 @@ pub async fn configure_global_shortcut(app: AppHandle, action: String) -> CmdRes
 }
 
 #[tauri::command(async)]
-pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<crate::global_shortcuts::ShortcutBinding> {
+pub fn global_shortcuts_status(
+    state: State<'_, AppState>,
+) -> Vec<crate::global_shortcuts::ShortcutBinding> {
     crate::global_shortcuts::global_shortcuts_status(state)
+}
+
+// ---- native (Hyprland) shortcut ownership ----
+/// Whether this session can assign persistent Hyprland bindings.
+#[tauri::command]
+pub fn native_shortcuts_available() -> bool {
+    crate::hypr_keys::available()
+}
+
+/// Live Hyprland bindings for Spark's own actions.
+#[tauri::command]
+pub fn native_shortcuts_status() -> CmdResult<Vec<crate::hypr_keys::ShortcutBinding>> {
+    if !crate::hypr_keys::available() {
+        return Err("Native Hyprland shortcuts are not available in this session".into());
+    }
+    crate::hypr_keys::status().map(|bindings| {
+        bindings
+            .into_iter()
+            .map(|(action, trigger)| crate::hypr_keys::ShortcutBinding { action, trigger })
+            .collect()
+    })
+}
+
+/// Assign a persistent Hyprland chord to a Spark action.
+#[tauri::command]
+pub fn native_shortcut_assign(action: String, chord: String) -> CmdResult<String> {
+    if !crate::hypr_keys::available() {
+        return Err("Native Hyprland shortcuts are not available in this session".into());
+    }
+    crate::hypr_keys::assign(&action, &chord)
+}
+
+/// Remove Spark's own Hyprland binding for an action.
+#[tauri::command]
+pub fn native_shortcut_remove(action: String) -> CmdResult<String> {
+    if !crate::hypr_keys::available() {
+        return Err("Native Hyprland shortcuts are not available in this session".into());
+    }
+    crate::hypr_keys::remove(&action)
+}
+
+/// Translate a DOM `KeyboardEvent.code` into a chord Spark can assign.
+#[tauri::command]
+pub fn shortcut_chord_from_key(code: String) -> CmdResult<String> {
+    crate::hypr_keys::dom_code_to_chord(&code)
+}
+
+/// A readable name for a keycode, for the Settings UI.
+#[tauri::command]
+pub fn shortcut_keycode_name(keycode: u32) -> String {
+    crate::hypr_keys::keycode_name(keycode)
+}
+
+/// Read-only view of the shortcut dispatch state.
+#[tauri::command]
+pub fn shortcut_state(state: State<'_, AppState>) -> crate::shortcuts::ShortcutStateSnapshot {
+    state.shortcuts.state()
 }
 
 // ---- capture-kind triage (advisory two-tier local decision cascade) ----
@@ -662,13 +946,14 @@ pub fn global_shortcuts_status(state: State<'_, AppState>) -> Vec<crate::global_
 /// attaches or confirms a receipt. The UI must show it as advisory with a
 /// Dismiss action. No state is read from the UI beyond the note text itself.
 #[tauri::command]
-pub async fn triage_capture(state: State<'_, AppState>, text: String) -> CmdResult<crate::decisions::CascadeResult> {
+pub async fn triage_capture(
+    state: State<'_, AppState>,
+    text: String,
+) -> CmdResult<crate::decisions::CascadeResult> {
     if !state.db.get_settings().map_err(e)?.triage_enabled {
         return Err("Kind suggestions are off in Settings".into());
     }
-    crate::decisions::triage_capture(&text)
-        .await
-        .map_err(e)
+    crate::decisions::triage_capture(&text).await.map_err(e)
 }
 
 // ---- wake-word detection ----
@@ -695,10 +980,32 @@ pub async fn wake_word_set_config(
 ) -> CmdResult<String> {
     let previous = state.wake_word.config();
     let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
+    // Speaker policy is opt-in. Never change it underneath a live capture.
+    if config.any_voice != previous.any_voice {
+        if previous.enabled || config.enabled || was_running || state.wake_word.is_enrolling() {
+            return Err("Disable Hey Spark before changing the voice filter".into());
+        }
+        state
+            .db
+            .set_setting(
+                "wake_word_any_voice",
+                if config.any_voice { "1" } else { "0" },
+            )
+            .map_err(e)?;
+        state
+            .wake_word
+            .set_config(crate::wake_word::WakeWordConfig {
+                any_voice: config.any_voice,
+                ..previous
+            });
+        return Ok("Voice filter updated".into());
+    }
     if config.enabled && (dictation_is_active(&state) || state.wake_word.is_enrolling()) {
         return Err("Finish dictation or enrollment first".into());
     }
-    if !config.enabled && was_running { state.wake_word.stop().await?; }
+    if !config.enabled && was_running {
+        state.wake_word.stop().await?;
+    }
     state.wake_word.set_config(config.clone());
     if config.enabled && !was_running {
         if let Err(err) = WakeWordManager::start(app, state.wake_word.clone()).await {
@@ -706,8 +1013,13 @@ pub async fn wake_word_set_config(
             return Err(err);
         }
     }
-    if let Err(err) = state.db.set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" }) {
-        if config.enabled && !was_running { let _ = state.wake_word.stop().await; }
+    if let Err(err) = state
+        .db
+        .set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" })
+    {
+        if config.enabled && !was_running {
+            let _ = state.wake_word.stop().await;
+        }
         state.wake_word.set_config(previous);
         return Err(format!("Listener preference was not saved: {err}"));
     }
@@ -722,11 +1034,17 @@ pub fn wake_word_enroll(
 ) -> CmdResult<String> {
     let root = crate::wake_word::WakeWordManager::spark_data_dir();
     std::fs::create_dir_all(&root).map_err(|err| format!("cannot create spark data dir: {err}"))?;
-    let path = crate::wake_word::WakeWordManager::template_file_in(&root, std::path::Path::new(&model_path))?;
+    let path = crate::wake_word::WakeWordManager::template_file_in(
+        &root,
+        std::path::Path::new(&model_path),
+    )?;
     crate::wake_word::WakeWordManager::enroll_from_files(
         &path,
         &wake_word,
-        sample_paths.into_iter().map(std::path::PathBuf::from).collect(),
+        sample_paths
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .collect(),
     )
 }
 
@@ -744,7 +1062,10 @@ pub async fn wake_word_enroll_record(
     }
     let (path, msg) = state.wake_word.enroll_record(count, &wake_word).await?;
     state.wake_word.set_model_path(Some(path.clone()));
-    state.db.set_setting("wake_word_model_path", &path.to_string_lossy()).map_err(e)?;
+    state
+        .db
+        .set_setting("wake_word_model_path", &path.to_string_lossy())
+        .map_err(e)?;
     Ok(msg)
 }
 
@@ -755,8 +1076,22 @@ mod export_tests {
     #[test]
     fn export_collision_never_truncates_existing_file() {
         let dir = tempfile::tempdir().unwrap();
-        let first = write_unique_export(dir.path(), "idea", "20261119-120000.000", "12345678", "first").unwrap();
-        let second = write_unique_export(dir.path(), "idea", "20261119-120000.000", "12345678", "second").unwrap();
+        let first = write_unique_export(
+            dir.path(),
+            "idea",
+            "20261119-120000.000",
+            "12345678",
+            "first",
+        )
+        .unwrap();
+        let second = write_unique_export(
+            dir.path(),
+            "idea",
+            "20261119-120000.000",
+            "12345678",
+            "second",
+        )
+        .unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "second");
@@ -777,8 +1112,8 @@ mod dictation_yield_tests {
             cancels: Mutex::new(HashMap::new()),
             recording: Mutex::new(None),
             dictation_transcribing: AtomicBool::new(false),
-            hotkeys: Default::default(),
             global_shortcuts: Default::default(),
+            shortcuts: Default::default(),
             wake_word: Default::default(),
         }
     }

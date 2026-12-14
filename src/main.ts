@@ -1,8 +1,9 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakePrompt, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { createHideOnClose } from "./main-close";
-import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
+import { captureEscapeAction, shouldAdoptCaptureIdea, canReceiveVoiceDraft } from "./capture-policy";
+import { chordFromKeyEvent, formatChord, noModifiers } from "./shortcut-chord";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { isIdeaConflict, saveConflictAction, type IdeaWrite } from "./save-conflict";
 
@@ -1158,6 +1159,87 @@ async function runSearch(q: string) {
 // ---------------------------------------------------------------------------
 // settings
 // ---------------------------------------------------------------------------
+
+/**
+ * Ask the operator to press the chord they want for a shortcut.
+ *
+ * Returns the canonical chord string, or null if the operator cancelled.
+ * The backend validates the chord and owns the collision check, so this only
+ * captures the key press and shows what was captured.
+ */
+async function pickShortcutChord(body: HTMLElement, action: string): Promise<string | null> {
+  const label = action === "quick-capture"
+    ? "Quick Capture"
+    : action === "dictation-hold"
+      ? "Dictation (hold)"
+      : "Dictation (toggle)";
+
+  const overlay = document.createElement("div");
+  overlay.className = "overlay";
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-modal", "true");
+  overlay.setAttribute("aria-label", `Choose a shortcut for ${label}`);
+  const dialog = document.createElement("div");
+  dialog.className = "dialog";
+  dialog.innerHTML = `
+    <div class="dialog-header"><span>Shortcut for ${escapeHtml(label)}</span></div>
+    <div class="dialog-body">
+      <p style="margin-bottom:10px">Press the key or chord you want to use, then choose <b>Use this chord</b>.</p>
+      <p id="sc-pick-readout" style="font-family:var(--mono);font-size:13px;color:var(--fg-bright);min-height:22px">waiting for a key…</p>
+      <p class="hint" style="margin-top:8px">Numpad keys are captured by physical position, so they work the same with NumLock on or off. A bare letter is rejected — use a modifier with it.</p>
+    </div>
+    <div class="dialog-footer">
+      <button id="sc-pick-cancel">Cancel</button>
+      <button class="primary" id="sc-pick-apply" disabled>Use this chord</button>
+    </div>`;
+  overlay.appendChild(dialog);
+  body.appendChild(overlay);
+
+  const readout = dialog.querySelector("#sc-pick-readout") as HTMLElement;
+  const applyBtn = dialog.querySelector("#sc-pick-apply") as HTMLButtonElement;
+  const cancelBtn = dialog.querySelector("#sc-pick-cancel") as HTMLButtonElement;
+
+  let captured: string | null = null;
+  const onKey = (ev: KeyboardEvent) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.key === "Escape") return; // Escape cancels below, via the button or this key.
+    const chord = chordFromKeyEvent(ev.code, {
+      ctrl: ev.ctrlKey,
+      alt: ev.altKey,
+      shift: ev.shiftKey,
+      super: ev.metaKey,
+    });
+    if (!chord) {
+      readout.textContent = "that key cannot be used alone — try one with a modifier";
+      captured = null;
+      applyBtn.disabled = true;
+      return;
+    }
+    captured = chord;
+    readout.textContent = formatChord(chord);
+    applyBtn.disabled = false;
+  };
+  document.addEventListener("keydown", onKey, true);
+
+  return await new Promise<string | null>((resolve) => {
+    const finish = (value: string | null) => {
+      document.removeEventListener("keydown", onKey, true);
+      overlay.remove();
+      resolve(value);
+    };
+    cancelBtn.addEventListener("click", () => finish(null));
+    overlay.addEventListener("click", (ev) => { if (ev.target === overlay) finish(null); });
+    applyBtn.addEventListener("click", () => finish(captured));
+    // Escape is handled here rather than by the global key handler.
+    const onEscape = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); }
+    };
+    document.addEventListener("keydown", onEscape, true);
+    applyBtn.focus();
+  });
+}
+
 async function openSettings() {
   showOverlay("settings-overlay");
   S.settings = await api.getSettings(); // always re-read persisted settings
@@ -1232,7 +1314,13 @@ async function renderSettings() {
       </div>
       <div class="settings-row">
         <input type="checkbox" id="ww-enabled" ${S.settings?.wake_word_enabled ? "checked" : ""} />
-        <label for="ww-enabled">Enable enrolled-voice trigger</label>
+        <label for="ww-enabled">Enable “Hey Spark”</label>
+      </div>
+      <div class="settings-row">
+        <input type="checkbox" id="ww-any" disabled />
+        <label for="ww-any">Allow any voice saying “Hey Spark”</label>
+      </div>
+      <div class="hint">Turn off Hey Spark to change the voice filter. Any voice includes people nearby and media playback.
       </div>
       <div class="settings-row">
         <label>Enrolled template</label>
@@ -1245,7 +1333,7 @@ async function renderSettings() {
         <button class="ghost" id="ww-start">Start listener</button>
         <button class="ghost" id="ww-stop">Pause until restart</button>
       </div>
-      <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” followed by your note without a long pause. When enabled, Spark starts listening at launch and keeps listening when you close the window. Choose Quit in the tray to exit. A sound match triggers local transcription. Only a transcript starting with the phrase and followed by a note is saved to the Inbox. Recognition can miss or mishear speech. Uncheck to stop listening across restarts. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
+      <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” and wait for Quick Capture to show Listening, then dictate a draft. Say “Hey Spark” and your note in one breath to save directly to Inbox. Speech is transcribed locally and may be misheard. When enabled, listening resumes on launch and continues in the tray. Choose Quit to exit. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
     </div>
     <div class="settings-section">
       <h3>Global shortcuts</h3>
@@ -1253,25 +1341,22 @@ async function renderSettings() {
         <label>Quick Capture</label>
         <span id="sc-trigger" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
         <button class="ghost" id="configure-sc">Change…</button>
+        <button class="ghost" id="remove-sc" hidden>Remove</button>
       </div>
       <div class="settings-row">
         <label>Dictation (hold)</label>
         <span id="dh-trigger" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
         <button class="ghost" id="configure-dh">Change…</button>
+        <button class="ghost" id="remove-dh" hidden>Remove</button>
       </div>
       <div class="settings-row">
         <label>Dictation (toggle)</label>
         <span id="dt-trigger" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
         <button class="ghost" id="configure-dt">Change…</button>
+        <button class="ghost" id="remove-dt" hidden>Remove</button>
       </div>
-      <div class="settings-row">
-        <label for="dictation-hotkey-mode">Dictation behavior</label>
-        <select id="dictation-hotkey-mode">
-          <option value="hold" ${S.settings?.dictation_hotkey_mode !== "toggle" ? "selected" : ""}>Hold to talk (press to record, release to transcribe)</option>
-          <option value="toggle" ${S.settings?.dictation_hotkey_mode === "toggle" ? "selected" : ""}>Toggle to talk (press to start, press again to stop)</option>
-        </select>
-      </div>
-      <div style="font-size:11px;color:var(--muted)">Hyprland shortcuts are managed in your desktop configuration. Portal shortcuts apply to this session. Avoid binding the same key twice.</div>
+      <div id="shortcut-owner-note" class="hint"></div>
+      <div class="hint">Dictation behaviour is fixed by the row you bind: <b>hold</b> records while the key is held, <b>toggle</b> starts on the first press and stops on the next. Numpad keys are bound by physical position, so they work the same with NumLock on or off.</div>
     </div>
     <div class="settings-section kbd-help">
       <h3>Keyboard</h3>
@@ -1282,9 +1367,6 @@ async function renderSettings() {
         <tr><td><kbd>Ctrl+S</kbd></td><td>Force save</td></tr>
         <tr><td><kbd>Ctrl+Shift+C</kbd></td><td>Copy summary</td></tr>
         <tr><td><kbd>Ctrl+1…6</kbd></td><td>Switch mode</td></tr>
-        <tr><td><kbd>Super+Alt+I</kbd></td><td>Quick capture (suggested)</td></tr>
-        <tr><td><kbd>Super+Shift+D</kbd></td><td>Dictation hold (portal)</td></tr>
-        <tr><td><kbd>Super+Alt+D</kbd></td><td>Dictation toggle (portal)</td></tr>
       </table>
     </div>`;
 
@@ -1377,30 +1459,58 @@ async function renderSettings() {
   });
 
   // Global shortcuts status
+  //
+  // The native (Hyprland) owner is authoritative when it is available: it owns
+  // the persistent binding and reports the live chord from the compositor.
+  // The portal owner is a fallback for desktops whose portal can capture keys.
+  let nativeOwner = false;
+  try {
+    nativeOwner = await api.nativeShortcutsAvailable();
+  } catch { nativeOwner = false; }
+
+  const ownerNote = body.querySelector("#shortcut-owner-note") as HTMLElement;
+  const setTrigger = (id: string, chord: string | undefined) => {
+    const el = body.querySelector(`#${id}`) as HTMLElement;
+    el.textContent = chord ? formatChord(chord) : "not bound";
+    return el;
+  };
+  const setRemoveVisible = (id: string, bound: boolean) => {
+    const el = body.querySelector(`#${id}`) as HTMLButtonElement;
+    el.hidden = !bound;
+  };
+
   async function updateShortcutTriggers() {
+    if (nativeOwner) {
+      try {
+        const bindings = await api.nativeShortcutsStatus();
+        const map = Object.fromEntries(bindings.map(b => [b.action, b.trigger]));
+        setTrigger("sc-trigger", map["quick-capture"]);
+        setTrigger("dh-trigger", map["dictation-hold"]);
+        setTrigger("dt-trigger", map["dictation-toggle"]);
+        setRemoveVisible("remove-sc", !!map["quick-capture"]);
+        setRemoveVisible("remove-dh", !!map["dictation-hold"]);
+        setRemoveVisible("remove-dt", !!map["dictation-toggle"]);
+        return;
+      } catch { /* fall through to the portal view */ }
+    }
     try {
       const bindings = await api.globalShortcutsStatus();
       const map = Object.fromEntries(bindings.map(b => [b.action, b.trigger]));
-      const scEl = body.querySelector("#sc-trigger") as HTMLElement;
-      const dhEl = body.querySelector("#dh-trigger") as HTMLElement;
-      const dtEl = body.querySelector("#dt-trigger") as HTMLElement;
-      scEl.textContent = [map["desktop-capture"], map["quick-capture"]].filter(Boolean).join(" · ") || "Not configured";
+      setTrigger("sc-trigger", map["quick-capture"] || map["desktop-capture"]);
+      setTrigger("dh-trigger", map["dictation-hold"]);
+      setTrigger("dt-trigger", map["dictation-toggle"]);
       (body.querySelector("#configure-sc") as HTMLButtonElement).hidden = !!map["desktop-capture"];
-      dhEl.textContent = map["dictation-hold"] || "not bound";
-      dtEl.textContent = map["dictation-toggle"] || "not bound";
+      setRemoveVisible("remove-sc", false);
+      setRemoveVisible("remove-dh", false);
+      setRemoveVisible("remove-dt", false);
     } catch { /* ignore */ }
   }
-  await updateShortcutTriggers();
 
-  const hotkeyMode = body.querySelector("#dictation-hotkey-mode") as HTMLSelectElement;
-  hotkeyMode.addEventListener("change", async () => {
-    const value = hotkeyMode.value === "toggle" ? "toggle" : "hold";
-    try {
-      await api.setSetting("dictation_hotkey_mode", value);
-      if (S.settings) S.settings.dictation_hotkey_mode = value;
-      toast(`dictation shortcut: ${value === "hold" ? "hold to talk" : "toggle to talk"}`);
-    } catch (err) { toast(`could not save shortcut mode: ${err}`, true); }
-  });
+  ownerNote.textContent = nativeOwner
+    ? "These shortcuts are saved in your Hyprland configuration and stay after Spark restarts. Spark writes only its own marked lines and never edits your other bindings."
+    : "Your desktop portal cannot capture keys here, so shortcut assignment is unavailable. Edit your desktop's keybinding settings instead.";
+
+  await updateShortcutTriggers();
 
   // Configure buttons
   const wireConfigure = (buttonId: string, action: string) => {
@@ -1408,9 +1518,17 @@ async function renderSettings() {
     btn.addEventListener("click", async () => {
       btn.disabled = true;
       try {
-        const msg = await api.configureGlobalShortcut(action);
-        await updateShortcutTriggers();
-        toast(msg);
+        if (nativeOwner) {
+          const chord = await pickShortcutChord(body, action);
+          if (!chord) return;
+          const msg = await api.nativeShortcutAssign(action, chord);
+          await updateShortcutTriggers();
+          toast(msg);
+        } else {
+          const msg = await api.configureGlobalShortcut(action);
+          await updateShortcutTriggers();
+          toast(msg);
+        }
       } catch (err) {
         toast(`shortcut setup failed: ${err}`, true);
       } finally { btn.disabled = false; }
@@ -1420,12 +1538,39 @@ async function renderSettings() {
   wireConfigure("configure-dh", "dictation-hold");
   wireConfigure("configure-dt", "dictation-toggle");
 
+  // Remove buttons (native owner only)
+  const wireRemove = (buttonId: string, action: string) => {
+    const btn = body.querySelector(`#${buttonId}`) as HTMLButtonElement;
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      try {
+        const msg = await api.nativeShortcutRemove(action);
+        await updateShortcutTriggers();
+        toast(msg);
+      } catch (err) {
+        toast(`could not remove shortcut: ${err}`, true);
+      } finally { btn.disabled = false; }
+    });
+  };
+  wireRemove("remove-sc", "quick-capture");
+  wireRemove("remove-dh", "dictation-hold");
+  wireRemove("remove-dt", "dictation-toggle");
+
   // Wake word UI wiring
   const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
+  const wwAny = body.querySelector("#ww-any") as HTMLInputElement;
+  wwAny.addEventListener("change", async () => {
+    wwAny.disabled = wwEnabled.disabled = true;
+    try {
+      const current = await api.wakeWordStatus();
+      await api.wakeWordSetConfig({ ...current, any_voice: wwAny.checked });
+    } catch (err) { toast(`Could not change voice filter: ${err}`, true); }
+    finally { wwEnabled.disabled = false; await updateWakeWordStatus(); }
+  });
   wwEnabled.addEventListener("change", async () => {
     try {
       // Persist via the plain settings key AND sync the live manager.
-      wwEnabled.disabled = true;
+      wwEnabled.disabled = wwAny.disabled = true;
       const current = await api.wakeWordStatus();
       await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
       // Re-read from DB so the checkbox reflects persisted truth, not hope.
@@ -1485,9 +1630,11 @@ async function renderSettings() {
       const modelEl = body.querySelector("#ww-model") as HTMLElement;
       const enabledEl = body.querySelector("#ww-enabled") as HTMLInputElement;
       const idle = status.state === "Idle";
+      wwAny.checked = status.any_voice;
+      wwAny.disabled = status.enabled || !idle;
       $("#status-wake").textContent = idle ? "" : `Voice: ${status.state}`;
       statusEl.textContent = idle ? (status.enabled ? "Paused until restart" : "Off") : status.state;
-      (body.querySelector("#ww-start") as HTMLButtonElement).disabled = !idle || !status.has_model || !status.enabled;
+      (body.querySelector("#ww-start") as HTMLButtonElement).disabled = !idle || (!status.any_voice && !status.has_model) || !status.enabled;
       (body.querySelector("#ww-stop") as HTMLButtonElement).disabled = idle;
       (body.querySelector("#ww-enroll") as HTMLButtonElement).disabled = !idle;
       modelEl.textContent = status.has_model 
@@ -1537,25 +1684,72 @@ function buildCaptureLayout() {
       <div class="capture-head" data-tauri-drag-region>
         <div class="brand"><span class="spark-glyph">✦</span> quick capture</div>
         <span class="hint">Esc saves to Inbox and closes</span>
+        <button id="cap-close" title="Save draft and close" aria-label="Save draft and close">×</button>
       </div>
-      <textarea class="capture-body" id="capture-text" aria-label="Quick capture text" placeholder="Say it or type it — Ctrl+Enter saves & distills…"></textarea>
+      <div id="wake-prompt" role="status" aria-live="polite" hidden></div>
+      <textarea class="capture-body" id="capture-text" aria-label="Quick capture text" placeholder="Type a note or use the mic, then click Capture…"></textarea>
       <div class="capture-actions">
         <button class="icon btn-mic" id="cap-mic" title="Dictate" aria-label="Dictate">🎙</button>
         <span class="rec-timer" id="cap-rec-timer"></span>
         <span class="capture-status" id="cap-status" role="status"></span>
         <span class="spacer"></span>
-        <button id="cap-save">Save</button>
-        <button class="primary" id="cap-save-summarize">Save & Summarize ⌃↵</button>
+        <button id="cap-save-summarize" title="Save and summarize (Ctrl+Enter)">Save &amp; Summarize</button>
+        <button class="primary" id="cap-save" title="Save to Inbox and close (Ctrl+S)">Capture</button>
       </div>
     </div>`;
 
   const ta = $("#capture-text") as HTMLTextAreaElement;
   ta.focus();
   watchMicButton($("#cap-mic"));
+  const prompt = $("#wake-prompt");
+  let preview: string | undefined;
+  let receiving = false;
+  function clearPrompt() {
+    prompt.hidden = true;
+    preview = undefined;
+    receiving = false;
+  }
+  ta.addEventListener("input", clearPrompt);
+  void onWakePrompt(p => {
+    if (capSaving || capRecording) return;
+    const available = canReceiveVoiceDraft(ta.value, preview, ta.dataset.ideaId);
+    const show = (message: string) => {
+      prompt.hidden = false;
+      prompt.textContent = message;
+      prompt.dataset.phase = p.phase;
+    };
+    if (p.phase === "saved") {
+      receiving = false;
+      if (!available) { show("Voice note saved to Inbox. Your draft is unchanged."); return; }
+      ta.value = p.text;
+      ta.dataset.ideaId = p.id;
+      ta.dataset.ideaUpdatedAt = p.updated;
+      preview = p.text;
+      show("Saved to Inbox · Edit below or press Esc to close");
+    } else if (p.phase === "listening") {
+      receiving = available;
+      if (!available) { show("Draft already open. Save it before dictating a new note."); return; }
+      ta.value = "";
+      delete ta.dataset.ideaId;
+      delete ta.dataset.ideaUpdatedAt;
+      preview = undefined;
+      show("Listening… Say your note now");
+    } else if (!receiving || !available) return;
+    else if (p.phase === "transcribing") show("Transcribing locally…");
+    else {
+      receiving = false;
+      if (p.phase === "draft") {
+        ta.value = p.text;
+        show("Draft ready · Review and save");
+      } else show(p.phase === "quiet" ? "No note heard. Type or tap the mic to try again." : "Transcription failed. Try the mic again.");
+    }
+    ta.focus();
+  });
 
   // An empty box is not bound to any note: closing it must not leave the
   // next capture pointed at an older idea.
   async function hideEmptyCapture() {
+    clearPrompt();
     delete ta.dataset.ideaId;
     delete ta.dataset.ideaUpdatedAt;
     await api.hideCapture();
@@ -1571,7 +1765,11 @@ function buildCaptureLayout() {
       return;
     }
     const text = ta.value;
-    if (!text.trim()) { await hideEmptyCapture(); return true; }
+    if (!text.trim() || (!andSummarize && text === preview)) {
+      ta.value = "";
+      await hideEmptyCapture();
+      return true;
+    }
     capSaving = true;
     ta.readOnly = true;
     $(".capture-actions").inert = true;
@@ -1605,6 +1803,7 @@ function buildCaptureLayout() {
         const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey" });
         id = idea.id;
       }
+      clearPrompt();
       // A failed focus/hide/notification must not re-insert a committed note.
       ta.value = "";
       delete ta.dataset.ideaId;
@@ -1633,7 +1832,15 @@ function buildCaptureLayout() {
     if (!ta.value.trim() || await saveCapture(false)) await requestMainQuit();
   });
   window.addEventListener("focus", () => ta.focus());
-  $("#cap-save").addEventListener("click", () => void saveCapture(false));
+  $("#cap-close").addEventListener("click", () => void saveCapture(false));
+  $("#cap-save").addEventListener("click", () => {
+    if (!ta.value.trim()) {
+      ta.focus();
+      toast(receiving ? "Wait for your dictation to finish." : "Type or dictate a note first.");
+      return;
+    }
+    void saveCapture(false);
+  });
   $("#cap-save-summarize").addEventListener("click", () => void saveCapture(true));
 
   // capture-mode dictation (independent of main window state)
@@ -1718,17 +1925,19 @@ function buildCaptureLayout() {
 
   void onDictationCloseBlocked(() => toast("Dictation/transcription is still active; wait before closing quick capture.", true));
 
+  // Hide only on release: losing the key-up when a Wayland surface is
+  // unmapped can make WebKit treat the next Escape as auto-repeat.
+  document.addEventListener("keyup", (ev) => {
+    if (ev.isComposing || capSaving || ev.key !== "Escape") return;
+    ev.preventDefault();
+    const action = captureEscapeAction(ta.value, capRecording || ($("#cap-mic") as HTMLButtonElement).disabled);
+    if (action === "block-recording") toast("Stop dictation before closing quick capture.", true);
+    else if (action === "hide") void hideEmptyCapture();
+    else void saveCapture(false);
+  });
   document.addEventListener("keydown", (ev) => {
     if (ev.isComposing || capSaving || ev.repeat) return;
-    if (ev.key === "Escape") {
-      const action = captureEscapeAction(ta.value, capRecording || ($("#cap-mic") as HTMLButtonElement).disabled);
-      if (action === "block-recording") {
-        toast("Stop dictation before closing quick capture.", true);
-        return;
-      }
-      if (action === "hide") hideEmptyCapture();
-      else void saveCapture(false);
-    }
+    if (ev.key === "Escape") { ev.preventDefault(); return; }
     if (ev.ctrlKey && ev.key === "Enter") { ev.preventDefault(); void saveCapture(true); }
     if (ev.ctrlKey && ev.key.toLowerCase() === "s") { ev.preventDefault(); void saveCapture(false); }
   });
@@ -1747,6 +1956,7 @@ function buildCaptureLayout() {
       incomingIdeaId: d.idea_id,
       storedBody: idea.body,
     })) return;
+    clearPrompt();
     ta.value = idea.body;
     ta.dataset.ideaId = idea.id;
     ta.dataset.ideaUpdatedAt = idea.updated_at;

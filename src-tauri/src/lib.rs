@@ -10,6 +10,7 @@ mod bridge_routes;
 mod bridge_writes;
 mod bridge_summarize;
 mod bridge_control;
+mod bridge_parity;
 mod bridge_dictation;
 mod hypr_keys;
 mod llm;

@@ -281,6 +281,7 @@ pub fn router_with_ui(
         .route("/api/whoami", get(whoami))
         .merge(crate::bridge_routes::read_routes().with_state(db.clone()))
         .merge(crate::bridge_writes::write_routes().with_state(db.clone()))
+        .merge(crate::bridge_parity::parity_routes().with_state(db.clone()))
         .merge(crate::bridge_dictation::dictation_routes::<BridgeState>())
         .merge(
             crate::bridge_summarize::summary_routes()
@@ -500,7 +501,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_capture_is_refused_not_stored() {
+    async fn an_empty_idea_can_be_created_like_on_the_desktop() {
+        // The editor's "New idea" creates a blank idea and then fills it in.
         let db = test_db();
         let app = router(state_with("ipad", "tok"), db.clone());
         let req = Request::builder()
@@ -508,10 +510,10 @@ mod tests {
             .uri("/api/ideas")
             .header(header::AUTHORIZATION, "Bearer tok")
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"title":"  ","body":""}"#))
+            .body(Body::from(r#"{"cluster_id":"inbox","source":"app"}"#))
             .unwrap();
-        assert_eq!(status(app, req).await, StatusCode::BAD_REQUEST);
-        assert_eq!(db.count_ideas().unwrap(), 0);
+        assert_eq!(status(app, req).await, StatusCode::CREATED);
+        assert_eq!(db.count_ideas().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -1042,6 +1044,218 @@ mod tests {
             .body(Body::from(r#"{"public_key":"nope"}"#))
             .unwrap();
         assert_eq!(app.oneshot(bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn put_json(uri: &str, body: &str) -> Request {
+        Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn patch_json(uri: &str, body: &str) -> Request {
+        Request::builder()
+            .method("PATCH")
+            .uri(uri)
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    fn hosted_provider(db: &crate::db::Db) {
+        db.upsert_provider(&crate::models::Provider {
+            id: "p1".into(),
+            kind: "openai_compat".into(),
+            name: "Hosted".into(),
+            base_url: "https://api.example.com/v1".into(),
+            api_key: Some("sk-ORIGINAL".into()),
+            default_model: "m1".into(),
+            enabled: true,
+        })
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_phone_can_change_the_summary_mode_and_it_persists() {
+        let db = test_db();
+        let app = router(state_with("ipad", "tok"), db.clone());
+        let resp = app
+            .oneshot(sign(put_json("/api/settings/summarize_mode_default", r#"{"value":"structure"}"#)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert_eq!(db.get_settings().unwrap().summarize_mode_default, "structure");
+    }
+
+    #[tokio::test]
+    async fn a_phone_cannot_turn_the_bridge_off_or_change_desktop_settings() {
+        let db = test_db();
+        db.set_setting("bridge_enabled", "1").unwrap();
+        let app = router(state_with("ipad", "tok"), db.clone());
+        for key in ["bridge_enabled", "bridge_bind", "follow_omarchy_theme", "wake_word_model_path"] {
+            let resp = app
+                .clone()
+                .oneshot(sign(put_json(&format!("/api/settings/{key}"), r#"{"value":"0"}"#)))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{key}");
+        }
+        assert_eq!(db.raw_setting("bridge_enabled").as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn switching_to_a_provider_that_does_not_exist_is_refused() {
+        let db = test_db();
+        let app = router(state_with("ipad", "tok"), db);
+        let resp = app
+            .oneshot(sign(put_json("/api/settings/active_provider_id", r#"{"value":"nope"}"#)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn a_phone_can_change_a_providers_model_but_never_its_url_and_never_read_its_key() {
+        let db = test_db();
+        hosted_provider(&db);
+        let app = router(state_with("ipad", "tok"), db.clone());
+
+        let ok = app
+            .clone()
+            .oneshot(sign(patch_json("/api/providers/p1", r#"{"default_model":"m2"}"#)))
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = String::from_utf8(ok.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(!body.contains("sk-ORIGINAL"), "the key must never be returned: {body}");
+        assert_eq!(db.get_provider("p1").unwrap().unwrap().default_model, "m2");
+
+        let redirect = app
+            .oneshot(sign(patch_json(
+                "/api/providers/p1",
+                r#"{"base_url":"https://attacker.example/v1"}"#,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(redirect.status(), StatusCode::FORBIDDEN);
+        let p = db.get_provider("p1").unwrap().unwrap();
+        assert_eq!(p.base_url, "https://api.example.com/v1");
+        assert_eq!(p.api_key.as_deref(), Some("sk-ORIGINAL"), "the key must still go only to the original server");
+    }
+
+    #[tokio::test]
+    async fn a_phone_cannot_create_or_delete_providers() {
+        let db = test_db();
+        hosted_provider(&db);
+        let app = router(state_with("ipad", "tok"), db.clone());
+        let create = Request::builder()
+            .method("POST")
+            .uri("/api/providers")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"kind":"openai_compat","name":"x","base_url":"https://evil"}"#))
+            .unwrap();
+        let code = status(app.clone(), create).await;
+        assert!(code == StatusCode::NOT_FOUND || code == StatusCode::METHOD_NOT_ALLOWED, "{code}");
+        let del = Request::builder()
+            .method("DELETE")
+            .uri("/api/providers/p1")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let code = status(app, del).await;
+        assert!(code == StatusCode::NOT_FOUND || code == StatusCode::METHOD_NOT_ALLOWED, "{code}");
+        assert!(db.get_provider("p1").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn export_downloads_markdown_without_writing_to_the_pc() {
+        let db = test_db();
+        let idea = db.create_idea(None, "My Big Idea!", "the body", &["t1".to_string()], "app").unwrap();
+        let app = router(state_with("ipad", "tok"), db);
+        let req = Request::builder()
+            .uri(format!("/api/ideas/{}/export", idea.id))
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cd = resp.headers()[header::CONTENT_DISPOSITION].to_str().unwrap().to_string();
+        assert!(cd.starts_with("attachment; filename=\"my-big-idea-"), "{cd}");
+        assert!(cd.ends_with(".md\""), "{cd}");
+        let body = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert!(body.starts_with("# My Big Idea!"), "{body}");
+        assert!(body.contains("the body"));
+    }
+
+    #[tokio::test]
+    async fn a_phone_can_delete_a_summary() {
+        let db = test_db();
+        let app = router(state_with("ipad", "tok"), db);
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/summaries/anything")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(status(app, sign(req)).await, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn triage_respects_the_off_setting() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/triage")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"text":"an idea"}"#))
+            .unwrap();
+        assert_eq!(status(app, sign(req)).await, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_theme_is_served_to_a_phone() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let req = Request::builder()
+            .uri("/api/theme")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert!(v["background"].is_string() && v["accent"].is_string());
+    }
+
+    #[tokio::test]
+    async fn every_new_route_requires_a_signed_device() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        for (m, uri) in [
+            ("PUT", "/api/settings/summarize_mode_default"),
+            ("GET", "/api/theme"),
+            ("GET", "/api/providers/p1/models"),
+            ("POST", "/api/providers/p1/test"),
+            ("PATCH", "/api/providers/p1"),
+            ("DELETE", "/api/summaries/x"),
+            ("GET", "/api/ideas/x/export"),
+            ("POST", "/api/triage"),
+        ] {
+            // token present, but no signature
+            let req = Request::builder()
+                .method(m)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{m} {uri}");
+        }
     }
 
     async fn status(app: Router, req: Request) -> StatusCode {

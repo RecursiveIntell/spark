@@ -14,6 +14,9 @@ import { startRecording, canRecord, type PhoneRecorder } from "./bridge-dictatio
 // plain browser, where there is no Tauri runtime and the Tailscale bridge is
 // the backend instead. The desktop path below is unchanged.
 const IN_TAURI = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+/** True when this UI is running in a phone/tablet browser through the bridge. */
+export const IS_PHONE = !IN_TAURI;
+if (IS_PHONE && typeof document !== "undefined") document.documentElement.classList.add("phone");
 const bus = createBus();
 
 function listen<T>(event: string, handler: (e: { payload: T }) => void, opts?: { target: string }): Promise<UnlistenFn> {
@@ -347,7 +350,23 @@ function createBrowserApi(): typeof tauriApi {
     },
     cancelDictation: async () => { recorder?.cancel(); recorder = null; },
     hideMain: async () => {},
-    saveMarkdownFile: () => Promise.reject(new Error(DESKTOP_ONLY)),
+    // On a phone, "Export .md" saves the file to the phone (Files / Downloads).
+    saveMarkdownFile: async (id: string) => {
+      const { text, filename } = await bridge.exportMarkdownFile(id);
+      const file = new File([text], filename, { type: "text/markdown" });
+      // iOS and Android: the share sheet offers Save to Files, Notes, etc.
+      const nav = navigator as Navigator & { canShare?: (d: ShareData) => boolean };
+      if (nav.canShare?.({ files: [file] })) {
+        try { await nav.share({ files: [file], title: filename }); return filename; }
+        catch (err) { if ((err as DOMException)?.name === "AbortError") return "cancelled"; }
+      }
+      const href = URL.createObjectURL(file);
+      const a = Object.assign(document.createElement("a"), { href, download: filename });
+      document.body.append(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 10_000);
+      return filename;
+    },
+    exportMarkdown: async (id: string) => (await bridge.exportMarkdownFile(id)).text,
   };
   return { ...unavailable, ...bridge, ...dictation } as unknown as typeof tauriApi;
 }

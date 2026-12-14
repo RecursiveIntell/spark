@@ -150,10 +150,12 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
     listIdeas: (clusterId: string | null, limit = 200) =>
       get<unknown[]>(`/api/ideas?${new URLSearchParams({ ...(clusterId ? { cluster_id: clusterId } : {}), limit: String(limit) })}`),
     getIdea: (id: string) => get<unknown | null>(`/api/ideas/${encodeURIComponent(id)}`),
-    createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[] }) =>
+    createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string }) =>
       send<unknown>("POST", "/api/ideas", input),
     updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string }) =>
-      send<{ updated_at: string }>("PUT", `/api/ideas/${encodeURIComponent(input.id)}`, input),
+      // The desktop command returns the new updated_at as a plain string, and the
+      // editor sends that string back as expected_updated_at on the next save.
+      send<{ updated_at: string }>("PUT", `/api/ideas/${encodeURIComponent(input.id)}`, input).then((r) => r.updated_at),
     deleteIdea: (id: string) => send<void>("DELETE", `/api/ideas/${encodeURIComponent(id)}`),
     search: (query: string, limit = 30) => get<unknown[]>(`/api/search?${new URLSearchParams({ q: query, limit: String(limit) })}`),
     countIdeas: () => get<{ count: number }>("/api/count").then((r) => r.count),
@@ -170,6 +172,39 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
       return runId;
     },
     cancelSummarize: (runId: string) => send<void>("POST", `/api/summaries/${encodeURIComponent(runId)}/cancel`),
+    deleteSummary: (id: string) => send<void>("DELETE", `/api/summaries/${encodeURIComponent(id)}`),
+
+    // Display preferences a phone may change: summary type, provider/model choice,
+    // active cluster, kind suggestions. The server refuses anything else.
+    setSetting: (key: string, value: string) =>
+      send<void>("PUT", `/api/settings/${encodeURIComponent(key)}`, { value }),
+    getTheme: () => get<unknown>("/api/theme"),
+
+    listModels: (providerId: string) => get<unknown[]>(`/api/providers/${encodeURIComponent(providerId)}/models`),
+    testProvider: (providerId: string, model?: string) =>
+      send<{ message: string }>("POST", `/api/providers/${encodeURIComponent(providerId)}/test`, { model }).then((r) => r.message),
+    // A phone can change a provider's model or enabled state, or set its key.
+    // It cannot change the URL, so it cannot redirect your key elsewhere.
+    upsertProvider: (input: { id?: string; kind: string; name: string; base_url: string; api_key?: string | null; default_model?: string; enabled?: boolean }) => {
+      if (!input.id) return Promise.reject(new Error("Adding a provider is only available in the Spark desktop app."));
+      return send<unknown>("PATCH", `/api/providers/${encodeURIComponent(input.id)}`, {
+        kind: input.kind, name: input.name, base_url: input.base_url,
+        default_model: input.default_model, enabled: input.enabled,
+        api_key: input.api_key ?? undefined,
+      });
+    },
+    deleteProvider: () => Promise.reject(new Error("Removing a provider is only available in the Spark desktop app.")),
+
+    exportMarkdownFile: async (id: string): Promise<{ text: string; filename: string }> => {
+      const { url, init } = buildRequest(cfg, "GET", `/api/ideas/${encodeURIComponent(id)}/export`);
+      const res = await fetchImpl(url, init);
+      if (!res.ok) throw new BridgeError(res.status, `export failed (${res.status})`);
+      const cd = res.headers.get("Content-Disposition") ?? "";
+      const filename = /filename="([^"]+)"/.exec(cd)?.[1] ?? "spark-idea.md";
+      return { text: await res.text(), filename };
+    },
+    triageCapture: (text: string) => send<unknown>("POST", "/api/triage", { text }),
+
     // Desktop-only: these never reach the bridge.
     dictationStatus: desktopOnly,
     startDictation: desktopOnly,
@@ -178,8 +213,6 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
     wakeWordStatus: desktopOnly,
     globalShortcutsStatus: desktopOnly,
     nativeShortcutsAvailable: async () => false,
-    getTheme: desktopOnly,
-    triageCapture: desktopOnly,
     showCapture: desktopOnly,
     hideCapture: desktopOnly,
     focusMain: desktopOnly,

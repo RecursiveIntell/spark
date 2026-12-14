@@ -23,6 +23,7 @@ pub struct NewIdeaBody {
     pub title: Option<String>,
     pub body: Option<String>,
     pub tags: Option<Vec<String>>,
+    pub source: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,15 +76,18 @@ async fn create_idea(State(db): State<Db>, Json(input): Json<NewIdeaBody>) -> Re
     if let Err(msg) = validate_note_text(&title, &body) {
         return error(StatusCode::BAD_REQUEST, msg);
     }
-    if title.trim().is_empty() && body.trim().is_empty() {
-        return error(StatusCode::BAD_REQUEST, "note is empty");
-    }
+    // An empty idea is valid: the editor creates one, then fills it in, exactly
+    // as the desktop app does.
+    let source = match input.source.as_deref() {
+        Some(src) if src.len() <= 32 && src.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') => src,
+        _ => "bridge",
+    };
     match db.create_idea(
         input.cluster_id.as_deref(),
         &title,
         &body,
         &input.tags.unwrap_or_default(),
-        "bridge",
+        source,
     ) {
         Ok(idea) => (StatusCode::CREATED, Json(idea)).into_response(),
         Err(e) => db_error("create_idea", e),

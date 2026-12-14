@@ -297,18 +297,18 @@ fn choose_model(requested: Option<String>, p: &Provider, settings: &Settings) ->
         .or_else(|| (!p.default_model.is_empty()).then(|| p.default_model.clone()))
 }
 
-#[tauri::command]
-pub async fn test_provider(
-    state: State<'_, AppState>,
-    provider_id: String,
+/// Send a one-line prompt to a provider and report the result. Shared by the
+/// desktop command and the phone bridge, so both test the same way.
+pub async fn test_provider_inner(
+    db: &crate::db::Db,
+    provider_id: &str,
     model: Option<String>,
 ) -> CmdResult<String> {
-    let p = state
-        .db
-        .get_provider(&provider_id)
+    let p = db
+        .get_provider(provider_id)
         .map_err(e)?
         .ok_or("provider not found")?;
-    let settings = state.db.get_settings().map_err(e)?;
+    let settings = db.get_settings().map_err(e)?;
     let model = match choose_model(model, &p, &settings) {
         Some(model) => model,
         None => {
@@ -334,6 +334,15 @@ pub async fn test_provider(
         start.elapsed().as_millis(),
         out.content.trim()
     ))
+}
+
+#[tauri::command]
+pub async fn test_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+    model: Option<String>,
+) -> CmdResult<String> {
+    test_provider_inner(&state.db, &provider_id, model).await
 }
 
 // ---- summarize (streaming) ----
@@ -582,20 +591,10 @@ pub fn cancel_summarize(state: State<'_, AppState>, run_id: String) -> CmdResult
 }
 
 // ---- export ----
-#[tauri::command]
-pub fn save_markdown_file(state: State<'_, AppState>, id: String) -> CmdResult<String> {
-    let md = export_idea_markdown_inner(&state, &id)?;
-    let idea = state.db.get_idea(&id).map_err(e)?.ok_or("idea not found")?;
-    let dir = dirs::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join("Markdown")
-        .join("spark");
-    std::fs::create_dir_all(&dir).map_err(e)?;
-    let slug_src = if idea.title.is_empty() {
-        "idea"
-    } else {
-        &idea.title
-    };
+/// The slug and short id used to name an export. Shared by the desktop file
+/// and the phone download, so both get the same name.
+pub fn export_slug(title: &str) -> String {
+    let slug_src = if title.is_empty() { "idea" } else { title };
     let slug: String = slug_src
         .chars()
         .map(|c| {
@@ -610,11 +609,31 @@ pub fn save_markdown_file(state: State<'_, AppState>, id: String) -> CmdResult<S
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-");
-    let slug = if slug.is_empty() {
+    if slug.is_empty() {
         "idea".to_string()
     } else {
         slug.chars().take(48).collect()
-    };
+    }
+}
+
+/// The idea as Markdown plus a download filename. Used by the phone bridge.
+pub fn export_markdown_for(db: &crate::db::Db, id: &str) -> CmdResult<(String, String)> {
+    let md = export_idea_markdown_inner(db, id)?;
+    let idea = db.get_idea(id).map_err(e)?.ok_or("idea not found")?;
+    let short_id: String = idea.id.chars().take(8).collect();
+    Ok((md, format!("{}-{}.md", export_slug(&idea.title), short_id)))
+}
+
+#[tauri::command]
+pub fn save_markdown_file(state: State<'_, AppState>, id: String) -> CmdResult<String> {
+    let md = export_idea_markdown_inner(&state.db, &id)?;
+    let idea = state.db.get_idea(&id).map_err(e)?.ok_or("idea not found")?;
+    let dir = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Markdown")
+        .join("spark");
+    std::fs::create_dir_all(&dir).map_err(e)?;
+    let slug = export_slug(&idea.title);
     let dt = time::OffsetDateTime::now_utc();
     let date = format!(
         "{:04}{:02}{:02}-{:02}{:02}{:02}.{:03}",
@@ -666,9 +685,9 @@ fn write_unique_export(
     }
 }
 
-fn export_idea_markdown_inner(state: &State<'_, AppState>, id: &str) -> CmdResult<String> {
-    let idea = state.db.get_idea(id).map_err(e)?.ok_or("idea not found")?;
-    let summaries = state.db.list_summaries(id).map_err(e)?;
+fn export_idea_markdown_inner(db: &crate::db::Db, id: &str) -> CmdResult<String> {
+    let idea = db.get_idea(id).map_err(e)?.ok_or("idea not found")?;
+    let summaries = db.list_summaries(id).map_err(e)?;
     let mut md = String::new();
     let title = if idea.title.is_empty() {
         "Untitled idea"
@@ -694,7 +713,7 @@ fn export_idea_markdown_inner(state: &State<'_, AppState>, id: &str) -> CmdResul
 
 #[tauri::command]
 pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult<String> {
-    export_idea_markdown_inner(&state, &id)
+    export_idea_markdown_inner(&state.db, &id)
 }
 
 // ---- dictation (STT via voxtype/parakeet on Vulkan) ----

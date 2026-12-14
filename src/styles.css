@@ -765,3 +765,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
   .header { padding-block: 4px; }
   .editor-body { min-height: 60px; }
 }
+
+/* Settings that belong to the computer are never shown on a phone. */
+html.phone .desktop-only { display: none !important; }

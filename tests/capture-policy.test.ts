@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captureEscapeAction, shouldAdoptCaptureIdea } from "../src/capture-policy.ts";
+import { captureEscapeAction, shouldAdoptCaptureIdea, canReceiveVoiceDraft } from "../src/capture-policy.ts";
 
 test("startup does not bind quick capture to an existing inbox idea", () => {
   assert.equal(shouldAdoptCaptureIdea({
@@ -54,4 +54,13 @@ test("Escape saves a non-empty draft and does not save while recording", () => {
   assert.equal(captureEscapeAction("   ", false), "hide");
   assert.equal(captureEscapeAction("", false), "hide");
   assert.equal(captureEscapeAction("an idea", true), "block-recording");
+});
+
+test("wake events preserve edits and only replace untouched saved previews", () => {
+  assert.equal(canReceiveVoiceDraft(""), true);
+  assert.equal(canReceiveVoiceDraft("keep this"), false);
+  assert.equal(canReceiveVoiceDraft("keep this", "keep this", "saved"), true);
+  assert.equal(canReceiveVoiceDraft("edit", "keep this", "saved"), false);
+  assert.equal(canReceiveVoiceDraft("", undefined, "other"), false);
+  assert.equal(canReceiveVoiceDraft("existing CLI note", undefined, "cli"), false);
 });

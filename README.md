@@ -14,6 +14,8 @@ Checked against source, not against an installed AppImage or a live microphone.
 - The enrolled-voice listener compares sound against a spectral template, then checks the transcript for the phrase before saving. It can miss or mishear speech. Automated tests do not establish accuracy for your voice or room.
 - WebKit compositing is disabled at startup because this development host's WebKitGPU process SIGBUSes. Set `SPARK_WEBKIT_COMPOSITING=1` before launch to keep the GPU process.
 - The optional `scripts/install-hotkey.sh` binds **Super+Alt+I** on Hyprland. Use one binding for Quick Capture, not both the desktop binding and a portal shortcut.
+- **Global shortcuts are assigned from Settings.** On Hyprland, Spark writes only its own marked lines in `~/.config/hypr/bindings.lua`, verifies the result against the live compositor, and rolls back byte-for-byte if the reload does not take. Numpad keys are bound by physical position, so they work the same with NumLock on or off. Dictation behaviour is fixed by the row you bind: *hold* records while the key is held, *toggle* starts on the first press and stops on the next.
+- The XDG GlobalShortcuts portal remains a secondary owner for desktops whose portal can capture keys. Hyprland's portal reports version 1, ignores `preferred_trigger`, and has no `ConfigureShortcuts`, so it cannot assign a key on Hyprland.
 - Historical audits under `docs/` are evidence of their stated date. They are not a description of this tree.
 
 ## Architecture

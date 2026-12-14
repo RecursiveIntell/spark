@@ -97,9 +97,9 @@ pub struct Settings {
     pub active_cluster_id: Option<String>,
     pub summarize_mode_default: String,
     pub follow_omarchy_theme: bool,
-    pub dictation_hotkey_mode: String,
     pub triage_enabled: bool,
     pub wake_word_enabled: bool,
+    pub wake_word_any_voice: bool,
     pub wake_word_model_path: Option<String>,
 }
 

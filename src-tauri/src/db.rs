@@ -23,9 +23,11 @@ fn next_idea_stamp(previous: &str, wall_clock: time::OffsetDateTime) -> rusqlite
     let next = match time::OffsetDateTime::parse(previous, &Rfc3339) {
         Ok(old) if old >= wall_clock => old
             .checked_add(time::Duration::nanoseconds(1))
-            .ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(Box::new(
-                std::io::Error::other("idea timestamp overflow"),
-            )))?,
+            .ok_or_else(|| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(
+                    "idea timestamp overflow",
+                )))
+            })?,
         _ => wall_clock,
     };
     next.to_offset(time::UtcOffset::UTC)
@@ -226,7 +228,6 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("active_model", ""),
         ("summarize_mode_default", "distill"),
         ("follow_omarchy_theme", "1"),
-        ("dictation_hotkey_mode", "hold"),
         ("triage_enabled", "0"),
         ("wake_word_enabled", "0"),
         ("wake_word_model_path", ""),
@@ -267,7 +268,12 @@ impl Db {
         rows.collect()
     }
 
-    pub fn create_cluster(&self, name: &str, color: &str, description: &str) -> rusqlite::Result<Cluster> {
+    pub fn create_cluster(
+        &self,
+        name: &str,
+        color: &str,
+        description: &str,
+    ) -> rusqlite::Result<Cluster> {
         let id = uuid::Uuid::new_v4().to_string();
         let created = now();
         let conn = self.conn();
@@ -275,7 +281,15 @@ impl Db {
             "INSERT INTO cluster (id,name,color,description,created_at,archived) VALUES (?1,?2,?3,?4,?5,0)",
             params![id, name, color, description, created],
         )?;
-        Ok(Cluster { id, name: name.into(), color: color.into(), description: description.into(), created_at: created, archived: false, idea_count: 0 })
+        Ok(Cluster {
+            id,
+            name: name.into(),
+            color: color.into(),
+            description: description.into(),
+            created_at: created,
+            archived: false,
+            idea_count: 0,
+        })
     }
 
     pub fn rename_cluster(&self, id: &str, name: &str) -> rusqlite::Result<()> {
@@ -286,12 +300,22 @@ impl Db {
 
     pub fn archive_cluster(&self, id: &str) -> rusqlite::Result<()> {
         let conn = self.conn();
-        conn.execute("UPDATE cluster SET archived=1 WHERE id=?1 AND id<>'inbox'", params![id])?;
+        conn.execute(
+            "UPDATE cluster SET archived=1 WHERE id=?1 AND id<>'inbox'",
+            params![id],
+        )?;
         Ok(())
     }
 
     // ---- ideas ----
-    pub fn create_idea(&self, cluster_id: Option<&str>, title: &str, body: &str, tags: &[String], source: &str) -> rusqlite::Result<Idea> {
+    pub fn create_idea(
+        &self,
+        cluster_id: Option<&str>,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        source: &str,
+    ) -> rusqlite::Result<Idea> {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
         let conn = self.conn();
@@ -299,7 +323,17 @@ impl Db {
             "INSERT INTO idea (id,cluster_id,title,body,tags,pinned,created_at,updated_at,source) VALUES (?1,?2,?3,?4,?5,0,?6,?6,?7)",
             params![id, cluster_id, title, body, tags_to_json(tags), t, source],
         )?;
-        Ok(Idea { id, cluster_id: cluster_id.map(|s| s.into()), title: title.into(), body: body.into(), tags: tags.to_vec(), pinned: false, created_at: t.clone(), updated_at: t, source: source.into() })
+        Ok(Idea {
+            id,
+            cluster_id: cluster_id.map(|s| s.into()),
+            title: title.into(),
+            body: body.into(),
+            tags: tags.to_vec(),
+            pinned: false,
+            created_at: t.clone(),
+            updated_at: t,
+            source: source.into(),
+        })
     }
 
     pub fn get_idea(&self, id: &str) -> rusqlite::Result<Option<Idea>> {
@@ -323,7 +357,12 @@ impl Db {
         if changed == 1 {
             return Ok(stamp);
         }
-        let exists: bool = conn.query_row("SELECT 1 FROM idea WHERE id=?1", params![update.id], |_| Ok(true)).optional()?.unwrap_or(false);
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM idea WHERE id=?1", params![update.id], |_| {
+                Ok(true)
+            })
+            .optional()?
+            .unwrap_or(false);
         if exists {
             Err(IdeaWriteError::Conflict)
         } else {
@@ -337,13 +376,19 @@ impl Db {
         Ok(())
     }
 
-    pub fn list_ideas(&self, cluster_id: Option<&str>, limit: i64) -> rusqlite::Result<Vec<IdeaListItem>> {
+    pub fn list_ideas(
+        &self,
+        cluster_id: Option<&str>,
+        limit: i64,
+    ) -> rusqlite::Result<Vec<IdeaListItem>> {
         let conn = self.conn();
         let base = "SELECT i.id,i.cluster_id,i.title,i.body,i.tags,i.pinned,i.updated_at,
                         (SELECT COUNT(*) FROM summary s WHERE s.idea_id=i.id) AS sc
                  FROM idea i ";
         let sql = match cluster_id {
-            Some(_) => format!("{base} WHERE i.cluster_id=?1 ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?2"),
+            Some(_) => format!(
+                "{base} WHERE i.cluster_id=?1 ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?2"
+            ),
             None => format!("{base} ORDER BY i.pinned DESC, i.updated_at DESC LIMIT ?1"),
         };
         let mut stmt = conn.prepare(&sql)?;
@@ -395,9 +440,14 @@ impl Db {
             let body: String = r.get(3)?;
             Ok(SearchResult {
                 idea: IdeaListItem {
-                    id: r.get(0)?, cluster_id: r.get(1)?, title: r.get(2)?,
-                    preview: preview(&body), tags: tags_from_json(&r.get::<_, String>(4)?),
-                    pinned: r.get::<_, i64>(5)? != 0, updated_at: r.get(6)?, summary_count: r.get(7)?,
+                    id: r.get(0)?,
+                    cluster_id: r.get(1)?,
+                    title: r.get(2)?,
+                    preview: preview(&body),
+                    tags: tags_from_json(&r.get::<_, String>(4)?),
+                    pinned: r.get::<_, i64>(5)? != 0,
+                    updated_at: r.get(6)?,
+                    summary_count: r.get(7)?,
                 },
                 snippet: r.get::<_, String>(8).unwrap_or_default(),
             })
@@ -423,7 +473,20 @@ impl Db {
              FROM summary WHERE idea_id=?1 ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map(params![idea_id], |r| {
-            Ok(Summary { id: r.get(0)?, idea_id: r.get(1)?, mode: r.get(2)?, provider: r.get(3)?, model: r.get(4)?, prompt_hash: r.get(5)?, content: r.get(6)?, tokens_in: r.get(7)?, tokens_out: r.get(8)?, latency_ms: r.get(9)?, created_at: r.get(10)?, status: r.get(11)? })
+            Ok(Summary {
+                id: r.get(0)?,
+                idea_id: r.get(1)?,
+                mode: r.get(2)?,
+                provider: r.get(3)?,
+                model: r.get(4)?,
+                prompt_hash: r.get(5)?,
+                content: r.get(6)?,
+                tokens_in: r.get(7)?,
+                tokens_out: r.get(8)?,
+                latency_ms: r.get(9)?,
+                created_at: r.get(10)?,
+                status: r.get(11)?,
+            })
         })?;
         rows.collect()
     }
@@ -439,7 +502,15 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare("SELECT id,kind,name,base_url,api_key,default_model,enabled FROM provider ORDER BY rowid ASC")?;
         let rows = stmt.query_map([], |r| {
-            Ok(Provider { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, base_url: r.get(3)?, api_key: r.get(4)?, default_model: r.get(5)?, enabled: r.get::<_, i64>(6)? != 0 })
+            Ok(Provider {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                name: r.get(2)?,
+                base_url: r.get(3)?,
+                api_key: r.get(4)?,
+                default_model: r.get(5)?,
+                enabled: r.get::<_, i64>(6)? != 0,
+            })
         })?;
         rows.collect()
     }
@@ -449,8 +520,19 @@ impl Db {
         conn.query_row(
             "SELECT id,kind,name,base_url,api_key,default_model,enabled FROM provider WHERE id=?1",
             params![id],
-            |r| Ok(Provider { id: r.get(0)?, kind: r.get(1)?, name: r.get(2)?, base_url: r.get(3)?, api_key: r.get(4)?, default_model: r.get(5)?, enabled: r.get::<_, i64>(6)? != 0 }),
-        ).optional()
+            |r| {
+                Ok(Provider {
+                    id: r.get(0)?,
+                    kind: r.get(1)?,
+                    name: r.get(2)?,
+                    base_url: r.get(3)?,
+                    api_key: r.get(4)?,
+                    default_model: r.get(5)?,
+                    enabled: r.get::<_, i64>(6)? != 0,
+                })
+            },
+        )
+        .optional()
     }
 
     pub fn upsert_provider(&self, p: &Provider) -> rusqlite::Result<()> {
@@ -471,11 +553,13 @@ impl Db {
         let tx = conn.transaction()?;
         if id != "ollama" {
             tx.execute("DELETE FROM provider WHERE id=?1", params![id])?;
-            let active: Option<String> = tx.query_row(
-                "SELECT v FROM settings WHERE k='active_provider_id'",
-                [],
-                |r| r.get(0),
-            ).optional()?;
+            let active: Option<String> = tx
+                .query_row(
+                    "SELECT v FROM settings WHERE k='active_provider_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
             if active.as_deref() == Some(id) {
                 tx.execute(
                     "INSERT INTO settings (k,v) VALUES ('active_provider_id','ollama') \
@@ -497,8 +581,11 @@ impl Db {
     pub fn get_settings(&self) -> rusqlite::Result<Settings> {
         let conn = self.conn();
         let get = |k: &str, d: &str| -> rusqlite::Result<String> {
-            conn.query_row("SELECT v FROM settings WHERE k=?1", params![k], |r| r.get(0))
-                .optional().map(|o| o.unwrap_or_else(|| d.into()))
+            conn.query_row("SELECT v FROM settings WHERE k=?1", params![k], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map(|o| o.unwrap_or_else(|| d.into()))
         };
         Ok(Settings {
             active_provider_id: get("active_provider_id", "ollama")?,
@@ -506,10 +593,12 @@ impl Db {
             active_cluster_id: get("active_cluster_id", "").ok().filter(|s| !s.is_empty()),
             summarize_mode_default: get("summarize_mode_default", "distill")?,
             follow_omarchy_theme: get("follow_omarchy_theme", "1")? == "1",
-            dictation_hotkey_mode: get("dictation_hotkey_mode", "hold")?,
             triage_enabled: get("triage_enabled", "0")? == "1",
             wake_word_enabled: get("wake_word_enabled", "0")? == "1",
-            wake_word_model_path: get("wake_word_model_path", "").ok().filter(|s| !s.is_empty()),
+            wake_word_any_voice: get("wake_word_any_voice", "0")? == "1",
+            wake_word_model_path: get("wake_word_model_path", "")
+                .ok()
+                .filter(|s| !s.is_empty()),
         })
     }
 
@@ -519,7 +608,10 @@ impl Db {
         if k == "active_provider_id" {
             tx.execute("UPDATE settings SET v='' WHERE k='active_model' AND NOT EXISTS (SELECT 1 FROM settings WHERE k='active_provider_id' AND v=?1)", [v])?;
         }
-        tx.execute("INSERT INTO settings (k,v) VALUES (?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v", params![k, v])?;
+        tx.execute(
+            "INSERT INTO settings (k,v) VALUES (?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            params![k, v],
+        )?;
         tx.commit()
     }
 }
@@ -541,12 +633,31 @@ mod tests {
     #[test]
     fn cluster_and_idea_crud() {
         let db = open_memory().unwrap();
-        let c = db.create_cluster("edge-ai", "#de6145", "ESP32 + tinyML").unwrap();
-        let idea = db.create_idea(Some(&c.id), "LSTM on S3", "Run int4 LSTM at 32 tok/s", &["esp32".into(), "lstm".into()], "app").unwrap();
+        let c = db
+            .create_cluster("edge-ai", "#de6145", "ESP32 + tinyML")
+            .unwrap();
+        let idea = db
+            .create_idea(
+                Some(&c.id),
+                "LSTM on S3",
+                "Run int4 LSTM at 32 tok/s",
+                &["esp32".into(), "lstm".into()],
+                "app",
+            )
+            .unwrap();
         let got = db.get_idea(&idea.id).unwrap().unwrap();
         assert_eq!(got.title, "LSTM on S3");
         assert_eq!(got.tags.len(), 2);
-        db.update_idea(IdeaUpdate { id: &idea.id, title: "LSTM on S3 v2", body: "updated body", tags: &["esp32".into()], cluster_id: Some(&c.id), pinned: true, expected_updated_at: &idea.updated_at }).unwrap();
+        db.update_idea(IdeaUpdate {
+            id: &idea.id,
+            title: "LSTM on S3 v2",
+            body: "updated body",
+            tags: &["esp32".into()],
+            cluster_id: Some(&c.id),
+            pinned: true,
+            expected_updated_at: &idea.updated_at,
+        })
+        .unwrap();
         let got2 = db.get_idea(&idea.id).unwrap().unwrap();
         assert!(got2.pinned);
         assert_eq!(got2.title, "LSTM on S3 v2");
@@ -560,8 +671,16 @@ mod tests {
     #[test]
     fn fts_search_finds_body_and_tags() {
         let db = open_memory().unwrap();
-        db.create_idea(Some("inbox"), "Quantum KV", "lossless compression of the KV cache using poly codecs", &["kv".into()], "app").unwrap();
-        db.create_idea(Some("inbox"), "Groceries", "buy milk and eggs", &[], "app").unwrap();
+        db.create_idea(
+            Some("inbox"),
+            "Quantum KV",
+            "lossless compression of the KV cache using poly codecs",
+            &["kv".into()],
+            "app",
+        )
+        .unwrap();
+        db.create_idea(Some("inbox"), "Groceries", "buy milk and eggs", &[], "app")
+            .unwrap();
         let hits = db.search("compression", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].idea.title, "Quantum KV");
@@ -574,7 +693,8 @@ mod tests {
     #[test]
     fn search_handles_special_chars() {
         let db = open_memory().unwrap();
-        db.create_idea(Some("inbox"), "t", "hello world", &[], "app").unwrap();
+        db.create_idea(Some("inbox"), "t", "hello world", &[], "app")
+            .unwrap();
         // Must not panic / error on FTS-syntax characters.
         let _ = db.search("hello AND OR \" ( )", 10).unwrap();
         let hits = db.search("hello", 10).unwrap();
@@ -584,18 +704,46 @@ mod tests {
     #[test]
     fn search_snippet_preserves_literal_brackets_and_marks_matches() {
         let db = open_memory().unwrap();
-        db.create_idea(Some("inbox"), "t", "literal [brackets] plus needle", &[], "app").unwrap();
+        db.create_idea(
+            Some("inbox"),
+            "t",
+            "literal [brackets] plus needle",
+            &[],
+            "app",
+        )
+        .unwrap();
         let hits = db.search("needle", 10).unwrap();
         assert_eq!(hits.len(), 1);
-        assert!(hits[0].snippet.contains("[brackets]"), "literal brackets should remain text: {}", hits[0].snippet);
-        assert!(hits[0].snippet.contains("⸢needle⸥"), "match markers should surround hit: {}", hits[0].snippet);
+        assert!(
+            hits[0].snippet.contains("[brackets]"),
+            "literal brackets should remain text: {}",
+            hits[0].snippet
+        );
+        assert!(
+            hits[0].snippet.contains("⸢needle⸥"),
+            "match markers should surround hit: {}",
+            hits[0].snippet
+        );
     }
 
     #[test]
     fn summary_history_and_cascade() {
         let db = open_memory().unwrap();
         let idea = db.create_idea(Some("inbox"), "t", "b", &[], "app").unwrap();
-        let s = Summary { id: uuid::Uuid::new_v4().to_string(), idea_id: idea.id.clone(), mode: "distill".into(), provider: "ollama".into(), model: "qwen3.5:0.8b".into(), prompt_hash: "abc".into(), content: "summary text".into(), tokens_in: Some(10), tokens_out: Some(20), latency_ms: 1234, created_at: now(), status: "ok".into() };
+        let s = Summary {
+            id: uuid::Uuid::new_v4().to_string(),
+            idea_id: idea.id.clone(),
+            mode: "distill".into(),
+            provider: "ollama".into(),
+            model: "qwen3.5:0.8b".into(),
+            prompt_hash: "abc".into(),
+            content: "summary text".into(),
+            tokens_in: Some(10),
+            tokens_out: Some(20),
+            latency_ms: 1234,
+            created_at: now(),
+            status: "ok".into(),
+        };
         db.insert_summary(&s).unwrap();
         let list = db.list_summaries(&idea.id).unwrap();
         assert_eq!(list.len(), 1);
@@ -607,16 +755,30 @@ mod tests {
     #[test]
     fn provider_key_preserved_on_partial_upsert() {
         let db = open_memory().unwrap();
-        let p = Provider { id: "groq".into(), kind: "openai_compat".into(), name: "Groq".into(), base_url: "https://api.groq.com/openai/v1".into(), api_key: Some("secret".into()), default_model: "llama".into(), enabled: true };
+        let p = Provider {
+            id: "groq".into(),
+            kind: "openai_compat".into(),
+            name: "Groq".into(),
+            base_url: "https://api.groq.com/openai/v1".into(),
+            api_key: Some("secret".into()),
+            default_model: "llama".into(),
+            enabled: true,
+        };
         db.upsert_provider(&p).unwrap();
         // Upsert without a key must NOT wipe the stored key.
-        let p2 = Provider { api_key: None, ..p.clone() };
+        let p2 = Provider {
+            api_key: None,
+            ..p.clone()
+        };
         db.upsert_provider(&p2).unwrap();
         let got = db.get_provider("groq").unwrap().unwrap();
         assert_eq!(got.api_key.as_deref(), Some("secret"));
         let view: ProviderView = got.into();
         assert!(view.has_key);
-        let moved = Provider { base_url: "https://different.example/v1".into(), ..p2 };
+        let moved = Provider {
+            base_url: "https://different.example/v1".into(),
+            ..p2
+        };
         db.upsert_provider(&moved).unwrap();
         assert!(db.get_provider("groq").unwrap().unwrap().api_key.is_none());
     }
@@ -656,7 +818,10 @@ mod tests {
     #[test]
     fn schema_user_version_is_set() {
         let db = open_memory().unwrap();
-        let version: i64 = db.conn().pragma_query_value(None, "user_version", |row| row.get(0)).unwrap();
+        let version: i64 = db
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
         assert_eq!(version, 1);
     }
 
@@ -676,9 +841,6 @@ mod tests {
         let s = db.get_settings().unwrap();
         assert_eq!(s.active_provider_id, "ollama");
         assert_eq!(s.summarize_mode_default, "distill");
-        assert_eq!(s.dictation_hotkey_mode, "hold");
-        db.set_setting("dictation_hotkey_mode", "toggle").unwrap();
-        assert_eq!(db.get_settings().unwrap().dictation_hotkey_mode, "toggle");
         db.set_setting("active_model", "qwen3.5:0.8b").unwrap();
         assert_eq!(db.get_settings().unwrap().active_model, "qwen3.5:0.8b");
     }
@@ -690,7 +852,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("private").join("spark.db");
         let _db = open(&db_path).unwrap();
-        let dir_mode = std::fs::metadata(db_path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(db_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
@@ -702,7 +868,15 @@ mod tests {
         let db = open_memory().unwrap();
         let idea = db.create_idea(Some("inbox"), "t", "b", &[], "app").unwrap();
         db.delete_idea(&idea.id).unwrap();
-        let res = db.update_idea(IdeaUpdate { id: &idea.id, title: "t2", body: "b2", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &idea.updated_at });
+        let res = db.update_idea(IdeaUpdate {
+            id: &idea.id,
+            title: "t2",
+            body: "b2",
+            tags: &[],
+            cluster_id: Some("inbox"),
+            pinned: false,
+            expected_updated_at: &idea.updated_at,
+        });
         assert!(matches!(res, Err(IdeaWriteError::Missing)));
     }
 
@@ -717,23 +891,59 @@ mod tests {
         let times = [initial, first, second, third]
             .map(|stamp| time::OffsetDateTime::parse(&stamp, &Rfc3339).unwrap());
         assert!(times.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(next_idea_stamp("legacy-invalid", clock).unwrap(), clock.format(&Rfc3339).unwrap());
+        assert_eq!(
+            next_idea_stamp("legacy-invalid", clock).unwrap(),
+            clock.format(&Rfc3339).unwrap()
+        );
     }
 
     #[test]
     fn stale_update_does_not_overwrite_a_newer_write() {
         let db = open_memory().unwrap();
-        let idea = db.create_idea(Some("inbox"), "t", "original", &[], "cli").unwrap();
+        let idea = db
+            .create_idea(Some("inbox"), "t", "original", &[], "cli")
+            .unwrap();
         let seen = idea.updated_at.clone();
-        let stamp = db.update_idea(IdeaUpdate { id: &idea.id, title: "t", body: "from the capture window", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &seen }).unwrap();
-        let stale = db.update_idea(IdeaUpdate { id: &idea.id, title: "t", body: "stale main editor", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &seen });
+        let stamp = db
+            .update_idea(IdeaUpdate {
+                id: &idea.id,
+                title: "t",
+                body: "from the capture window",
+                tags: &[],
+                cluster_id: Some("inbox"),
+                pinned: false,
+                expected_updated_at: &seen,
+            })
+            .unwrap();
+        let stale = db.update_idea(IdeaUpdate {
+            id: &idea.id,
+            title: "t",
+            body: "stale main editor",
+            tags: &[],
+            cluster_id: Some("inbox"),
+            pinned: false,
+            expected_updated_at: &seen,
+        });
         assert!(matches!(stale, Err(IdeaWriteError::Conflict)));
         let got = db.get_idea(&idea.id).unwrap().unwrap();
         assert_eq!(got.body, "from the capture window");
         assert_eq!(got.updated_at, stamp);
-        let again = db.update_idea(IdeaUpdate { id: &idea.id, title: "t", body: "capture, revised", tags: &[], cluster_id: Some("inbox"), pinned: false, expected_updated_at: &stamp }).unwrap();
+        let again = db
+            .update_idea(IdeaUpdate {
+                id: &idea.id,
+                title: "t",
+                body: "capture, revised",
+                tags: &[],
+                cluster_id: Some("inbox"),
+                pinned: false,
+                expected_updated_at: &stamp,
+            })
+            .unwrap();
         assert_ne!(again, stamp);
-        assert_eq!(db.get_idea(&idea.id).unwrap().unwrap().body, "capture, revised");
+        assert_eq!(
+            db.get_idea(&idea.id).unwrap().unwrap().body,
+            "capture, revised"
+        );
     }
 
     #[test]

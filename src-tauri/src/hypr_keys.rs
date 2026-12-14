@@ -599,7 +599,14 @@ fn parse_owned_lines(text: &str, action: Action) -> Result<Vec<usize>, String> {
     let mut found = Vec::new();
     for (i, line) in text.lines().enumerate() {
         if owned_line(line, action.id()) {
-            let command_ok = line.contains(&spark_path)
+            // scripts/install-hotkey.sh writes a Quick Capture bind with the
+            // same marker but its own command (`<spark> --capture`, any path).
+            // It is still Spark's line, so Settings may replace it.
+            let installer_line = action == Action::QuickCapture
+                && line.contains("o.bind(")
+                && line.contains(" --capture");
+            let command_ok = installer_line
+                || line.contains(&spark_path)
                 && match action {
                     Action::QuickCapture => line.contains("--shortcut quick-capture press"),
                     Action::DictationHold => {
@@ -906,6 +913,15 @@ mod tests {
         let name = keycode_name(91);
         assert!(name.contains("Numpad"), "{name}");
         assert!(name.contains('.'), "{name}");
+    }
+
+    #[test]
+    fn the_install_script_line_can_be_replaced_from_settings() {
+        let text = "o.bind(\"SUPER + ALT + I\", \"Spark quick capture\", \"'/opt/my spark/spark' --capture\") -- spark-quick-capture\n";
+        assert_eq!(parse_owned_lines(text, Action::QuickCapture), Ok(vec![0]));
+        // A line with the marker but a foreign command is still refused.
+        let odd = "o.bind(\"SUPER + I\", \"x\", \"rm -rf ~\") -- spark-quick-capture\n";
+        assert!(parse_owned_lines(odd, Action::QuickCapture).is_err());
     }
 
     #[test]

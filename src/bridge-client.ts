@@ -82,7 +82,9 @@ export async function streamSummary(
   const { url, init } = buildRequest(cfg, "POST", `/api/ideas/${encodeURIComponent(ideaId)}/summarize`, body);
   const res = await fetchImpl(url, init);
   if (!res.ok || !res.body) {
-    throw new BridgeError(res.status, `summary request failed (${res.status})`);
+    let message = `summary request failed (${res.status})`;
+    try { const d = await res.json(); if (typeof d?.error === "string") message = d.error; } catch { /* generic */ }
+    throw new BridgeError(res.status, message);
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -149,7 +151,10 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
     archiveCluster: (id: string) => send<void>("POST", `/api/clusters/${encodeURIComponent(id)}/archive`),
     listIdeas: (clusterId: string | null, limit = 200) =>
       get<unknown[]>(`/api/ideas?${new URLSearchParams({ ...(clusterId ? { cluster_id: clusterId } : {}), limit: String(limit) })}`),
-    getIdea: (id: string) => get<unknown | null>(`/api/ideas/${encodeURIComponent(id)}`),
+    // The desktop command returns null for an idea that no longer exists, and
+    // the editor's "deleted elsewhere" recovery relies on that.
+    getIdea: (id: string) => get<unknown | null>(`/api/ideas/${encodeURIComponent(id)}`)
+      .catch((err: unknown) => { if (err instanceof BridgeError && err.status === 404) return null; throw err; }),
     createIdea: (input: { cluster_id?: string | null; title?: string; body?: string; tags?: string[]; source?: string }) =>
       send<unknown>("POST", "/api/ideas", input),
     updateIdea: (input: { id: string; title: string; body: string; tags: string[]; cluster_id: string | null; pinned: boolean; expected_updated_at: string }) =>
@@ -165,10 +170,24 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
     getSettings: () => get<unknown>("/api/settings"),
     summarize: async (input: { idea_id: string; mode: string; provider_id?: string; model?: string; text?: string; run_id?: string }) => {
       const runId = input.run_id || crypto.randomUUID();
-      // Resolves when the stream ends, like the desktop command does.
-      await streamSummary(cfg, input.idea_id, { mode: input.mode, provider_id: input.provider_id, model: input.model, text: input.text, run_id: runId },
-        (event, data) => bus.emit(event, data), fetchImpl)
-        .catch((err: unknown) => bus.emit("spark://error", { run_id: runId, message: err instanceof Error ? err.message : String(err) }));
+      // Like the desktop command: resolves when the stream ends, emits
+      // spark://error for listeners, and rejects on a real failure (not on a
+      // cancel) so the caller can show what went wrong.
+      let failure: string | null = null;
+      try {
+        await streamSummary(cfg, input.idea_id, { mode: input.mode, provider_id: input.provider_id, model: input.model, text: input.text, run_id: runId },
+          (event, data) => {
+            if (event === "spark://error" && (data as { run_id?: string })?.run_id === runId) {
+              const message = String((data as { message?: unknown }).message ?? "summary failed");
+              if (message !== "cancelled") failure = message;
+            }
+            bus.emit(event, data);
+          }, fetchImpl);
+      } catch (err) {
+        failure = err instanceof Error ? err.message : String(err);
+        bus.emit("spark://error", { run_id: runId, message: failure });
+      }
+      if (failure !== null) throw new Error(failure);
       return runId;
     },
     cancelSummarize: (runId: string) => send<void>("POST", `/api/summaries/${encodeURIComponent(runId)}/cancel`),

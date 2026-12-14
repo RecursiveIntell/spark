@@ -159,8 +159,22 @@ async fn summarize(
     if text.trim().is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "nothing to summarize");
     }
-    let Some(model) = choose_model(body.model.clone(), &provider, &settings) else {
-        return error_response(StatusCode::BAD_REQUEST, "no model selected");
+    // Same fallback as the desktop: with nothing chosen, use the provider's
+    // first listed model.
+    let model = match choose_model(body.model.clone(), &provider, &settings) {
+        Some(m) => m,
+        None => match llm::list_models(&provider).await {
+            Ok(models) => match models.into_iter().next() {
+                Some(m) => m.id,
+                None => {
+                    return error_response(
+                        StatusCode::BAD_REQUEST,
+                        "no model available — install one in Ollama or set a model",
+                    )
+                }
+            },
+            Err(err) => return error_response(StatusCode::BAD_GATEWAY, &err.to_string()),
+        },
     };
 
     let run_id = body
@@ -200,6 +214,15 @@ async fn summarize(
         )
         .await;
         match result {
+            Ok(out) if !cancel_flag.load(Ordering::Relaxed) && out.content.trim().is_empty() => {
+                // The desktop refuses to save an empty summary; so does the phone.
+                let data = serde_json::to_string(&ErrorEvent {
+                    run_id: &run_for_task,
+                    message: "Model returned no summary text; nothing was saved",
+                })
+                .unwrap_or_default();
+                let _ = tx.send(Event::default().event("spark://error").data(data));
+            }
             Ok(out) if !cancel_flag.load(Ordering::Relaxed) => {
                 let latency = started.elapsed().as_millis() as i64;
                 let summary = build_summary(

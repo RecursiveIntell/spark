@@ -112,13 +112,32 @@ test("summarize routes stream events onto the bus with the client run id", async
   assert.deepEqual(events, ["token", "done"]);
 });
 
-test("a failed summary request becomes an error event, not a thrown crash", async () => {
+test("a failed summary request emits an error event and rejects with the server's reason", async () => {
   const bus = createBus();
   let msg = "";
   bus.on("spark://error", (p) => { msg = p.message; });
-  const api = createBridgeApi(cfg, (async () => new Response("{}", { status: 404 })) as typeof fetch, bus);
-  await api.summarize({ idea_id: "i", mode: "distill", run_id: "r1" });
-  assert.match(msg, /404/);
+  const api = createBridgeApi(cfg, (async () => new Response(JSON.stringify({ error: "provider is disabled" }), { status: 409 })) as typeof fetch, bus);
+  await assert.rejects(api.summarize({ idea_id: "i", mode: "distill", run_id: "r1" }), /provider is disabled/);
+  assert.equal(msg, "provider is disabled");
+});
+
+const sse = (text: string) => new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode(text)); c.close(); } });
+
+test("a summary that fails mid-stream rejects, like the desktop command", async () => {
+  const api = createBridgeApi(cfg, (async () => new Response(sse('event: spark://error\ndata: {"run_id":"r2","message":"model crashed"}\n\n'), { status: 200 })) as typeof fetch);
+  await assert.rejects(api.summarize({ idea_id: "i", mode: "distill", run_id: "r2" }), /model crashed/);
+});
+
+test("a cancelled summary resolves quietly, like the desktop command", async () => {
+  const api = createBridgeApi(cfg, (async () => new Response(sse('event: spark://error\ndata: {"run_id":"r3","message":"cancelled"}\n\n'), { status: 200 })) as typeof fetch);
+  assert.equal(await api.summarize({ idea_id: "i", mode: "distill", run_id: "r3" }), "r3");
+});
+
+test("an idea deleted elsewhere reads as null, so the editor's recovery runs", async () => {
+  const api = createBridgeApi(cfg, (async () => new Response(JSON.stringify({ error: "not found" }), { status: 404 })) as typeof fetch);
+  assert.equal(await api.getIdea("gone"), null);
+  const broken = createBridgeApi(cfg, (async () => new Response("{}", { status: 500 })) as typeof fetch);
+  await assert.rejects(broken.getIdea("x"));
 });
 
 test("WAV upload sends audio/wav with the device token and returns the transcript", async () => {

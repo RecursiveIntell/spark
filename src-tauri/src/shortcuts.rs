@@ -12,8 +12,9 @@
 //! | `dictation-hold` | start recording | stop + transcribe |
 //! | `dictation-toggle` | start, or stop if recording | — |
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -112,7 +113,14 @@ pub struct ShortcutState {
     /// True when the current recording was started by a hold shortcut and is
     /// therefore the hold shortcut's to stop.
     hold_owns_recording: bool,
+    /// A hold release that arrived with no press before it. Hyprland starts a
+    /// separate process for each edge, so on a very quick tap the release can
+    /// reach Spark first; the press that follows belongs to that tap.
+    early_release: BTreeMap<ShortcutAction, Instant>,
 }
+
+/// How long an early release cancels the press that follows it.
+const EARLY_RELEASE_WINDOW: Duration = Duration::from_millis(750);
 
 impl ShortcutState {
     pub fn new() -> Self {
@@ -131,6 +139,12 @@ impl ShortcutState {
             },
             Mode::Hold => match edge {
                 Edge::Press => {
+                    if let Some(at) = self.early_release.remove(&action) {
+                        if at.elapsed() < EARLY_RELEASE_WINDOW {
+                            // The key is already up again: a tap, not a hold.
+                            return Intent::None;
+                        }
+                    }
                     if !self.pressed.insert(action) {
                         // The chord is already down (auto-repeat); ignore it.
                         return Intent::None;
@@ -144,6 +158,7 @@ impl ShortcutState {
                 }
                 Edge::Release => {
                     if !self.pressed.remove(&action) {
+                        self.early_release.insert(action, Instant::now());
                         return Intent::None;
                     }
                     if self.hold_owns_recording {
@@ -195,6 +210,13 @@ impl ShortcutState {
     }
 }
 
+/// Serialises shortcut edges from deciding what to do until a start has
+/// finished. Each Hyprland edge arrives on its own socket connection and
+/// thread; without this, a release (or a second toggle press) handled while
+/// the start is still opening the microphone sees "not recording" and is
+/// dropped, which leaves the microphone recording.
+static EDGE_GATE: Mutex<()> = Mutex::new(());
+
 /// Shared reducer state for the whole app.
 #[derive(Clone, Default)]
 pub struct ShortcutManager(Arc<Mutex<ShortcutState>>);
@@ -241,10 +263,25 @@ pub async fn apply(
     let Some(state) = app.try_state::<AppState>() else {
         return Err("Spark is not ready".into());
     };
-    let recording = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
-    let intent = {
-        let mut reducer = manager.0.lock().map_err(|_| "shortcut state unavailable")?;
-        reducer.fold(action, edge, recording)
+    // Decide, and for a start actually start, under one gate so the next edge
+    // sees the result. No await happens while the gate is held.
+    let (intent, started) = {
+        let _gate = EDGE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        let recording = state.recording.lock().map(|g| g.is_some()).unwrap_or(false);
+        let intent = {
+            let mut reducer = manager.0.lock().map_err(|_| "shortcut state unavailable")?;
+            reducer.fold(action, edge, recording)
+        };
+        let started = if intent == Intent::StartRecording {
+            let result = crate::commands::start_dictation_inner(&state).map(|_| ());
+            if let Ok(mut reducer) = manager.0.lock() {
+                reducer.set_recording_started(action, result.is_ok());
+            }
+            Some(result)
+        } else {
+            None
+        };
+        (intent, started)
     };
 
     match intent {
@@ -260,18 +297,12 @@ pub async fn apply(
         }
         Intent::StartRecording => {
             let target = focused_window_label(app);
-            match crate::commands::start_dictation_inner(&state) {
-                Ok(_) => {
-                    if let Ok(mut reducer) = manager.0.lock() {
-                        reducer.set_recording_started(action, true);
-                    }
+            match started.unwrap_or_else(|| Err("dictation did not start".into())) {
+                Ok(()) => {
                     let _ = app.emit_to(target.as_str(), "spark://dictation-hotkey-started", ());
                     Ok("recording started".into())
                 }
                 Err(error) => {
-                    if let Ok(mut reducer) = manager.0.lock() {
-                        reducer.set_recording_started(action, false);
-                    }
                     let _ = app.emit_to(
                         target.as_str(),
                         "spark://dictation-hotkey-error",
@@ -457,6 +488,43 @@ mod tests {
         assert_eq!(
             s.fold(ShortcutAction::DictationHold, Edge::Press, false),
             Intent::None
+        );
+    }
+
+    #[test]
+    fn a_release_that_beats_its_press_cancels_that_press() {
+        let mut s = ShortcutState::new();
+        // Quick tap: the release edge is handled before the press edge.
+        assert_eq!(
+            s.fold(ShortcutAction::DictationHold, Edge::Release, false),
+            Intent::None
+        );
+        assert_eq!(
+            s.fold(ShortcutAction::DictationHold, Edge::Press, false),
+            Intent::None
+        );
+        // The next real hold works normally.
+        assert_eq!(
+            s.fold(ShortcutAction::DictationHold, Edge::Press, false),
+            Intent::StartRecording
+        );
+        s.set_recording_started(ShortcutAction::DictationHold, true);
+        assert_eq!(
+            s.fold(ShortcutAction::DictationHold, Edge::Release, true),
+            Intent::StopRecording
+        );
+    }
+
+    #[test]
+    fn an_old_stray_release_does_not_swallow_a_later_press() {
+        let mut s = ShortcutState::new();
+        s.early_release.insert(
+            ShortcutAction::DictationHold,
+            Instant::now() - EARLY_RELEASE_WINDOW - Duration::from_millis(10),
+        );
+        assert_eq!(
+            s.fold(ShortcutAction::DictationHold, Edge::Press, false),
+            Intent::StartRecording
         );
     }
 

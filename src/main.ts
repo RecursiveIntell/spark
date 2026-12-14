@@ -565,6 +565,33 @@ async function loadIdeas() {
   renderIdeas();
 }
 
+// Ideas can change on another device: on the phone while the computer sits
+// idle, or on the computer while the phone is in a pocket. Catch up when this
+// window comes back into view. The open idea is replaced only when it has no
+// unsaved edits here and nothing is running on it.
+let lastCatchUp = 0;
+async function catchUp() {
+  if (Date.now() - lastCatchUp < 2000) return;
+  lastCatchUp = Date.now();
+  try { await refreshClusters(); await loadIdeas(); } catch { return; }
+  const cur = S.current;
+  const idle = () => !S.dirty && !S.saveInFlight && !S.streaming && !voiceBusy && !S.recording;
+  if (!cur || !idle()) return;
+  const gen = S.editGen, serial = openSerial;
+  let fresh: Idea | null;
+  try { fresh = await api.getIdea(cur.id); } catch { return; }
+  // A deleted idea is handled by the save path's recovery when it is edited.
+  if (!fresh || fresh.updated_at === cur.updated_at) return;
+  if (S.current?.id !== cur.id || S.editGen !== gen || openSerial !== serial || !idle()) return;
+  S.current = fresh;
+  ($("#editor-title") as HTMLInputElement).value = fresh.title;
+  ($("#editor-body") as HTMLTextAreaElement).value = fresh.body;
+  renderPin();
+  renderTags();
+  renderIdeas();
+  try { S.summaries = await api.listSummaries(fresh.id); S.shownSummaryIdx = 0; renderDistill(); } catch { /* keep the old list */ }
+}
+
 async function openIdea(id: string) {
   try {
     await openIdeaInner(id);
@@ -2515,7 +2542,11 @@ async function initMain() {
   // Leaving the app (switching apps on a phone, closing the tab) must not lose
   // the last edits still waiting out the save delay.
   const flushOnLeave = () => { if (S.dirty) { clearTimeout(S.saveTimer); void flushSave(); } };
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushOnLeave(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") flushOnLeave();
+    else void catchUp();
+  });
+  window.addEventListener("focus", () => void catchUp());
   window.addEventListener("pagehide", flushOnLeave);
 }
 

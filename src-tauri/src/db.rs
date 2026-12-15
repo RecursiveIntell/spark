@@ -144,6 +144,25 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_summary_idea ON summary(idea_id, created_at DESC);
 
+        CREATE TABLE IF NOT EXISTS realization (
+            id TEXT PRIMARY KEY,
+            content TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            prompt_hash TEXT NOT NULL,
+            scope TEXT NOT NULL DEFAULT '{}',
+            idea_count INTEGER NOT NULL DEFAULT 0,
+            chars INTEGER NOT NULL DEFAULT 0,
+            summaries INTEGER NOT NULL DEFAULT 0,
+            truncated_input INTEGER NOT NULL DEFAULT 0,
+            tokens_in INTEGER,
+            tokens_out INTEGER,
+            latency_ms INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ok'
+        );
+        CREATE INDEX IF NOT EXISTS idx_realization_created ON realization(created_at DESC);
+
         CREATE TABLE IF NOT EXISTS provider (
             id TEXT PRIMARY KEY,
             kind TEXT NOT NULL,
@@ -179,6 +198,8 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         ",
     )?;
     seed_defaults(conn)?;
+    // "Hey Spark" (wake word) was removed; drop its settings from older databases.
+    conn.execute("DELETE FROM settings WHERE k LIKE 'wake_word%'", [])?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version < 1 {
         // Schema v1 is the CREATE TABLE IF NOT EXISTS baseline. Later migrations
@@ -246,8 +267,6 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
         ("summarize_mode_default", "distill"),
         ("follow_omarchy_theme", "1"),
         ("triage_enabled", "0"),
-        ("wake_word_enabled", "0"),
-        ("wake_word_model_path", ""),
         // Tailscale web bridge. Off by default: nothing listens on the network
         // until the operator turns it on in Settings.
         ("bridge_enabled", "0"),
@@ -527,6 +546,53 @@ impl Db {
         Ok(())
     }
 
+    // ---- realizations ----
+    pub fn insert_realization(&self, r: &Realization) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO realization (id,content,provider,model,prompt_hash,scope,idea_count,chars,summaries,truncated_input,tokens_in,tokens_out,latency_ms,created_at,status)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![
+                r.id, r.content, r.provider, r.model, r.prompt_hash, r.scope,
+                r.idea_count, r.chars, r.summaries, r.truncated_input as i64,
+                r.tokens_in, r.tokens_out, r.latency_ms, r.created_at, r.status
+            ],
+        )?;
+        Ok(())
+    }
+    pub fn list_realizations(&self) -> rusqlite::Result<Vec<Realization>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id,content,provider,model,prompt_hash,scope,idea_count,chars,summaries,truncated_input,tokens_in,tokens_out,latency_ms,created_at,status
+             FROM realization ORDER BY created_at DESC, rowid DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Realization {
+                id: r.get(0)?,
+                content: r.get(1)?,
+                provider: r.get(2)?,
+                model: r.get(3)?,
+                prompt_hash: r.get(4)?,
+                scope: r.get(5)?,
+                idea_count: r.get(6)?,
+                chars: r.get(7)?,
+                summaries: r.get(8)?,
+                truncated_input: r.get::<_, i64>(9)? != 0,
+                tokens_in: r.get(10)?,
+                tokens_out: r.get(11)?,
+                latency_ms: r.get(12)?,
+                created_at: r.get(13)?,
+                status: r.get(14)?,
+            })
+        })?;
+        rows.collect()
+    }
+    pub fn delete_realization(&self, id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM realization WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
     // ---- providers ----
     pub fn list_providers(&self) -> rusqlite::Result<Vec<Provider>> {
         let conn = self.conn();
@@ -624,11 +690,6 @@ impl Db {
             summarize_mode_default: get("summarize_mode_default", "distill")?,
             follow_omarchy_theme: get("follow_omarchy_theme", "1")? == "1",
             triage_enabled: get("triage_enabled", "0")? == "1",
-            wake_word_enabled: get("wake_word_enabled", "0")? == "1",
-            wake_word_any_voice: get("wake_word_any_voice", "0")? == "1",
-            wake_word_model_path: get("wake_word_model_path", "")
-                .ok()
-                .filter(|s| !s.is_empty()),
         })
     }
 
@@ -1037,5 +1098,48 @@ mod tests {
         db.archive_cluster("inbox").unwrap();
         let clusters = db.list_clusters().unwrap();
         assert!(clusters.iter().any(|c| c.id == "inbox"));
+    }
+
+    #[test]
+    fn realizations_round_trip_and_delete() {
+        let db = open_memory().unwrap();
+        let mk = |id: &str, created: &str| Realization {
+            id: id.into(),
+            content: format!("content {id}"),
+            provider: "ollama".into(),
+            model: "m".into(),
+            prompt_hash: "h".into(),
+            scope: r#"{"cluster_id":null,"since_days":null,"include_summaries":false,"max_ideas":60}"#.into(),
+            idea_count: 3,
+            chars: 100,
+            summaries: 0,
+            truncated_input: false,
+            tokens_in: Some(10),
+            tokens_out: Some(20),
+            latency_ms: 5,
+            created_at: created.into(),
+            status: "ok".into(),
+        };
+        db.insert_realization(&mk("a", "2026-01-01T00:00:00Z")).unwrap();
+        db.insert_realization(&mk("b", "2026-01-02T00:00:00Z")).unwrap();
+        let list = db.list_realizations().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, "b", "newest first");
+        assert_eq!(list[1].content, "content a");
+        db.delete_realization("a").unwrap();
+        assert_eq!(db.list_realizations().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn removed_wake_word_settings_are_cleaned_from_an_older_database() {
+        let db = open_memory().unwrap();
+        db.set_setting("wake_word_enabled", "1").unwrap();
+        // Re-running migrations (as on next launch) drops the removed keys.
+        {
+            let conn = db.conn();
+            init(&conn).unwrap();
+        }
+        assert!(db.raw_setting("wake_word_enabled").is_none());
+        assert!(db.raw_setting("active_provider_id").is_some());
     }
 }

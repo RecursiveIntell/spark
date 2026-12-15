@@ -31,8 +31,3 @@ export function shouldAdoptCaptureIdea(args: {
   }
   return true;
 }
-
-// Only replace a pristine preview of a saved wake note or an unbound empty box.
-export function canReceiveVoiceDraft(text: string, preview?: string, boundId?: string): boolean {
-  return boundId ? preview !== undefined && text === preview : text === "";
-}

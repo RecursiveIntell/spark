@@ -1,8 +1,9 @@
 // Spark — main application. Vanilla TS, no framework.
-import { api, bridgeReady, IS_PHONE, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, onWakePrompt, onWakeWordRecordingStarted, onWakeWordTranscribing, onWakeWordTranscribed, onWakeWordSettled, onWakeWordError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { api, bridgeReady, IS_PHONE, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
+import { wireNotebook } from "./notebook";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { createHideOnClose } from "./main-close";
-import { captureEscapeAction, shouldAdoptCaptureIdea, canReceiveVoiceDraft } from "./capture-policy";
+import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
 import { chordFromKeyEvent, formatChord, noModifiers } from "./shortcut-chord";
 import { runWithMissingSummaryRecovery, saveRetryTarget, singleFlightByKey } from "./summary-recovery";
 import { isIdeaConflict, saveConflictAction, type IdeaWrite } from "./save-conflict";
@@ -163,6 +164,7 @@ function buildMainLayout() {
       <input class="search" id="search-box" placeholder="search ideas…  (Ctrl+K)" aria-label="Search ideas (Ctrl+K)" readonly />
       <div class="spacer"></div>
       <div class="model-picker">
+        <button id="btn-notebook" disabled>Notebook AI</button>
         <select id="provider-select" title="LLM provider" aria-label="LLM provider"></select>
         <select id="model-select" title="model" aria-label="Model"></select>
         <button class="ghost icon" id="btn-settings" title="Settings" aria-label="Settings">⚙</button>
@@ -215,7 +217,7 @@ function buildMainLayout() {
       <span><span class="dot" id="status-dot"></span><span id="status-provider">…</span></span>
       <span id="status-count"></span>
       <div class="right">
-        <span id="status-wake" role="status"></span><span id="status-dictation"></span>
+        <span id="status-dictation"></span>
         <span id="privacy-state"></span>
       </div>
     </div>
@@ -330,7 +332,7 @@ function renderIdeas() {
     return;
   }
   el.innerHTML = S.ideas.map((i) => {
-    const title = (i.title === "Wake: Hey Spark" ? "" : i.title) || i.preview.slice(0, 60) || "Untitled";
+    const title = i.title || i.preview.slice(0, 60) || "Untitled";
     const tags = i.tags.slice(0, 3).map((t) => `<span class="tag-mini">${escapeHtml(t)}</span>`).join("");
     const sum = i.summary_count > 0 ? `<span class="sum-badge">✦${i.summary_count}</span>` : "";
     const active = S.current?.id === i.id;
@@ -1352,35 +1354,6 @@ async function renderSettings() {
       <div style="font-size:12px;color:var(--fg-bright)" id="dictation-info">checking…</div>
     </div>
     <div class="settings-section desktop-only">
-      <h3>Wake word</h3>
-      <div class="settings-row">
-        <label>Status</label>
-        <span id="ww-status" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
-      </div>
-      <div class="settings-row">
-        <input type="checkbox" id="ww-enabled" ${S.settings?.wake_word_enabled ? "checked" : ""} />
-        <label for="ww-enabled">Enable “Hey Spark”</label>
-      </div>
-      <div class="settings-row">
-        <input type="checkbox" id="ww-any" disabled />
-        <label for="ww-any">Allow any voice saying “Hey Spark”</label>
-      </div>
-      <div class="hint">Turn off Hey Spark to change the voice filter. Any voice includes people nearby and media playback.
-      </div>
-      <div class="settings-row">
-        <label>Enrolled template</label>
-        <span id="ww-model" style="font-family:var(--mono);font-size:11px;color:var(--fg-bright);margin-right:8px">checking…</span>
-      </div>
-      <div class="settings-row">
-        <button class="ghost" id="ww-enroll">Enroll phrase (5 × 2.5s)</button>
-      </div>
-      <div class="settings-row">
-        <button class="ghost" id="ww-start">Start listener</button>
-        <button class="ghost" id="ww-stop">Pause until restart</button>
-      </div>
-      <div style="font-size:11px;color:var(--muted)">Say “Hey Spark” and wait for Quick Capture to show Listening, then dictate a draft. Say “Hey Spark” and your note in one breath to save directly to Inbox. Speech is transcribed locally and may be misheard. When enabled, listening resumes on launch and continues in the tray. Choose Quit to exit. API keys for hosted models stay in the local database (owner-only file), not a system keyring.</div>
-    </div>
-    <div class="settings-section desktop-only">
       <h3>Phone &amp; iPad</h3>
       <div id="bridge-body" class="hint">checking…</div>
     </div>
@@ -1623,7 +1596,7 @@ async function renderSettings() {
     } finally { triage.disabled = false; }
   });
 
-  // Everything below wires the global-shortcut and wake-word sections, which
+  // Everything below wires the global-shortcut section, which
   // belong to the computer and are not rendered on a phone.
   if (IS_PHONE) return;
 
@@ -1729,96 +1702,6 @@ async function renderSettings() {
   wireRemove("remove-dh", "dictation-hold");
   wireRemove("remove-dt", "dictation-toggle");
 
-  // Wake word UI wiring
-  const wwEnabled = body.querySelector("#ww-enabled") as HTMLInputElement;
-  const wwAny = body.querySelector("#ww-any") as HTMLInputElement;
-  wwAny.addEventListener("change", async () => {
-    wwAny.disabled = wwEnabled.disabled = true;
-    try {
-      const current = await api.wakeWordStatus();
-      await api.wakeWordSetConfig({ ...current, any_voice: wwAny.checked });
-    } catch (err) { toast(`Could not change voice filter: ${err}`, true); }
-    finally { wwEnabled.disabled = false; await updateWakeWordStatus(); }
-  });
-  wwEnabled.addEventListener("change", async () => {
-    try {
-      // Persist via the plain settings key AND sync the live manager.
-      wwEnabled.disabled = wwAny.disabled = true;
-      const current = await api.wakeWordStatus();
-      await api.wakeWordSetConfig({ ...current, enabled: wwEnabled.checked });
-      // Re-read from DB so the checkbox reflects persisted truth, not hope.
-      S.settings = await api.getSettings();
-      wwEnabled.checked = !!S.settings.wake_word_enabled;
-      toast(`wake word ${S.settings.wake_word_enabled ? "enabled" : "disabled"}`);
-      await updateWakeWordStatus();
-    } catch (err) {
-      S.settings = await api.getSettings().catch(() => S.settings);
-      wwEnabled.checked = !!S.settings?.wake_word_enabled;
-      toast(`could not save wake word setting: ${err}`, true);
-    } finally { wwEnabled.disabled = false; await updateWakeWordStatus(); }
-  });
-
-  body.querySelector("#ww-enroll")!.addEventListener("click", async () => {
-    const btn = body.querySelector("#ww-enroll") as HTMLButtonElement;
-    btn.disabled = true;
-    try {
-      toast("Recording 5 samples (2.5s each). Say the phrase once per sample.");
-      const msg = await api.wakeWordEnrollRecord(5, "Hey Spark");
-      toast(msg);
-      S.settings = await api.getSettings();
-      await updateWakeWordStatus();
-    } catch (err) {
-      toast(`enrollment failed: ${err}`, true);
-    } finally { await updateWakeWordStatus(); }
-  });
-
-  body.querySelector("#ww-start")!.addEventListener("click", async () => {
-    const btn = body.querySelector("#ww-start") as HTMLButtonElement;
-    btn.disabled = true;
-    try {
-      const msg = await api.wakeWordStart();
-      toast(msg);
-      await updateWakeWordStatus();
-    } catch (err) {
-      toast(`start failed: ${err}`, true);
-    } finally { await updateWakeWordStatus(); }
-  });
-
-  body.querySelector("#ww-stop")!.addEventListener("click", async () => {
-    const btn = body.querySelector("#ww-stop") as HTMLButtonElement;
-    btn.disabled = true;
-    try {
-      const msg = await api.wakeWordStop();
-      toast(msg);
-      await updateWakeWordStatus();
-    } catch (err) {
-      toast(`stop failed: ${err}`, true);
-    } finally { await updateWakeWordStatus(); }
-  });
-
-  async function updateWakeWordStatus() {
-    try {
-      const status = await api.wakeWordStatus();
-      const statusEl = body.querySelector("#ww-status") as HTMLElement;
-      const modelEl = body.querySelector("#ww-model") as HTMLElement;
-      const enabledEl = body.querySelector("#ww-enabled") as HTMLInputElement;
-      const idle = status.state === "Idle";
-      wwAny.checked = status.any_voice;
-      wwAny.disabled = status.enabled || !idle;
-      $("#status-wake").textContent = idle ? "" : `Voice: ${status.state}`;
-      statusEl.textContent = idle ? (status.enabled ? "Paused until restart" : "Off") : status.state;
-      (body.querySelector("#ww-start") as HTMLButtonElement).disabled = !idle || (!status.any_voice && !status.has_model) || !status.enabled;
-      (body.querySelector("#ww-stop") as HTMLButtonElement).disabled = idle;
-      (body.querySelector("#ww-enroll") as HTMLButtonElement).disabled = !idle;
-      modelEl.textContent = status.has_model 
-        ? (status.model_path ? status.model_path.split("/").pop()! : "enrolled") 
-        : "not enrolled";
-      // Only sync the checkbox from the persisted setting, never from manager state.
-      if (S.settings) enabledEl.checked = !!S.settings.wake_word_enabled;
-    } catch { $("#ww-status").textContent = "Status unavailable"; }
-  }
-
-  await updateWakeWordStatus();
 }
 
 async function refreshProviders() {
@@ -1859,7 +1742,6 @@ function buildCaptureLayout() {
         <span class="hint">Esc saves to Inbox and closes</span>
         <button id="cap-close" title="Save draft and close" aria-label="Save draft and close">×</button>
       </div>
-      <div id="wake-prompt" role="status" aria-live="polite" hidden></div>
       <textarea class="capture-body" id="capture-text" aria-label="Quick capture text" placeholder="Type a note or use the mic, then click Capture…"></textarea>
       <div class="capture-actions">
         <button class="icon btn-mic" id="cap-mic" title="Dictate" aria-label="Dictate">🎙</button>
@@ -1874,55 +1756,11 @@ function buildCaptureLayout() {
   const ta = $("#capture-text") as HTMLTextAreaElement;
   ta.focus();
   watchMicButton($("#cap-mic"));
-  const prompt = $("#wake-prompt");
-  let preview: string | undefined;
-  let receiving = false;
-  function clearPrompt() {
-    prompt.hidden = true;
-    preview = undefined;
-    receiving = false;
-  }
-  ta.addEventListener("input", clearPrompt);
-  void onWakePrompt(p => {
-    if (capSaving || capRecording) return;
-    const available = canReceiveVoiceDraft(ta.value, preview, ta.dataset.ideaId);
-    const show = (message: string) => {
-      prompt.hidden = false;
-      prompt.textContent = message;
-      prompt.dataset.phase = p.phase;
-    };
-    if (p.phase === "saved") {
-      receiving = false;
-      if (!available) { show("Voice note saved to Inbox. Your draft is unchanged."); return; }
-      ta.value = p.text;
-      ta.dataset.ideaId = p.id;
-      ta.dataset.ideaUpdatedAt = p.updated;
-      preview = p.text;
-      show("Saved to Inbox · Edit below or press Esc to close");
-    } else if (p.phase === "listening") {
-      receiving = available;
-      if (!available) { show("Draft already open. Save it before dictating a new note."); return; }
-      ta.value = "";
-      delete ta.dataset.ideaId;
-      delete ta.dataset.ideaUpdatedAt;
-      preview = undefined;
-      show("Listening… Say your note now");
-    } else if (!receiving || !available) return;
-    else if (p.phase === "transcribing") show("Transcribing locally…");
-    else {
-      receiving = false;
-      if (p.phase === "draft") {
-        ta.value = p.text;
-        show("Draft ready · Review and save");
-      } else show(p.phase === "quiet" ? "No note heard. Type or tap the mic to try again." : "Transcription failed. Try the mic again.");
-    }
-    ta.focus();
-  });
+
 
   // An empty box is not bound to any note: closing it must not leave the
   // next capture pointed at an older idea.
   async function hideEmptyCapture() {
-    clearPrompt();
     delete ta.dataset.ideaId;
     delete ta.dataset.ideaUpdatedAt;
     await api.hideCapture();
@@ -1938,7 +1776,7 @@ function buildCaptureLayout() {
       return;
     }
     const text = ta.value;
-    if (!text.trim() || (!andSummarize && text === preview)) {
+    if (!text.trim()) {
       ta.value = "";
       await hideEmptyCapture();
       return true;
@@ -1976,7 +1814,6 @@ function buildCaptureLayout() {
         const idea = await api.createIdea({ cluster_id: "inbox", body: text, source: "hotkey" });
         id = idea.id;
       }
-      clearPrompt();
       // A failed focus/hide/notification must not re-insert a committed note.
       ta.value = "";
       delete ta.dataset.ideaId;
@@ -2009,7 +1846,7 @@ function buildCaptureLayout() {
   $("#cap-save").addEventListener("click", () => {
     if (!ta.value.trim()) {
       ta.focus();
-      toast(receiving ? "Wait for your dictation to finish." : "Type or dictate a note first.");
+      toast("Type or dictate a note first.");
       return;
     }
     void saveCapture(false);
@@ -2129,7 +1966,6 @@ function buildCaptureLayout() {
       incomingIdeaId: d.idea_id,
       storedBody: idea.body,
     })) return;
-    clearPrompt();
     ta.value = idea.body;
     ta.dataset.ideaId = idea.id;
     ta.dataset.ideaUpdatedAt = idea.updated_at;
@@ -2212,25 +2048,6 @@ async function initMain() {
     $("#status-dictation").textContent = "";
     toast(`dictation shortcut: ${message}`, true);
   });
-  // The "Hey Spark" listener runs on the computer; its status means nothing on a phone.
-  const showVoiceState = IS_PHONE ? async () => {} : async () => {
-    try {
-      const { state, enabled } = await api.wakeWordStatus();
-      $("#status-wake").textContent = state === "Idle" ? (enabled ? "Voice paused" : "") : `Voice: ${state}`;
-      const status = document.getElementById("ww-status");
-      if (status && state !== "Idle") status.textContent = state;
-    } catch { $("#status-wake").textContent = "Voice status unavailable"; }
-  };
-  void onWakeWordRecordingStarted(() => void showVoiceState());
-  void onWakeWordTranscribing(() => void showVoiceState());
-  void onWakeWordSettled(() => void showVoiceState());
-  void onWakeWordTranscribed(() => toast("Voice note saved to Inbox"));
-  void onWakeWordError((message) => {
-    void showVoiceState();
-    toast(`wake word: ${message}`, true);
-  });
-  void showVoiceState();
-
   // streaming events
   let frame = 0;
   await onToken((t) => {
@@ -2405,6 +2222,7 @@ async function initMain() {
       if (path !== "cancelled") toast(`exported → ${path}`);
     } catch (err) { toast(`export failed: ${err}`, true); }
   });
+  await wireNotebook($("#btn-notebook"), () => ({ clusters: S.clusters, active: S.activeCluster, provider: S.providers.find(p => p.id === S.settings?.active_provider_id)?.name }));
   $("#btn-settings").addEventListener("click", () => void openSettings());
   $("#settings-close").addEventListener("click", closeSettings);
   $("#settings-done").addEventListener("click", closeSettings);

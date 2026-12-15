@@ -64,10 +64,6 @@ Click the microphone button to record, then click again to stop and transcribe. 
 
 **Suggest kind** is off by default. Enable it in **Settings → Optional tools** to request a local suggestion for a note.
 
-## Enrolled voice
-
-Say ‘Hey Spark’ followed by your note. Wake capture uses an enrolled spectral template and can miss or mishear speech; automated tests do not establish accuracy for your voice or room.
-
 ## Capture
 
 - In-app: **Ctrl+N** or the `+` button.

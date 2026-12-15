@@ -98,9 +98,6 @@ pub struct Settings {
     pub summarize_mode_default: String,
     pub follow_omarchy_theme: bool,
     pub triage_enabled: bool,
-    pub wake_word_enabled: bool,
-    pub wake_word_any_voice: bool,
-    pub wake_word_model_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +129,69 @@ pub struct StreamDone {
 pub struct StreamError {
     pub run_id: String,
     pub message: String,
+}
+
+// ---- realizations: a model reads across notes and reports what stands out ----
+
+/// What the model is allowed to read. Every field is optional so the caller can
+/// narrow what it sees; the model never reads anything outside this scope.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct RealizeScope {
+    /// Optional question; absent means a cross-note distillation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// A cluster id, or None for every note.
+    pub cluster_id: Option<String>,
+    /// Only notes updated within this many days. None = all time.
+    pub since_days: Option<i64>,
+    /// Also include each note's latest summary.
+    pub include_summaries: bool,
+    /// Most notes to read. None = the default cap.
+    pub max_ideas: Option<i64>,
+}
+
+/// What a run would read, shown before running so the operator can see the scope.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RealizePreview {
+    /// Notes the model will actually read.
+    pub idea_count: i64,
+    /// Notes that match the scope before the note or size limit.
+    pub total_notes: i64,
+    /// Notes left out by the limit.
+    pub excluded: i64,
+    /// Characters of input text.
+    pub chars: i64,
+    /// Summaries that will be included.
+    pub summaries: i64,
+    /// True when not all matching notes were included.
+    pub truncated_input: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Realization {
+    pub id: String,
+    pub content: String,
+    pub provider: String,
+    pub model: String,
+    pub prompt_hash: String,
+    /// JSON of the RealizeScope that produced this. Records what the model saw.
+    pub scope: String,
+    pub idea_count: i64,
+    pub chars: i64,
+    pub summaries: i64,
+    pub truncated_input: bool,
+    pub tokens_in: Option<i64>,
+    pub tokens_out: Option<i64>,
+    pub latency_ms: i64,
+    pub created_at: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealizeDone {
+    pub run_id: String,
+    pub realization: Realization,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

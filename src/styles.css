@@ -431,6 +431,13 @@ select option { background: var(--bg-darker); color: var(--fg); }
 }
 .dialog-body { padding: 14px 16px; overflow-y: auto; }
 .dialog-footer { padding: 12px 16px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; }
+.notebook-dialog:not([open]) { display: none; }
+.notebook-dialog { width: min(44rem, calc(100vw - 24px)); margin: auto; color: var(--fg); }
+.notebook-dialog::backdrop { background: #0008; }
+.notebook-body label:not([hidden]) { display: grid; gap: 4px; margin-block: 8px; }
+.notebook-body :is(select, textarea) { width: 100%; }
+#nb-output { white-space: pre-wrap; overflow-wrap: anywhere; }
+#btn-notebook { white-space: nowrap; }
 
 /* search palette */
 .search-input { width: 100%; font-size: 14px; padding: 12px 16px; border-radius: 10px 10px 0 0; border: none; border-bottom: 1px solid var(--border); }
@@ -698,18 +705,6 @@ button:focus-visible, select:focus-visible, input:focus-visible, textarea:focus-
 }
 @media (max-width: 530px) { #mode-options { left: auto; right: -10px; transform: none; } }
 
-#wake-prompt {
-  padding: 9px 12px;
-  border: 1px solid var(--accent);
-  border-radius: 8px;
-  color: var(--fg-bright);
-  font-size: 13px;
-  line-height: 1.4;
-}
-#wake-prompt[data-phase="listening"]::before {
-  content: "● ";
-  color: var(--accent);
-}
 
 
 /* ---------------------------------------------------------------------------

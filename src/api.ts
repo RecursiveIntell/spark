@@ -56,7 +56,6 @@ export interface Settings {
   active_provider_id: string; active_model: string; active_cluster_id: string | null;
   summarize_mode_default: string; follow_omarchy_theme: boolean;
   triage_enabled: boolean;
-  wake_word_enabled: boolean; wake_word_model_path: string | null;
 }
 
 export interface PairingRequestView { id: string; code: string; label: string; expires_in_secs: number; }
@@ -80,14 +79,6 @@ export interface DictationStatus {
   recording: boolean; transcribing: boolean; recorder_available: boolean; transcriber_available: boolean;
 }
 
-export interface WakeWordStatus {
-  any_voice: boolean;
-  enabled: boolean; state: string; wake_word: string;
-  silence_timeout_secs: number; min_duration_secs: number; max_duration_secs: number;
-  energy_threshold: number; min_trigger_frames: number;
-  has_model: boolean; model_path: string | null;
-}
-
 // Advisory capture-kind cascade. NEVER auto-mutates an idea; UI must offer Dismiss.
 // serde_json::Map<string,f64> arrives as a plain object keyed by option id.
 export interface DecisionOutcome {
@@ -100,7 +91,16 @@ export interface TriageResult {
   first: DecisionOutcome; second: DecisionOutcome | null;
 }
 
+export interface NotebookScope { cluster_id: string | null; question?: string; }
+export interface NotebookPreview { idea_count: number; total_notes: number; excluded: number; truncated_input: boolean; }
+export interface NotebookResult { id: string; content: string; idea_count: number; truncated_input: boolean; status: string; scope: string; }
+export interface NotebookRequest { scope: NotebookScope; run_id: string; }
+
 const tauriApi = {
+  notebookPreview: (scope: NotebookScope) => invoke<NotebookPreview>("realize_scope_preview", { scope }),
+  runNotebook: (input: NotebookRequest) => invoke<string>("realize", { input }),
+  cancelNotebook: (runId: string) => invoke<void>("cancel_realize", { runId }),
+  notebookHistory: () => invoke<NotebookResult[]>("list_realizations"),
   listClusters: () => invoke<Cluster[]>("list_clusters"),
   createCluster: (name: string, color?: string, description?: string) =>
     invoke<Cluster>("create_cluster", { name, color, description }),
@@ -144,14 +144,6 @@ const tauriApi = {
   startDictation: () => invoke<{ recording: boolean }>("start_dictation"),
   stopDictation: () => invoke<{ text: string; duration_secs: number }>("stop_dictation"),
   cancelDictation: () => invoke<void>("cancel_dictation"),
-
-  // Wake word detection
-  wakeWordStart: () => invoke<string>("wake_word_start"),
-  wakeWordStop: () => invoke<string>("wake_word_stop"),
-  wakeWordStatus: () => invoke<WakeWordStatus>("wake_word_status"),
-  wakeWordSetConfig: (config: WakeWordStatus) => invoke<string>("wake_word_set_config", { config }),
-  wakeWordEnroll: (modelPath: string, wakeWord: string, samplePaths: string[]) => invoke<string>("wake_word_enroll", { modelPath, wakeWord, samplePaths }),
-  wakeWordEnrollRecord: (count: number, wakeWord: string) => invoke<string>("wake_word_enroll_record", { count, wakeWord }),
 
   // Unified global shortcuts (quick capture + dictation)
   configureGlobalShortcut: (action: string) => invoke<string>("configure_global_shortcut", { action }),
@@ -377,6 +369,16 @@ export interface StreamToken { run_id: string; delta: string; }
 export interface StreamDone { run_id: string; summary: Summary; }
 export interface StreamError { run_id: string; message: string; }
 
+export function onNotebookToken(fn: (t: StreamToken) => void) {
+  return listen<StreamToken>("spark://realize-token", (e) => fn(e.payload));
+}
+export function onNotebookDone(fn: (d: { run_id: string; realization: NotebookResult }) => void) {
+  return listen<{ run_id: string; realization: NotebookResult }>("spark://realize-done", (e) => fn(e.payload));
+}
+export function onNotebookError(fn: (e: StreamError) => void) {
+  return listen<StreamError>("spark://realize-error", (e) => fn(e.payload));
+}
+
 export function onToken(fn: (t: StreamToken) => void): Promise<UnlistenFn> {
   return listen<StreamToken>("spark://token", (e) => fn(e.payload));
 }
@@ -416,26 +418,4 @@ export function onDictationHotkeyStopped(fn: (result: DictationHotkeyResult) => 
 }
 export function onDictationHotkeyError(fn: (message: string) => void): Promise<UnlistenFn> {
   return listen<string>("spark://dictation-hotkey-error", (e) => fn(e.payload), thisWindow());
-}
-type WakePrompt = {
-  phase: "listening" | "transcribing" | "quiet" | "failed" | "draft"; text: string;
-} | { phase: "saved"; text: string; id: string; updated: string };
-export function onWakePrompt(fn: (prompt: WakePrompt) => void): Promise<UnlistenFn> {
-  return listen<WakePrompt>("spark://wake-prompt", e => fn(e.payload), thisWindow());
-}
-export function onWakeWordRecordingStarted(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://wake-word-recording-started", () => fn(), thisWindow());
-}
-export function onWakeWordTranscribing(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://wake-word-transcribing", () => fn(), thisWindow());
-}
-export function onWakeWordTranscribed(fn: (text: string) => void): Promise<UnlistenFn> {
-  return listen<string>("spark://wake-word-transcribed", (e) => fn(e.payload), thisWindow());
-}
-export function onWakeWordError(fn: (message: string) => void): Promise<UnlistenFn> {
-  return listen<string>("spark://wake-word-error", (e) => fn(e.payload), thisWindow());
-}
-
-export function onWakeWordSettled(fn: () => void): Promise<UnlistenFn> {
-  return listen("spark://wake-word-settled", () => fn(), thisWindow());
 }

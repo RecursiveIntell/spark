@@ -285,7 +285,11 @@ pub fn router_with_ui(
         .merge(crate::bridge_dictation::dictation_routes::<BridgeState>())
         .merge(
             crate::bridge_summarize::summary_routes()
-                .with_state((db, crate::bridge_summarize::SummaryRuns::default())),
+                .with_state((db.clone(), crate::bridge_summarize::SummaryRuns::default())),
+        )
+        .merge(
+            crate::bridge_realize::realize_routes()
+                .with_state((db, crate::bridge_realize::RealizeRuns::default())),
         )
         .layer(middleware::from_fn_with_state(state.clone(), require_device));
     Router::new()
@@ -1172,7 +1176,7 @@ mod tests {
         let db = test_db();
         db.set_setting("bridge_enabled", "1").unwrap();
         let app = router(state_with("ipad", "tok"), db.clone());
-        for key in ["bridge_enabled", "bridge_bind", "follow_omarchy_theme", "wake_word_model_path"] {
+        for key in ["bridge_enabled", "bridge_bind", "follow_omarchy_theme", "bridge_port"] {
             let resp = app
                 .clone()
                 .oneshot(sign(put_json(&format!("/api/settings/{key}"), r#"{"value":"0"}"#)))
@@ -1332,6 +1336,127 @@ mod tests {
             let resp = app.clone().oneshot(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{m} {uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn realize_routes_require_a_signed_device() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        for (m, uri) in [
+            ("GET", "/api/realizations"),
+            ("POST", "/api/realizations/preview"),
+            ("POST", "/api/realizations/run"),
+            ("DELETE", "/api/realizations/some-id"),
+            ("POST", "/api/realizations/some-id/cancel"),
+        ] {
+            // token present, no signature
+            let req = Request::builder()
+                .method(m)
+                .uri(uri)
+                .header(header::AUTHORIZATION, "Bearer tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{m} {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn realize_preview_reports_what_would_be_read() {
+        let db = test_db();
+        db.create_idea(Some("inbox"), "One", "first body", &[], "app").unwrap();
+        db.create_idea(Some("inbox"), "Two", "second body", &[], "app").unwrap();
+        let app = router(state_with("ipad", "tok"), db);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/realizations/preview")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"max_ideas":1}"#))
+            .unwrap();
+        let resp = app.oneshot(sign(req)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v["idea_count"], 1);
+        assert_eq!(v["total_notes"], 2);
+        assert_eq!(v["excluded"], 1);
+        assert_eq!(v["truncated_input"], true);
+        assert!(v["chars"].as_i64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn realize_preview_rejects_an_unknown_cluster() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/realizations/preview")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"cluster_id":"nope"}"#))
+            .unwrap();
+        assert_eq!(status(app, sign(req)).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn realize_run_with_no_notes_in_scope_is_refused() {
+        let app = router(state_with("ipad", "tok"), test_db());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/realizations/run")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"scope":{}}"#))
+            .unwrap();
+        assert_eq!(status(app, sign(req)).await, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn realizations_can_be_listed_and_deleted() {
+        let db = test_db();
+        db.insert_realization(&crate::models::Realization {
+            id: "r1".into(),
+            content: "a realization".into(),
+            provider: "p".into(),
+            model: "m".into(),
+            prompt_hash: "h".into(),
+            scope: "{}".into(),
+            idea_count: 2,
+            chars: 10,
+            summaries: 0,
+            truncated_input: false,
+            tokens_in: None,
+            tokens_out: None,
+            latency_ms: 5,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            status: "ok".into(),
+        })
+        .unwrap();
+        let app = router(state_with("ipad", "tok"), db);
+        let list = Request::builder()
+            .uri("/api/realizations")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(sign(list)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json_body(resp).await;
+        assert_eq!(v[0]["id"], "r1");
+        assert_eq!(v[0]["content"], "a realization");
+
+        let del = Request::builder()
+            .method("DELETE")
+            .uri("/api/realizations/r1")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(sign(del)).await.unwrap().status(), StatusCode::NO_CONTENT);
+        let list = Request::builder()
+            .uri("/api/realizations")
+            .header(header::AUTHORIZATION, "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let v = json_body(app.oneshot(sign(list)).await.unwrap()).await;
+        assert_eq!(v.as_array().unwrap().len(), 0);
     }
 
     async fn status(app: Router, req: Request) -> StatusCode {

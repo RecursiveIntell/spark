@@ -314,9 +314,6 @@ mod tests {
             summarize_mode_default: "distill".into(),
             follow_omarchy_theme: false,
             triage_enabled: false,
-            wake_word_enabled: false,
-            wake_word_any_voice: false,
-            wake_word_model_path: None,
         }
     }
 

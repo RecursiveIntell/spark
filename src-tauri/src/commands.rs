@@ -4,7 +4,6 @@ use crate::llm::{self, ChatRequest};
 use crate::models::*;
 use crate::prompts;
 use crate::theme;
-use crate::wake_word::WakeWordManager;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -22,8 +21,6 @@ pub struct AppState {
     pub global_shortcuts: crate::global_shortcuts::GlobalShortcuts,
     /// Single owner of shortcut dispatch semantics (hold/toggle rules).
     pub shortcuts: crate::shortcuts::ShortcutManager,
-    /// Wake-word detection with VAD.
-    pub wake_word: crate::wake_word::WakeWordManager,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -263,17 +260,7 @@ pub fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 #[tauri::command]
 pub fn set_setting(state: State<'_, AppState>, key: String, value: String) -> CmdResult<()> {
-    if key == "wake_word_enabled" || key == "wake_word_any_voice" {
-        return Err("Use wake_word_set_config to change the listener".into());
-    }
     state.db.set_setting(&key, &value).map_err(e)?;
-    if key == "wake_word_model_path" {
-        state.wake_word.set_model_path(if value.is_empty() {
-            None
-        } else {
-            Some(std::path::PathBuf::from(value))
-        });
-    }
     Ok(())
 }
 #[tauri::command]
@@ -590,6 +577,212 @@ pub fn cancel_summarize(state: State<'_, AppState>, run_id: String) -> CmdResult
     Ok(())
 }
 
+// ---- realizations: cross-note synthesis ----
+#[derive(Deserialize)]
+pub struct RealizeRequest {
+    #[serde(default)]
+    pub scope: crate::models::RealizeScope,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    /// Caller-generated id so stream events can be matched before the command resolves.
+    pub run_id: Option<String>,
+}
+
+/// What the model would read for this scope, before any run.
+#[tauri::command]
+pub fn realize_scope_preview(
+    state: State<'_, AppState>,
+    scope: crate::models::RealizeScope,
+) -> CmdResult<crate::models::RealizePreview> {
+    let input = crate::realize::build_input(&state.db, &scope).map_err(e)?;
+    Ok(input.preview())
+}
+
+#[tauri::command]
+pub fn list_realizations(state: State<'_, AppState>) -> CmdResult<Vec<crate::models::Realization>> {
+    state.db.list_realizations().map_err(e)
+}
+
+#[tauri::command]
+pub fn delete_realization(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.db.delete_realization(&id).map_err(e)
+}
+
+#[tauri::command]
+pub fn cancel_realize(state: State<'_, AppState>, run_id: String) -> CmdResult<()> {
+    if let Ok(cancels) = state.cancels.lock() {
+        if let Some(flag) = cancels.get(&run_id) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+/// Have the model read across notes (within `scope`) and report what stands out.
+/// Streams tokens on `spark://realize-token`, the saved record on
+/// `spark://realize-done`, and failures on `spark://realize-error`.
+#[tauri::command]
+pub async fn realize(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: RealizeRequest,
+) -> CmdResult<String> {
+    let settings = state.db.get_settings().map_err(e)?;
+    let provider_id = input
+        .provider_id
+        .unwrap_or_else(|| settings.active_provider_id.clone());
+    let provider = state
+        .db
+        .get_provider(&provider_id)
+        .map_err(e)?
+        .ok_or("provider not found")?;
+    if !provider.enabled {
+        return Err("provider is disabled".into());
+    }
+    let built = crate::realize::build_input(&state.db, &input.scope).map_err(e)?;
+    if built.idea_count == 0 {
+        return Err("no notes to read in that scope".into());
+    }
+    let text = crate::realize::request_text(&built, &input.scope);
+
+    let mut model = choose_model(input.model, &provider, &settings);
+    let run_id = input
+        .run_id
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut runs = state.cancels.lock().map_err(e)?;
+        if runs.contains_key(&run_id) {
+            return Err("realize run already active".into());
+        }
+        runs.insert(run_id.clone(), cancel_flag.clone());
+    }
+
+    if model.is_none() {
+        let list_future = llm::list_models(&provider);
+        tokio::pin!(list_future);
+        let listed = loop {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+                let _ = app.emit(
+                    "spark://realize-error",
+                    StreamError {
+                        run_id: run_id.clone(),
+                        message: "cancelled".into(),
+                    },
+                );
+                return Ok(run_id);
+            }
+            tokio::select! {
+                result = &mut list_future => break result,
+                _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {}
+            }
+        };
+        match listed {
+            Ok(models) => model = models.first().map(|m| m.id.clone()),
+            Err(err) => {
+                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+                return Err(err.to_string());
+            }
+        }
+    }
+    let model = match model {
+        Some(m) => m,
+        None => {
+            state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+            return Err("no model available — install one in Ollama or set a model".into());
+        }
+    };
+
+    let req = ChatRequest {
+        system: prompts::notebook_prompt(input.scope.question.is_some()),
+        user: text,
+        model: model.clone(),
+        temperature: 0.4,
+    };
+    let app2 = app.clone();
+    let rid = run_id.clone();
+    let start = std::time::Instant::now();
+    let result = llm::chat(
+        &provider,
+        &req,
+        move |delta| {
+            let _ = app2.emit(
+                "spark://realize-token",
+                StreamToken {
+                    run_id: rid.clone(),
+                    delta: delta.to_string(),
+                },
+            );
+        },
+        || cancel_flag.load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .await;
+    if let Ok(mut cancels) = state.cancels.lock() {
+        cancels.remove(&run_id);
+    }
+    let latency = start.elapsed().as_millis() as i64;
+
+    match result {
+        Ok(out) => {
+            if out.content.trim().is_empty() {
+                let _ = app.emit(
+                    "spark://realize-error",
+                    StreamError {
+                        run_id: run_id.clone(),
+                        message: "Model returned no realizations; nothing was saved".into(),
+                    },
+                );
+                return Err("Model returned no realizations; nothing was saved".into());
+            }
+            let realization = crate::realize::build_realization(
+                &provider,
+                model,
+                &input.scope,
+                &built,
+                crate::realize::Generation {
+                    content: out.content,
+                    tokens_in: out.tokens_in,
+                    tokens_out: out.tokens_out,
+                    latency_ms: latency,
+                    truncated: out.truncated,
+                },
+            );
+            state.db.insert_realization(&realization).map_err(e)?;
+            let _ = app.emit(
+                "spark://realize-done",
+                crate::models::RealizeDone {
+                    run_id: run_id.clone(),
+                    realization,
+                },
+            );
+            Ok(run_id)
+        }
+        Err(llm::LlmError::Cancelled) => {
+            let _ = app.emit(
+                "spark://realize-error",
+                StreamError {
+                    run_id: run_id.clone(),
+                    message: "cancelled".into(),
+                },
+            );
+            Ok(run_id)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            let _ = app.emit(
+                "spark://realize-error",
+                StreamError {
+                    run_id: run_id.clone(),
+                    message: msg.clone(),
+                },
+            );
+            Err(msg)
+        }
+    }
+}
+
 // ---- export ----
 /// The slug and short id used to name an export. Shared by the desktop file
 /// and the phone download, so both get the same name.
@@ -718,7 +911,6 @@ pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult
 
 // ---- dictation (STT via voxtype/parakeet on Vulkan) ----
 /// True while any dictation recording/transcription is active (manual mic or hotkey).
-/// Used by the wake-word listener to avoid starting a second pw-record on the same device.
 pub fn dictation_is_active(state: &AppState) -> bool {
     state.recording.lock().map(|g| g.is_some()).unwrap_or(false)
         || state
@@ -741,22 +933,13 @@ pub fn dictation_status(state: State<'_, AppState>) -> CmdResult<serde_json::Val
     }))
 }
 
-// Runs off the main thread: starting waits ~200ms for the wake-word
-// listener to let go of the microphone, which would otherwise freeze the UI.
 #[tauri::command(async)]
 pub fn start_dictation(state: State<'_, AppState>) -> CmdResult<serde_json::Value> {
     start_dictation_inner(&state)
 }
 
 pub fn start_dictation_inner(state: &AppState) -> CmdResult<serde_json::Value> {
-    start_dictation_with(state, || crate::stt::start().map_err(|err| err.to_string()))
-}
-
-fn start_dictation_with<F>(state: &AppState, start_recorder: F) -> CmdResult<serde_json::Value>
-where
-    F: FnOnce() -> Result<crate::stt::Recording, String>,
-{
-    let guard = state.recording.lock().map_err(e)?;
+    let mut guard = state.recording.lock().map_err(e)?;
     if state
         .dictation_transcribing
         .load(std::sync::atomic::Ordering::Acquire)
@@ -764,36 +947,9 @@ where
         return Err("dictation transcription is still finishing".into());
     }
     if guard.is_some() {
-        state.wake_word.set_yield_mic(true);
         return Err("already recording".into());
     }
-    if state.wake_word.is_capturing() {
-        return Err("wake-word capture is in progress — wait until it finishes".into());
-    }
-    if state.wake_word.is_enrolling() {
-        return Err("wake-word enrollment is using the microphone".into());
-    }
-    state.wake_word.reserve_dictation()?;
-    drop(guard);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while state.wake_word.mic_is_open() {
-        if std::time::Instant::now() >= deadline {
-            state.wake_word.set_yield_mic(false);
-            return Err("Listener did not release the microphone".into());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let mut guard = state.recording.lock().map_err(|err| {
-        state.wake_word.set_yield_mic(false);
-        e(err)
-    })?;
-    let rec = match start_recorder() {
-        Ok(rec) => rec,
-        Err(err) => {
-            state.wake_word.set_yield_mic(false);
-            return Err(err);
-        }
-    };
+    let rec = crate::stt::start().map_err(|err| err.to_string())?;
     *guard = Some(rec);
     Ok(serde_json::json!({"recording": true}))
 }
@@ -801,7 +957,6 @@ where
 struct TranscribingGuard<'a>(&'a AppState);
 impl Drop for TranscribingGuard<'_> {
     fn drop(&mut self) {
-        self.0.wake_word.set_yield_mic(false);
         self.0
             .dictation_transcribing
             .store(false, std::sync::atomic::Ordering::Release);
@@ -834,7 +989,6 @@ pub fn cancel_dictation(state: State<'_, AppState>) -> CmdResult<()> {
     let rec = state.recording.lock().map_err(e)?.take();
     if let Some(rec) = rec {
         rec.discard();
-        state.wake_word.set_yield_mic(false);
     }
     Ok(())
 }
@@ -859,13 +1013,9 @@ pub fn hide_capture(app: AppHandle) -> CmdResult<()> {
 /// Called by the main window once it has saved, after a quit request.
 #[tauri::command]
 pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    if dictation_is_active(&state)
-        || state.wake_word.is_capturing()
-        || state.wake_word.is_enrolling()
-    {
+    if dictation_is_active(&state) {
         return Err("Finish the voice recording before quitting".into());
     }
-    state.wake_word.stop().await?;
     app.exit(0);
     Ok(())
 }
@@ -1049,119 +1199,6 @@ pub fn bridge_deny_request(id: String) -> bool {
     crate::bridge_control::deny_request(&id)
 }
 
-// ---- wake-word detection ----
-#[tauri::command]
-pub async fn wake_word_start(state: State<'_, AppState>, app: AppHandle) -> CmdResult<String> {
-    WakeWordManager::start(app, state.wake_word.clone()).await
-}
-
-#[tauri::command]
-pub async fn wake_word_stop(state: State<'_, AppState>) -> CmdResult<String> {
-    state.wake_word.stop().await
-}
-
-#[tauri::command]
-pub fn wake_word_status(state: State<'_, AppState>) -> crate::wake_word::WakeWordStatus {
-    state.wake_word.status()
-}
-
-#[tauri::command]
-pub async fn wake_word_set_config(
-    state: State<'_, AppState>,
-    app: AppHandle,
-    config: crate::wake_word::WakeWordConfig,
-) -> CmdResult<String> {
-    let previous = state.wake_word.config();
-    let was_running = state.wake_word.state() != crate::wake_word::WakeWordState::Idle;
-    // Speaker policy is opt-in. Never change it underneath a live capture.
-    if config.any_voice != previous.any_voice {
-        if previous.enabled || config.enabled || was_running || state.wake_word.is_enrolling() {
-            return Err("Disable Hey Spark before changing the voice filter".into());
-        }
-        state
-            .db
-            .set_setting(
-                "wake_word_any_voice",
-                if config.any_voice { "1" } else { "0" },
-            )
-            .map_err(e)?;
-        state
-            .wake_word
-            .set_config(crate::wake_word::WakeWordConfig {
-                any_voice: config.any_voice,
-                ..previous
-            });
-        return Ok("Voice filter updated".into());
-    }
-    if config.enabled && (dictation_is_active(&state) || state.wake_word.is_enrolling()) {
-        return Err("Finish dictation or enrollment first".into());
-    }
-    if !config.enabled && was_running {
-        state.wake_word.stop().await?;
-    }
-    state.wake_word.set_config(config.clone());
-    if config.enabled && !was_running {
-        if let Err(err) = WakeWordManager::start(app, state.wake_word.clone()).await {
-            state.wake_word.set_config(previous);
-            return Err(err);
-        }
-    }
-    if let Err(err) = state
-        .db
-        .set_setting("wake_word_enabled", if config.enabled { "1" } else { "0" })
-    {
-        if config.enabled && !was_running {
-            let _ = state.wake_word.stop().await;
-        }
-        state.wake_word.set_config(previous);
-        return Err(format!("Listener preference was not saved: {err}"));
-    }
-    Ok("Wake-word configuration updated".to_string())
-}
-
-#[tauri::command]
-pub fn wake_word_enroll(
-    model_path: String,
-    wake_word: String,
-    sample_paths: Vec<String>,
-) -> CmdResult<String> {
-    let root = crate::wake_word::WakeWordManager::spark_data_dir();
-    std::fs::create_dir_all(&root).map_err(|err| format!("cannot create spark data dir: {err}"))?;
-    let path = crate::wake_word::WakeWordManager::template_file_in(
-        &root,
-        std::path::Path::new(&model_path),
-    )?;
-    crate::wake_word::WakeWordManager::enroll_from_files(
-        &path,
-        &wake_word,
-        sample_paths
-            .into_iter()
-            .map(std::path::PathBuf::from)
-            .collect(),
-    )
-}
-
-/// Record `count` samples of the wake phrase and write the model file.
-#[tauri::command]
-pub async fn wake_word_enroll_record(
-    state: State<'_, AppState>,
-    count: usize,
-    wake_word: String,
-) -> CmdResult<String> {
-    // Dictation already refuses to start during enrollment; refuse the reverse
-    // too, or the enrollment session clears the mic yield dictation relies on.
-    if dictation_is_active(&state) {
-        return Err("Stop dictation before enrolling your voice".into());
-    }
-    let (path, msg) = state.wake_word.enroll_record(count, &wake_word).await?;
-    state.wake_word.set_model_path(Some(path.clone()));
-    state
-        .db
-        .set_setting("wake_word_model_path", &path.to_string_lossy())
-        .map_err(e)?;
-    Ok(msg)
-}
-
 #[cfg(test)]
 mod export_tests {
     use super::write_unique_export;
@@ -1188,60 +1225,5 @@ mod export_tests {
         assert_ne!(first, second);
         assert_eq!(std::fs::read_to_string(first).unwrap(), "first");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "second");
-    }
-}
-
-#[cfg(test)]
-mod dictation_yield_tests {
-    use super::{start_dictation_with, AppState};
-    use std::collections::HashMap;
-    use std::process::{Command, Stdio};
-    use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
-
-    fn state() -> AppState {
-        AppState {
-            db: crate::db::open_memory().unwrap(),
-            cancels: Mutex::new(HashMap::new()),
-            recording: Mutex::new(None),
-            dictation_transcribing: AtomicBool::new(false),
-            global_shortcuts: Default::default(),
-            shortcuts: Default::default(),
-            wake_word: Default::default(),
-        }
-    }
-
-    fn parked_recording() -> crate::stt::Recording {
-        let child = Command::new("sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        crate::stt::Recording::from_child_for_test(child)
-    }
-
-    #[test]
-    fn a_failed_start_releases_the_mic_and_the_next_success_yields_it_again() {
-        let state = state();
-        let err = start_dictation_with(&state, || Err("recorder down".into())).unwrap_err();
-        assert!(err.contains("recorder down"), "{err}");
-        assert!(!state.wake_word.is_yielding_mic());
-        start_dictation_with(&state, || Ok(parked_recording())).unwrap();
-        assert!(
-            state.wake_word.is_yielding_mic(),
-            "a stored recording must keep the wake-word listener off the device"
-        );
-    }
-
-    #[test]
-    fn a_second_start_restores_the_yield_held_for_the_existing_recording() {
-        let state = state();
-        start_dictation_with(&state, || Ok(parked_recording())).unwrap();
-        state.wake_word.set_yield_mic(false);
-        let err = start_dictation_with(&state, || Ok(parked_recording())).unwrap_err();
-        assert!(err.contains("already recording"), "{err}");
-        assert!(state.wake_word.is_yielding_mic());
     }
 }

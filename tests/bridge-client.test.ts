@@ -72,7 +72,7 @@ test("desktop-only operations reject clearly instead of calling the bridge", asy
   const fakeFetch = async () => { called = true; return new Response("{}", { status: 200 }); };
   const api = createBridgeApi(cfg, fakeFetch as typeof fetch);
   await assert.rejects(api.dictationStatus(), new RegExp(DESKTOP_ONLY.slice(0, 20)));
-  await assert.rejects(api.wakeWordStatus(), new RegExp(DESKTOP_ONLY.slice(0, 20)));
+  await assert.rejects(api.showCapture(), new RegExp(DESKTOP_ONLY.slice(0, 20)));
   assert.equal(called, false, "desktop-only calls must not reach the network");
 });
 

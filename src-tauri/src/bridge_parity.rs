@@ -24,8 +24,8 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
-/// Settings a phone may change. Everything else (theme following, the bridge
-/// itself, wake word, model paths) is the desktop's to decide.
+/// Settings a phone may change. Everything else (the bridge itself, theme
+/// following, model paths) is the desktop's to decide.
 pub const PHONE_SETTINGS: &[&str] = &[
     "summarize_mode_default",
     "active_provider_id",
@@ -300,8 +300,7 @@ mod tests {
             "bridge_bind",
             "bridge_port",
             "follow_omarchy_theme",
-            "wake_word_enabled",
-            "wake_word_model_path",
+            "active_model_path",
             "anything_else",
         ] {
             assert!(check_phone_setting(k, "1").is_err(), "{k} must be desktop-only");

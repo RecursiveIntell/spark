@@ -10,24 +10,23 @@ mod bridge_routes;
 mod bridge_writes;
 mod bridge_summarize;
 mod bridge_control;
+mod bridge_realize;
 mod bridge_parity;
 mod bridge_dictation;
 mod hypr_keys;
 mod llm;
 mod models;
 mod prompts;
+mod realize;
 pub mod shortcut_socket;
 pub mod shortcuts;
 mod stt;
 mod theme;
-mod voice_template;
-mod wake_word;
 
 pub use capture::capture_ping;
 pub use decisions::{triage_capture, CascadeResult};
 pub use global_shortcuts::GlobalShortcuts;
 pub use shortcuts::{Edge, ShortcutAction, ShortcutManager};
-pub use wake_word::{WakeWordConfig, WakeWordManager, WakeWordState};
 
 // build.rs hashes ../dist into this env var so frontend-only edits recompile
 // the crate and re-embed the current assets (Tauri's macro has no Cargo dep-info).
@@ -44,10 +43,7 @@ use tauri::{AppHandle, Emitter, Manager, WindowEvent};
 /// first and hands the request to main, which owns the final save barrier.
 fn request_quit(app: &AppHandle) {
     if let Some(state) = app.try_state::<AppState>() {
-        if commands::dictation_is_active(&state)
-            || state.wake_word.is_capturing()
-            || state.wake_word.is_enrolling()
-        {
+        if commands::dictation_is_active(&state) {
             // A tray request can arrive while both editors are hidden.
             if let Some(main) = app.get_webview_window("main") {
                 if !main.is_visible().unwrap_or(false)
@@ -140,37 +136,8 @@ pub fn run() -> Result<(), String> {
                 dictation_transcribing: std::sync::atomic::AtomicBool::new(false),
                 global_shortcuts: crate::global_shortcuts::GlobalShortcuts::default(),
                 shortcuts: crate::shortcuts::ShortcutManager::default(),
-                wake_word: crate::wake_word::WakeWordManager::default(),
             };
-            // Restore persisted wake-word config into the manager.
-            {
-                let s = db_arc
-                    .get_settings()
-                    .map_err(|e| format!("settings: {e}"))?;
-                let cfg = crate::wake_word::WakeWordConfig {
-                    enabled: s.wake_word_enabled,
-                    any_voice: s.wake_word_any_voice,
-                    ..Default::default()
-                };
-                let model = s.wake_word_model_path.map(std::path::PathBuf::from);
-                state.wake_word.set_config(cfg);
-                state.wake_word.set_model_path(model);
-            }
-            let resume_wake_word = state.wake_word.config().enabled;
-            let wake_manager = state.wake_word.clone();
             app.manage(state);
-            // The setting says "enabled", so listen again after a restart.
-            // start() refuses without an enrolled template; that is logged.
-            if resume_wake_word {
-                let app_for = handle.clone();
-                tauri::async_runtime::spawn(async move {
-                    if let Err(err) =
-                        crate::wake_word::WakeWordManager::start(app_for, wake_manager).await
-                    {
-                        eprintln!("spark: wake word not resumed: {err}");
-                    }
-                });
-            }
             // Capture socket listener uses its own db handle (Arc).
             capture::spawn_listener(handle.clone(), db_arc.clone());
             // Shortcut socket: the Hyprland binding talks to the running app
@@ -207,7 +174,6 @@ pub fn run() -> Result<(), String> {
                         s.recording.lock().map(|g| g.is_some()).unwrap_or(false)
                             || s.dictation_transcribing
                                 .load(std::sync::atomic::Ordering::Acquire)
-                            || (window.label() == "main" && s.wake_word.is_enrolling())
                     })
                     .unwrap_or(false);
                 if dictation_busy {
@@ -257,6 +223,11 @@ pub fn run() -> Result<(), String> {
             commands::test_provider,
             commands::summarize,
             commands::cancel_summarize,
+            commands::realize,
+            commands::cancel_realize,
+            commands::realize_scope_preview,
+            commands::list_realizations,
+            commands::delete_realization,
             commands::export_idea_markdown,
             commands::save_markdown_file,
             commands::dictation_status,
@@ -286,12 +257,6 @@ pub fn run() -> Result<(), String> {
             commands::bridge_pending_requests,
             commands::bridge_approve_request,
             commands::bridge_deny_request,
-            commands::wake_word_start,
-            commands::wake_word_stop,
-            commands::wake_word_status,
-            commands::wake_word_set_config,
-            commands::wake_word_enroll,
-            commands::wake_word_enroll_record,
         ])
         .run(tauri::generate_context!())
         .map_err(|e| format!("error while running spark: {}", e))

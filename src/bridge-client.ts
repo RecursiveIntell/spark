@@ -5,7 +5,7 @@
 // same operations the desktop `api` exposes, against the bridge's HTTP routes,
 // with the device token sent as a bearer header.
 //
-// Desktop-only operations (dictation, wake word, global shortcuts, window
+// Desktop-only operations (dictation, global shortcuts, window
 // control, quit) are not implemented here. They reject with a clear message,
 // and the UI already guards those calls with try/catch.
 
@@ -79,10 +79,17 @@ export async function streamSummary(
   onEvent: (event: string, data: unknown) => void,
   fetchImpl: typeof fetch = fetch,
 ): Promise<void> {
-  const { url, init } = buildRequest(cfg, "POST", `/api/ideas/${encodeURIComponent(ideaId)}/summarize`, body);
+  return streamPost(cfg, `/api/ideas/${encodeURIComponent(ideaId)}/summarize`, body, "spark://error", onEvent, fetchImpl);
+}
+
+async function streamPost(
+  cfg: BridgeConfig, path: string, body: { run_id: string }, errorEvent: string,
+  onEvent: (event: string, data: unknown) => void, fetchImpl: typeof fetch,
+): Promise<void> {
+  const { url, init } = buildRequest(cfg, "POST", path, body);
   const res = await fetchImpl(url, init);
   if (!res.ok || !res.body) {
-    let message = `summary request failed (${res.status})`;
+    let message = `stream request failed (${res.status})`;
     try { const d = await res.json(); if (typeof d?.error === "string") message = d.error; } catch { /* generic */ }
     throw new BridgeError(res.status, message);
   }
@@ -102,7 +109,7 @@ export async function streamSummary(
       try {
         onEvent(rec.event, JSON.parse(rec.data));
       } catch {
-        onEvent("spark://error", { run_id: body.run_id, message: "malformed stream event" });
+        onEvent(errorEvent, { run_id: body.run_id, message: "malformed stream event" });
       }
     }
   }
@@ -190,6 +197,19 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
       if (failure !== null) throw new Error(failure);
       return runId;
     },
+    notebookPreview: (scope: unknown) => send("POST", "/api/realizations/preview", scope),
+    notebookHistory: () => get("/api/realizations"),
+    cancelNotebook: (runId: string) => send<void>("POST", `/api/realizations/${encodeURIComponent(runId)}/cancel`),
+    runNotebook: async (input: { scope: unknown; run_id: string }) => {
+      let terminal = false;
+      await streamPost(cfg, "/api/realizations/run", input, "spark://realize-error", (event, data) => {
+        if ((data as { run_id?: string })?.run_id !== input.run_id || terminal) return;
+        if (event === "spark://realize-done" || event === "spark://realize-error") terminal = true;
+        bus.emit(event, data);
+      }, fetchImpl);
+      if (!terminal) throw new Error("Notebook stream ended before a result arrived");
+      return input.run_id;
+    },
     cancelSummarize: (runId: string) => send<void>("POST", `/api/summaries/${encodeURIComponent(runId)}/cancel`),
     deleteSummary: (id: string) => send<void>("DELETE", `/api/summaries/${encodeURIComponent(id)}`),
 
@@ -229,7 +249,6 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
     startDictation: desktopOnly,
     stopDictation: desktopOnly,
     cancelDictation: desktopOnly,
-    wakeWordStatus: desktopOnly,
     globalShortcutsStatus: desktopOnly,
     nativeShortcutsAvailable: async () => false,
     showCapture: desktopOnly,

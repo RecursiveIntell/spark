@@ -20,20 +20,9 @@ pub struct Recording {
     /// Set once the recording has been intentionally finalized (stop/cancel),
     /// so Drop does not signal the process a second time.
     finalized: bool,
-    /// Enrollment keeps the WAV. Every other path deletes plaintext audio.
-    keep_file: bool,
 }
 
 impl Recording {
-    /// Finalize the WAV header (SIGINT) and keep the file. Drop must not
-    /// delete it — enrollment reads the path after this returns.
-    pub fn stop_keep(mut self) -> PathBuf {
-        self.kill_and_reap();
-        self.finalized = true;
-        self.keep_file = true;
-        self.path.clone()
-    }
-
     #[cfg(test)]
     pub fn from_child_for_test(child: Child) -> Self {
         Self {
@@ -41,7 +30,6 @@ impl Recording {
             path: std::env::temp_dir().join("spark-dictation-test-unused.wav"),
             started: Instant::now(),
             finalized: false,
-            keep_file: false,
         }
     }
 
@@ -94,7 +82,7 @@ impl Drop for Recording {
             // App quit / dropped mid-recording: never leave the microphone hot.
             self.kill_and_reap();
         }
-        if !self.keep_file {
+        {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -213,7 +201,7 @@ pub fn start() -> Result<Recording, SttError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     let child = spawn_recorder(cmd).map_err(|e| SttError::Recorder(format!("pw-record: {e}")))?;
-    let mut rec = Recording { child, path, started: Instant::now(), finalized: false, keep_file: false };
+    let mut rec = Recording { child, path, started: Instant::now(), finalized: false };
     std::thread::sleep(std::time::Duration::from_millis(80));
     if let Some(status) = rec.child.try_wait().map_err(|e| SttError::Recorder(e.to_string()))? {
         return Err(SttError::Recorder(format!("pw-record stopped during startup ({status}); check the input device")));
@@ -361,7 +349,7 @@ pub fn recorder_available() -> bool {
 #[cfg(test)]
 pub fn recording_holding(path: PathBuf) -> Recording {
     let child = Command::new("true").spawn().expect("spawn true");
-    Recording { child, path, started: Instant::now(), finalized: false, keep_file: false }
+    Recording { child, path, started: Instant::now(), finalized: false }
 }
 
 #[cfg(test)]
@@ -426,18 +414,12 @@ mod tests {
     }
 
     #[test]
-    fn stop_keep_retains_wav_and_drop_deletes_it() {
+    fn drop_deletes_audio_that_was_not_transcribed() {
         let dir = tempfile::tempdir().unwrap();
-        let keep_path = dir.path().join("keep.wav");
-        std::fs::write(&keep_path, b"keep-me").unwrap();
-        let kept = recording_holding(keep_path.clone()).stop_keep();
-        assert_eq!(kept, keep_path);
-        assert!(keep_path.exists(), "stop_keep must not let Drop delete the sample");
-
         let drop_path = dir.path().join("drop.wav");
         std::fs::write(&drop_path, b"drop-me").unwrap();
         drop(recording_holding(drop_path.clone()));
-        assert!(!drop_path.exists(), "Drop must delete audio that was not kept");
+        assert!(!drop_path.exists(), "Drop must delete plaintext audio");
     }
 
     #[tokio::test]

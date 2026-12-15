@@ -8,17 +8,16 @@
 
 use crate::shortcuts::{Edge, ShortcutAction};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use tauri::AppHandle;
 
 /// Where the shortcut socket lives.
 pub fn socket_path() -> PathBuf {
-    let base = dirs::data_dir()
+    dirs::data_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
-        .join("spark");
-    let _ = std::fs::create_dir_all(&base);
-    base.join("shortcut.sock")
+        .join("spark")
+        .join("shortcut.sock")
 }
 
 /// The wire format: one JSON line, `{"action": "...", "edge": "..."}`.
@@ -104,20 +103,13 @@ fn read_shortcut_msg(reader: impl Read) -> Result<String, String> {
 /// Start the shortcut listener.
 pub fn spawn_listener(app: AppHandle, manager: crate::shortcuts::ShortcutManager) {
     let path = socket_path();
-    // Remove a stale socket from a previous crashed run.
-    let _ = std::fs::remove_file(&path);
-    let listener = match UnixListener::bind(&path) {
-        Ok(l) => l,
+    let listener = match crate::private_socket::bind_owner_only(&path) {
+        Ok(listener) => listener,
         Err(err) => {
             log::error!("shortcut socket bind failed: {err}");
             return;
         }
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-    }
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };

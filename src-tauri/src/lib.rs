@@ -15,6 +15,7 @@ mod bridge_parity;
 mod bridge_dictation;
 mod hypr_keys;
 mod llm;
+mod private_socket;
 mod models;
 mod prompts;
 mod realize;

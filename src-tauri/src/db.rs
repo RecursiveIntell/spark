@@ -1,6 +1,8 @@
 //! SQLite store: schema, migrations, FTS5 search, typed CRUD.
-//! Single local file, WAL mode, crash-safe. The DB is the source of truth;
-//! the UI is a rebuildable projection of it.
+//! Single local file. WAL mode with synchronous=FULL, so a commit is synced
+//! to the WAL before it returns. SQLite documents that as durable across an
+//! application crash, an OS crash, and power loss. The UI is a rebuildable
+//! projection of the DB.
 use crate::models::*;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
@@ -98,7 +100,9 @@ pub fn open_memory() -> rusqlite::Result<Db> {
 
 fn init(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // NORMAL syncs the WAL at checkpoint time. A power loss can then drop
+    // commits that already returned success. FULL syncs the WAL on each commit.
+    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.execute_batch(
         r"
@@ -889,6 +893,36 @@ mod tests {
     }
 
     #[test]
+    fn committed_idea_survives_reopen_under_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("durable.db");
+        let id = {
+            let db = open(&path).unwrap();
+            let sync: i64 = db
+                .conn()
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            // SQLite: 2 is FULL. 1 is NORMAL, which can lose the last commits
+            // on power loss even after the write has returned.
+            assert_eq!(sync, 2, "idea commits must use synchronous=FULL");
+            let mode: String = db
+                .conn()
+                .pragma_query_value(None, "journal_mode", |row| row.get(0))
+                .unwrap();
+            assert_eq!(mode.to_lowercase(), "wal");
+            db.create_idea(Some("inbox"), "keep", "after the process exits", &[], "app")
+                .unwrap()
+                .id
+        };
+        let db = open(&path).unwrap();
+        let got = db
+            .get_idea(&id)
+            .unwrap()
+            .expect("committed idea must survive close and reopen");
+        assert_eq!(got.body, "after the process exits");
+    }
+
+    #[test]
     fn update_missing_idea_errors_not_silent() {
         // F-01: updating a deleted row must surface an error, not report success.
         let db = open_memory().unwrap();
@@ -979,7 +1013,10 @@ mod tests {
         let path = dir.join("spark.db");
         {
             let db = open(&path).unwrap();
-            assert!(db.get_provider("nim").unwrap().is_some(), "a fresh database gets the preset");
+            assert!(
+                db.get_provider("nim").unwrap().is_some(),
+                "a fresh database gets the preset"
+            );
             db.delete_provider("nim").unwrap();
         }
         let db = open(&path).unwrap();

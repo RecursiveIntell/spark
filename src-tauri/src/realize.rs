@@ -29,8 +29,18 @@ pub fn request_text(input: &RealizeInput, scope: &RealizeScope) -> String {
 }
 
 /// What one run will send: the text, plus what it actually contained.
+#[derive(Debug, serde::Serialize)]
+struct SourceReceipt {
+    note: usize,
+    idea_id: String,
+    revision: String,
+    summary_id: Option<String>,
+    partial: bool,
+}
+
 pub struct RealizeInput {
     pub text: String,
+    sources: Vec<SourceReceipt>,
     pub idea_count: i64,
     pub total_notes: i64,
     pub excluded: i64,
@@ -129,6 +139,7 @@ pub(crate) fn build_input_at(
     let mut included = 0i64;
     let mut summaries = 0i64;
     let mut size_truncated = false;
+    let mut sources = Vec::new();
 
     for (i, idea) in notes.iter().enumerate() {
         let summary: Option<Summary> = if scope.include_summaries {
@@ -154,6 +165,10 @@ pub(crate) fn build_input_at(
                 body.push_str(&cut);
                 body.push_str("\n[truncated]");
                 included += 1;
+                sources.push(SourceReceipt {
+                    note: i + 1, idea_id: idea.id.clone(), revision: idea.updated_at.clone(),
+                    summary_id: None, partial: true,
+                });
                 // The partial block may not reach the appended summary.
                 // Count only summaries whose complete rendered block was sent.
             }
@@ -166,6 +181,10 @@ pub(crate) fn build_input_at(
         body.push_str(&block);
         body_chars += sep + block_chars;
         included += 1;
+        sources.push(SourceReceipt {
+            note: i + 1, idea_id: idea.id.clone(), revision: idea.updated_at.clone(),
+            summary_id: summary.as_ref().map(|s| s.id.clone()), partial: false,
+        });
         if summary.is_some() {
             summaries += 1;
         }
@@ -208,6 +227,7 @@ pub(crate) fn build_input_at(
 
     Ok(RealizeInput {
         text,
+        sources,
         idea_count: included,
         total_notes,
         excluded,
@@ -282,6 +302,8 @@ pub fn build_realization(
         model,
         prompt_hash: crate::prompts::notebook_prompt_hash(scope.question.is_some()),
         scope: serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
+        input_sha256: Some(crate::prompts::input_hash(&request_text(input, scope))),
+        source_manifest: Some(serde_json::json!(input.sources).to_string()),
         idea_count: input.idea_count,
         chars: input.chars as i64,
         summaries: input.summaries,
@@ -417,6 +439,8 @@ mod tests {
         let mk = |id: &str, created: &str, content: &str| Summary {
             id: id.into(),
             idea_id: idea.id.clone(),
+            input_sha256: None,
+            source_revision: None,
             mode: "distill".into(),
             provider: "ollama".into(),
             model: "m".into(),
@@ -492,6 +516,11 @@ mod tests {
         let r = build_realization(&p, "m".into(), &scope, &input, Generation { content: "out".into(), tokens_in: Some(1), tokens_out: Some(2), latency_ms: 9, truncated: false });
         assert_eq!(r.status, "ok");
         assert_eq!(r.idea_count, 1);
+        assert_eq!(r.input_sha256, Some(crate::prompts::input_hash(&request_text(&input, &scope))));
+        let manifest: serde_json::Value = serde_json::from_str(r.source_manifest.as_deref().unwrap()).unwrap();
+        assert_eq!(manifest[0]["note"], 1);
+        assert_eq!(manifest[0]["partial"], false);
+        assert!(manifest[0]["idea_id"].is_string());
         assert_eq!(r.prompt_hash, crate::prompts::realization_prompt_hash());
         let scope_back: RealizeScope = serde_json::from_str(&r.scope).unwrap();
         assert_eq!(scope_back.max_ideas, Some(1));

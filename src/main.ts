@@ -520,7 +520,9 @@ function renderDistill() {
   body.innerHTML = `<div class="md">${renderMarkdown(s.content)}</div>`;
   const tok = s.tokens_out != null ? ` · ${s.tokens_out} tok` : "";
   const incomplete = s.status === "truncated" ? "⚠ INCOMPLETE · " : "";
-  meta.title = meta.textContent = `${incomplete}${s.provider}/${s.model} · ${(s.latency_ms / 1000).toFixed(1)}s${tok} · ${s.prompt_hash}`;
+  const source = !s.input_sha256 ? "legacy input" : s.source_revision === S.current?.updated_at && !S.dirty ? "saved revision" : "different or unknown revision";
+  meta.textContent = `${incomplete}Unverified · ${source} · ${s.provider}/${s.model} · ${(s.latency_ms / 1000).toFixed(1)}s${tok} · ${s.prompt_hash}`;
+  meta.title = s.input_sha256 ? `${meta.textContent}\nInput SHA-256: ${s.input_sha256}` : meta.textContent;
 }
 
 function renderStatus() {
@@ -2207,10 +2209,12 @@ async function initMain() {
   $("#btn-stop-summary").addEventListener("click", () => { if (S.streaming) void startSummarize(); });
   $("#btn-copy-summary").addEventListener("click", async () => {
     const s = S.summaries[S.shownSummaryIdx];
-    const text = S.streaming && S.runIdea === S.current?.id ? S.streamText : s?.content;
+    const live = S.streaming && S.runIdea === S.current?.id;
+    const text = live ? S.streamText : s?.content;
     if (!text) { toast("nothing to copy", true); return; }
+    const warning = live || s?.status === "truncated" ? "[Incomplete model output]\n\n" : "[Model-generated, not verified]\n\n";
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(warning + text);
       toast("summary copied");
     } catch (err) { toast(`could not copy: ${err}`, true); }
   });

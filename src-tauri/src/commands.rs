@@ -374,13 +374,8 @@ pub async fn summarize(
         .get_idea(&input.idea_id)
         .map_err(e)?
         .ok_or("idea not found")?;
-    let text = input.text.unwrap_or_else(|| {
-        if idea.title.is_empty() {
-            idea.body.clone()
-        } else {
-            format!("{}\n\n{}", idea.title, idea.body)
-        }
-    });
+    let (text, source_revision) = prompts::summary_source(&idea, input.text);
+    let input_sha256 = prompts::input_hash(&text);
     if text.trim().is_empty() {
         return Err("nothing to summarize — the buffer is empty".into());
     }
@@ -476,6 +471,8 @@ pub async fn summarize(
             let summary = Summary {
                 id: uuid::Uuid::new_v4().to_string(),
                 idea_id: input.idea_id,
+                input_sha256: Some(input_sha256),
+                source_revision,
                 mode: input.mode,
                 provider: provider.name.clone(),
                 model,
@@ -898,6 +895,18 @@ fn export_idea_markdown_inner(db: &crate::db::Db, id: &str) -> CmdResult<String>
             "## Distillation — {} ({}, {})\n\n",
             s.mode, s.model, s.created_at
         ));
+        let generation = if s.status == "truncated" { "Incomplete model output" } else { "Model-generated, not verified" };
+        md.push_str(&format!("> {generation}.\n"));
+        match (&s.input_sha256, &s.source_revision) {
+            (Some(hash), Some(revision)) if revision == &idea.updated_at => {
+                md.push_str(&format!("> Input SHA-256: `{hash}`; source revision: `{revision}`.\n"));
+            }
+            (Some(hash), _) => {
+                md.push_str(&format!("> Input SHA-256: `{hash}`; not established to match the current saved note.\n"));
+            }
+            (None, _) => md.push_str("> Legacy output: exact input was not recorded.\n"),
+        }
+        md.push('\n');
         md.push_str(&s.content);
         md.push('\n');
     }

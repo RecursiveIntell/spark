@@ -778,6 +778,8 @@ mod tests {
         let summary = crate::models::Summary {
             id: uuid::Uuid::new_v4().to_string(),
             idea_id: idea.id.clone(),
+            input_sha256: Some(crate::prompts::input_hash(&req.user)),
+            source_revision: Some(idea.updated_at.clone()),
             mode: "distill".into(),
             provider: provider.name.clone(),
             model: req.model.clone(),

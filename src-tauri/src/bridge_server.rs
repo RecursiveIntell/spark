@@ -1420,6 +1420,8 @@ mod tests {
             model: "m".into(),
             prompt_hash: "h".into(),
             scope: "{}".into(),
+            input_sha256: None,
+            source_manifest: None,
             idea_count: 2,
             chars: 10,
             summaries: 0,

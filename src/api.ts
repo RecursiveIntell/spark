@@ -45,6 +45,7 @@ export interface IdeaListItem {
 }
 export interface Summary {
   id: string; idea_id: string; mode: string; provider: string; model: string;
+  input_sha256?: string | null; source_revision?: string | null;
   prompt_hash: string; content: string; tokens_in: number | null; tokens_out: number | null;
   latency_ms: number; created_at: string; status: string;
 }
@@ -93,7 +94,7 @@ export interface TriageResult {
 
 export interface NotebookScope { cluster_id: string | null; question?: string; }
 export interface NotebookPreview { idea_count: number; total_notes: number; excluded: number; truncated_input: boolean; }
-export interface NotebookResult { id: string; content: string; idea_count: number; truncated_input: boolean; status: string; scope: string; }
+export interface NotebookResult { id: string; content: string; idea_count: number; truncated_input: boolean; status: string; scope: string; input_sha256?: string | null; source_manifest?: string | null; }
 export interface NotebookRequest { scope: NotebookScope; run_id: string; }
 
 const tauriApi = {

@@ -11,6 +11,24 @@ pub const MODES: &[(&str, &str)] = &[
     ("actions", "Next actions"),
 ];
 
+/// Hash the exact UTF-8 input delivered to a provider, not a later note revision.
+pub fn input_hash(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// Resolve the source for both transports without falsely attaching editor overrides
+/// to a saved revision.
+pub fn summary_source(idea: &crate::models::Idea, override_text: Option<String>) -> (String, Option<String>) {
+    let canonical = if idea.title.is_empty() {
+        idea.body.clone()
+    } else {
+        format!("{}\n\n{}", idea.title, idea.body)
+    };
+    let text = override_text.unwrap_or_else(|| canonical.clone());
+    let revision = (text == canonical).then(|| idea.updated_at.clone());
+    (text, revision)
+}
+
 pub fn is_valid_mode(mode: &str) -> bool {
     MODES.iter().any(|(id, _)| *id == mode)
 }
@@ -178,6 +196,19 @@ mod tests {
         let sp = system_prompt("thread");
         assert!(sp.contains("needs receipt"));
         assert!(sp.contains("NEVER fabricate"));
+    }
+
+    #[test]
+    fn summary_source_does_not_claim_an_override_matches_a_revision() {
+        let db = crate::db::open_memory().unwrap();
+        let idea = db.create_idea(None, "Title", "body", &[], "app").unwrap();
+        let (canonical, revision) = summary_source(&idea, None);
+        assert_eq!(canonical, "Title\n\nbody");
+        assert_eq!(revision.as_deref(), Some(idea.updated_at.as_str()));
+        let (override_text, revision) = summary_source(&idea, Some("unsaved editor".into()));
+        assert!(revision.is_none());
+        assert_ne!(input_hash(&canonical), input_hash(&override_text));
+        assert_eq!(input_hash(&canonical).len(), 64);
     }
 
     #[test]

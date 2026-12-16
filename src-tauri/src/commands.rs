@@ -465,6 +465,13 @@ pub async fn summarize(
         cancels.remove(&run_id);
     }
     let latency = start.elapsed().as_millis() as i64;
+    // A Stop observed before the registry's removal wins over a successful
+    // terminal frame. Once removed, finalization owns this run.
+    let result = if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(llm::LlmError::Cancelled)
+    } else {
+        result
+    };
 
     match result {
         Ok(out) => {
@@ -720,6 +727,13 @@ pub async fn realize(
         cancels.remove(&run_id);
     }
     let latency = start.elapsed().as_millis() as i64;
+    // A Stop observed before the registry's removal wins over a successful
+    // terminal frame. Once removed, finalization owns this run.
+    let result = if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        Err(llm::LlmError::Cancelled)
+    } else {
+        result
+    };
 
     match result {
         Ok(out) => {

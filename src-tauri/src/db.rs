@@ -927,6 +927,34 @@ mod tests {
     }
 
     #[test]
+    fn v1_upgrade_keeps_legacy_summary_without_invented_provenance() {
+        let db = open_memory().unwrap();
+        let idea = db.create_idea(None, "legacy", "body", &[], "app").unwrap();
+        {
+            let conn = db.conn();
+            conn.execute_batch(
+                "ALTER TABLE summary DROP COLUMN input_sha256;
+                 ALTER TABLE summary DROP COLUMN source_revision;
+                 ALTER TABLE realization DROP COLUMN input_sha256;
+                 ALTER TABLE realization DROP COLUMN source_manifest;
+                 PRAGMA user_version=1;"
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO summary (id,idea_id,mode,provider,model,prompt_hash,content,created_at)
+                 VALUES ('legacy',?1,'distill','p','m','h','original','2026-01-01T00:00:00Z')",
+                params![idea.id],
+            ).unwrap();
+            init(&conn).unwrap();
+            init(&conn).unwrap();
+        }
+        let rows = db.list_summaries(&idea.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, "original");
+        assert!(rows[0].input_sha256.is_none());
+        assert!(rows[0].source_revision.is_none());
+    }
+
+    #[test]
     fn schema_user_version_is_set() {
         let db = open_memory().unwrap();
         let version: i64 = db

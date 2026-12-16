@@ -133,7 +133,11 @@ pub(crate) fn build_input_at(
     let cap_truncated = notes.len() as i64 > max_ideas;
     notes.truncate(max_ideas as usize);
 
-    let budget = MAX_INPUT_CHARS.saturating_sub(HEADER_RESERVE);
+    // Reserve the exact question suffix as well as the bounded header.
+    let question_chars = scope.question.as_deref().map_or(0, |q| {
+        "\n\n--- End of notes ---\n\nNotebook question:\n".chars().count() + q.trim().chars().count()
+    });
+    let budget = MAX_INPUT_CHARS.saturating_sub(HEADER_RESERVE + question_chars);
     let mut body = String::new();
     let mut body_chars = 0usize;
     let mut included = 0i64;
@@ -142,17 +146,26 @@ pub(crate) fn build_input_at(
     let mut sources = Vec::new();
 
     for (i, idea) in notes.iter().enumerate() {
-        let summary: Option<Summary> = if scope.include_summaries {
+        let mut summary: Option<Summary> = if scope.include_summaries {
             db.list_summaries(&idea.id)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .find(|s| s.status == "ok")
+                .find(|s| {
+                    s.status == "ok"
+                        && s.source_revision.as_deref() == Some(idea.updated_at.as_str())
+                        && s.input_sha256.is_some()
+                })
         } else {
             None
         };
         let cluster = idea.cluster_id.as_deref().and_then(|id| names.get(id)).map(String::as_str);
-        let block = render_note(i + 1, idea, cluster, summary.as_ref());
+        let mut block = render_note(i + 1, idea, cluster, summary.as_ref());
         let sep = if body.is_empty() { 0 } else { 2 }; // "\n\n"
+        // Prefer more primary source material over secondary model output.
+        if summary.is_some() && body_chars + sep + block.chars().count() > budget {
+            summary = None;
+            block = render_note(i + 1, idea, cluster, None);
+        }
         let block_chars = block.chars().count();
         if body_chars + sep + block_chars > budget {
             let remaining = budget.saturating_sub(body_chars + sep);
@@ -196,7 +209,7 @@ pub(crate) fn build_input_at(
         String::new()
     } else {
         let mut scope_parts = vec![match &cluster_filter_name {
-            Some(name) => format!("only the cluster \"{name}\""),
+            Some(name) => format!("only the cluster \"{}\"", truncate_chars(name, 100)),
             None => "all clusters".to_string(),
         }];
         scope_parts.push(match scope.since_days {
@@ -204,7 +217,7 @@ pub(crate) fn build_input_at(
             None => "any date".to_string(),
         });
         if scope.include_summaries {
-            scope_parts.push("with each note's latest summary".to_string());
+            scope_parts.push(format!("with {summaries} current-revision secondary summaries where available"));
         }
         let mut header = format!(
             "You are reading {} of {} notes from the author's Spark notebook ({}).\n",
@@ -265,7 +278,8 @@ fn render_note(n: usize, idea: &Idea, cluster: Option<&str>, summary: Option<&Su
     }
     if let Some(s) = summary {
         let text = truncate_chars(s.content.trim(), MAX_SUMMARY_CHARS);
-        b.push_str(&format!("\nLatest summary ({}) — unverified model output, not independent evidence:\n{}\n", s.mode, text));
+        let excerpt = if s.content.trim().chars().count() > MAX_SUMMARY_CHARS { " (excerpt; remainder omitted)" } else { "" };
+        b.push_str(&format!("\nLatest summary ({}){excerpt} — unverified model output, not independent evidence:\n{}\n", s.mode, text));
     }
     b
 }
@@ -423,6 +437,17 @@ mod tests {
     }
 
     #[test]
+    fn full_question_request_respects_character_cap() {
+        let db = crate::db::open_memory().unwrap();
+        let cluster = db.create_cluster(&"c".repeat(1_000), "#ff0000", "").unwrap();
+        note(&db, &cluster.id, "Big", &"x".repeat(60_000));
+        let scope = RealizeScope { cluster_id: Some(cluster.id), question: Some("q".repeat(2_000)), ..Default::default() };
+        let input = build_input(&db, &scope).unwrap();
+        assert!(request_text(&input, &scope).chars().count() <= MAX_INPUT_CHARS);
+        assert!(input.truncated_input);
+    }
+
+    #[test]
     fn a_long_note_is_cut_on_a_character_boundary() {
         let db = crate::db::open_memory().unwrap();
         let big = "é".repeat(60_000); // 2 bytes each: a byte-slice cut would panic
@@ -439,8 +464,8 @@ mod tests {
         let mk = |id: &str, created: &str, content: &str| Summary {
             id: id.into(),
             idea_id: idea.id.clone(),
-            input_sha256: None,
-            source_revision: None,
+            input_sha256: Some(crate::prompts::input_hash(&format!("{}\n\n{}", idea.title, idea.body))),
+            source_revision: Some(idea.updated_at.clone()),
             mode: "distill".into(),
             provider: "ollama".into(),
             model: "m".into(),
@@ -457,6 +482,9 @@ mod tests {
         let mut partial = mk("partial", "2026-01-03T00:00:00Z", "INCOMPLETE SUMMARY");
         partial.status = "truncated".into();
         db.insert_summary(&partial).unwrap();
+        let mut stale = mk("stale", "2026-01-04T00:00:00Z", "STALE SUMMARY");
+        stale.source_revision = Some("old revision".into());
+        db.insert_summary(&stale).unwrap();
 
         let without = build_input(&db, &RealizeScope::default()).unwrap();
         assert!(!without.text.contains("LATEST SUMMARY"));
@@ -466,6 +494,7 @@ mod tests {
         assert!(with.text.contains("LATEST SUMMARY"));
         assert!(!with.text.contains("OLDER SUMMARY"));
         assert!(!with.text.contains("INCOMPLETE SUMMARY"));
+        assert!(!with.text.contains("STALE SUMMARY"));
         assert!(with.text.contains("unverified model output"));
         assert_eq!(with.summaries, 1);
         assert!(with.text.contains("Latest summary (distill)"));
@@ -480,7 +509,7 @@ mod tests {
         assert!(input.text.contains("You are reading 1 of 1 notes"));
         assert!(input.text.contains("only the cluster \"work\""));
         assert!(input.text.contains("last 30 days"));
-        assert!(input.text.contains("latest summary"));
+        assert!(input.text.contains("0 current-revision secondary summaries"));
         assert!(input.text.contains("tags:"));
     }
 

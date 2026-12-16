@@ -183,7 +183,13 @@ async fn summarize(
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut m) = runs.0.lock() {
+    {
+        let Ok(mut m) = runs.0.lock() else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "run registry unavailable");
+        };
+        if m.contains_key(&run_id) {
+            return error_response(StatusCode::CONFLICT, "summary run already active");
+        }
         m.insert(run_id.clone(), cancel_flag.clone());
     }
 

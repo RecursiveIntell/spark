@@ -262,6 +262,7 @@ struct OllamaAcc {
     tokens_in: Option<i64>,
     tokens_out: Option<i64>,
     saw_done: bool,
+    incomplete_finish: bool,
 }
 
 fn apply_ollama_value(acc: &mut OllamaAcc, v: &Value, on_token: &mut impl FnMut(&str)) -> Result<(), LlmError> {
@@ -273,6 +274,9 @@ fn apply_ollama_value(acc: &mut OllamaAcc, v: &Value, on_token: &mut impl FnMut(
     }
     if ollama_done(v) {
         acc.saw_done = true;
+        if v.get("done_reason").and_then(Value::as_str).is_some_and(|reason| reason != "stop") {
+            acc.incomplete_finish = true;
+        }
         acc.tokens_in = v.get("prompt_eval_count").and_then(|x| x.as_i64());
         acc.tokens_out = v.get("eval_count").and_then(|x| x.as_i64());
     }
@@ -311,7 +315,12 @@ fn apply_openai_line(acc: &mut OpenAiAcc, line: &str, on_token: &mut impl FnMut(
         acc.saw_terminal = true;
         return Ok(());
     }
-    let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(()) };
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        // A malformed data frame may have lost content; a later DONE must not
+        // promote the result to complete.
+        acc.hit_length_limit = true;
+        return Ok(());
+    };
     if let Some(delta) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
         if !delta.is_empty() {
             acc.content.push_str(delta);
@@ -319,10 +328,12 @@ fn apply_openai_line(acc: &mut OpenAiAcc, line: &str, on_token: &mut impl FnMut(
         }
     }
     if let Some(reason) = openai_finish_reason(&v) {
-        if reason == "length" {
-            acc.hit_length_limit = true;
-        } else {
+        if reason == "stop" {
             acc.saw_terminal = true;
+        } else {
+            // length, filtering, tool requests and unknown termination reasons
+            // are not a complete text answer for Spark.
+            acc.hit_length_limit = true;
         }
     }
     if let Some(usage) = v.get("usage") {
@@ -354,7 +365,7 @@ pub async fn ollama_chat(
     }
     let mut stream = resp.bytes_stream();
     let mut raw = ByteBuf::new();
-    let mut acc = OllamaAcc { content: String::new(), tokens_in: None, tokens_out: None, saw_done: false };
+    let mut acc = OllamaAcc { content: String::new(), tokens_in: None, tokens_out: None, saw_done: false, incomplete_finish: false };
     while let Some(chunk) = next_chunk(&mut stream, &cancel).await? {
         let bytes = chunk.map_err(|e| LlmError::Network(network_error(&e)))?;
         raw.push(&bytes);
@@ -369,7 +380,7 @@ pub async fn ollama_chat(
         content: acc.content,
         tokens_in: acc.tokens_in,
         tokens_out: acc.tokens_out,
-        truncated: !acc.saw_done,
+        truncated: !acc.saw_done || acc.incomplete_finish,
     })
 }
 
@@ -667,6 +678,29 @@ mod tests {
         assert!(!out.truncated, "done:true on the final object is a complete generation");
         assert_eq!(out.tokens_in, Some(3));
         assert_eq!(out.tokens_out, Some(1));
+    }
+
+    #[tokio::test]
+    async fn ollama_length_limit_is_not_complete_even_with_done() {
+        let body = br#"{"message":{"content":"partial"},"done":true,"done_reason":"length"}"#;
+        let addr = serve_exact(body).await;
+        let out = ollama_chat(&format!("http://{addr}"), &req(), |_| {}, || false).await.unwrap();
+        assert_eq!(out.content, "partial");
+        assert!(out.truncated);
+    }
+
+    #[tokio::test]
+    async fn openai_non_stop_finish_is_not_complete_even_with_done() {
+        let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
+        let out = openai_fixture(body).await;
+        assert!(out.truncated);
+    }
+
+    #[tokio::test]
+    async fn openai_malformed_frame_cannot_be_hidden_by_done() {
+        let body = b"data: {broken}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"tail\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let out = openai_fixture(body).await;
+        assert!(out.truncated);
     }
 
     #[tokio::test]

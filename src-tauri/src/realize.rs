@@ -135,7 +135,7 @@ pub(crate) fn build_input_at(
             db.list_summaries(&idea.id)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .next()
+                .find(|s| s.status == "ok")
         } else {
             None
         };
@@ -146,16 +146,16 @@ pub(crate) fn build_input_at(
         if body_chars + sep + block_chars > budget {
             let remaining = budget.saturating_sub(body_chars + sep);
             if remaining > 200 {
-                let cut = truncate_chars(&block, remaining.saturating_sub(12));
+                let raw_block = render_note(i + 1, idea, cluster, None);
+                let cut = truncate_chars(&raw_block, remaining.saturating_sub(12));
                 if sep > 0 {
                     body.push_str("\n\n");
                 }
                 body.push_str(&cut);
                 body.push_str("\n[truncated]");
                 included += 1;
-                if summary.is_some() {
-                    summaries += 1;
-                }
+                // The partial block may not reach the appended summary.
+                // Count only summaries whose complete rendered block was sent.
             }
             size_truncated = true;
             break;
@@ -193,6 +193,9 @@ pub(crate) fn build_input_at(
             total_notes,
             scope_parts.join(", ")
         );
+        if size_truncated {
+            header.push_str("The size limit may have cut the final note; do not infer anything from omitted text.\n");
+        }
         if excluded > 0 {
             header.push_str(&format!(
                 "{excluded} more notes match the scope but were left out by the note or length limit; do not claim anything about them.\n"
@@ -242,7 +245,7 @@ fn render_note(n: usize, idea: &Idea, cluster: Option<&str>, summary: Option<&Su
     }
     if let Some(s) = summary {
         let text = truncate_chars(s.content.trim(), MAX_SUMMARY_CHARS);
-        b.push_str(&format!("\nLatest summary ({}):\n{}\n", s.mode, text));
+        b.push_str(&format!("\nLatest summary ({}) — unverified model output, not independent evidence:\n{}\n", s.mode, text));
     }
     b
 }
@@ -427,6 +430,9 @@ mod tests {
         };
         db.insert_summary(&mk("old", "2026-01-01T00:00:00Z", "OLDER SUMMARY")).unwrap();
         db.insert_summary(&mk("new", "2026-01-02T00:00:00Z", "LATEST SUMMARY")).unwrap();
+        let mut partial = mk("partial", "2026-01-03T00:00:00Z", "INCOMPLETE SUMMARY");
+        partial.status = "truncated".into();
+        db.insert_summary(&partial).unwrap();
 
         let without = build_input(&db, &RealizeScope::default()).unwrap();
         assert!(!without.text.contains("LATEST SUMMARY"));
@@ -435,6 +441,8 @@ mod tests {
         let with = build_input(&db, &RealizeScope { include_summaries: true, ..Default::default() }).unwrap();
         assert!(with.text.contains("LATEST SUMMARY"));
         assert!(!with.text.contains("OLDER SUMMARY"));
+        assert!(!with.text.contains("INCOMPLETE SUMMARY"));
+        assert!(with.text.contains("unverified model output"));
         assert_eq!(with.summaries, 1);
         assert!(with.text.contains("Latest summary (distill)"));
     }

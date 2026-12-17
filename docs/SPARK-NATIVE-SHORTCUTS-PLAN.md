@@ -1,7 +1,7 @@
 # Spark native Hyprland shortcuts — implementation plan
 
 Date: 2026-12-13
-Repository: `/home/sikmindz/projects/spark`
+Repository: `~/projects/spark`
 Branch at planning time: `fix/spoken-quick-capture` @ `f676e72` (matches `origin/main`; working tree already dirty from the interrupted 2026-12-12 session)
 Host: Hyprland `0.57.2-12.1`, Omarchy Lua config, `xdg-desktop-portal` `1.22.1-2`, `xdg-desktop-portal-hyprland` `1.5.0-2`
 

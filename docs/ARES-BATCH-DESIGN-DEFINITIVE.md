@@ -23,7 +23,7 @@ You asked for the *best way* to use these models, not just what to use them on. 
 ## 1. The MSI finding (your out-of-band addition)
 
 Observed live:
-- MSI is already tunneled: `ssh -L 127.0.0.1:11436:127.0.0.1:11434 msi` → local port 11436 reaches its Ollama. `Host msi → 192.168.50.69, user jstevenson`.
+- MSI is already tunneled: `ssh -L 127.0.0.1:11436:127.0.0.1:11434 msi` → local port 11436 reaches its Ollama.
 - MSI Ollama = **0.34.4** — below the **0.35 minimum** for `/v1/systemone`. It has **no tev models**.
 - MSI hardware: **31 Gi RAM (22 Gi available)**, 21 Gi disk free, GTX 1070.
 - `nvidia-smi` currently fails with **driver/library version mismatch** (NVML 580.196); this is a real blocker for GPU inference but not for CPU fallback.

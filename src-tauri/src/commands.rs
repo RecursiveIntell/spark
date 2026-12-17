@@ -402,7 +402,7 @@ pub async fn summarize(
         tokio::pin!(list_future);
         let listed = loop {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+                state.cancels.lock().ok().and_then(|mut m| m.remove(&run_id));
                 let _ = app.emit(
                     "spark://error",
                     StreamError {
@@ -420,7 +420,7 @@ pub async fn summarize(
         match listed {
             Ok(models) => model = models.first().map(|m| m.id.clone()),
             Err(err) => {
-                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+                state.cancels.lock().ok().and_then(|mut m| m.remove(&run_id));
                 return Err(err.to_string());
             }
         }
@@ -428,7 +428,7 @@ pub async fn summarize(
     let model = match model {
         Some(m) => m,
         None => {
-            state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+            state.cancels.lock().ok().and_then(|mut m| m.remove(&run_id));
             return Err("no model available — install one in Ollama or set a model".into());
         }
     };
@@ -668,7 +668,7 @@ pub async fn realize(
         tokio::pin!(list_future);
         let listed = loop {
             if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+                state.cancels.lock().ok().and_then(|mut m| m.remove(&run_id));
                 let _ = app.emit(
                     "spark://realize-error",
                     StreamError {
@@ -686,7 +686,7 @@ pub async fn realize(
         match listed {
             Ok(models) => model = models.first().map(|m| m.id.clone()),
             Err(err) => {
-                state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+                state.cancels.lock().ok().and_then(|mut m| m.remove(&run_id));
                 return Err(err.to_string());
             }
         }
@@ -694,7 +694,7 @@ pub async fn realize(
     let model = match model {
         Some(m) => m,
         None => {
-            state.cancels.lock().ok().map(|mut m| m.remove(&run_id));
+            state.cancels.lock().ok().and_then(|mut m| m.remove(&run_id));
             return Err("no model available — install one in Ollama or set a model".into());
         }
     };

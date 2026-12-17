@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { buildRequest, parseSse, streamSummary, createBridgeApi, createBus, transcribeWav, BridgeError, DESKTOP_ONLY } from "../src/bridge-client.ts";
 
-const cfg = { baseUrl: "https://hp.tail445500.ts.net:8444/", token: "tok-123" };
+const cfg = { baseUrl: "https://desk.tail0example.ts.net:8444/", token: "tok-123" };
 
 test("requests carry the device token and a normalized URL", () => {
   const { url, init } = buildRequest(cfg, "GET", "/api/ideas");
-  assert.equal(url, "https://hp.tail445500.ts.net:8444/api/ideas");
+  assert.equal(url, "https://desk.tail0example.ts.net:8444/api/ideas");
   assert.equal((init.headers as Record<string, string>).Authorization, "Bearer tok-123");
   assert.equal(init.body, undefined);
 });

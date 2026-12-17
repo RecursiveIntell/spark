@@ -12,7 +12,7 @@
 export const DESKTOP_ONLY = "This feature is only available in the Spark desktop app.";
 
 export interface BridgeConfig {
-  baseUrl: string; // e.g. "https://hp.tail445500.ts.net:8444"
+  baseUrl: string; // e.g. "https://desk.tail0example.ts.net:8444"
   token: string;   // the device token shown once at pairing
 }
 

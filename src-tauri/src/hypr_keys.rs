@@ -970,11 +970,11 @@ mod tests {
     #[test]
     fn dictation_toggle_line_is_a_runnable_shell_command() {
         let chord = canonical_chord("code:91").unwrap();
-        let line = lua_line(Action::DictationToggle, &chord, "/home/sikmindz/.local/bin/spark");
+        let line = lua_line(Action::DictationToggle, &chord, "/home/alex/.local/bin/spark");
         // The Lua string must not contain a Lua call; the dispatcher is literal text.
         assert!(!line.contains("o.shell_quote"), "{line}");
         assert!(
-            line.contains("'/home/sikmindz/.local/bin/spark' --shortcut dictation-toggle toggle"),
+            line.contains("'/home/alex/.local/bin/spark' --shortcut dictation-toggle toggle"),
             "{line}"
         );
     }

@@ -1468,8 +1468,8 @@ mod tests {
     #[test]
     fn refuses_non_tailnet_bind() {
         assert!(check_bind("0.0.0.0".parse().unwrap()).is_err());
-        assert!(check_bind("192.168.50.148".parse().unwrap()).is_err());
-        assert!(check_bind("100.83.204.11".parse().unwrap()).is_ok());
+        assert!(check_bind("192.168.1.20".parse().unwrap()).is_err());
+        assert!(check_bind("100.64.12.34".parse().unwrap()).is_ok());
     }
 
     /// Real socket, real HTTP. Binds to this host's tailnet address on an

@@ -177,22 +177,27 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
     getSettings: () => get<unknown>("/api/settings"),
     summarize: async (input: { idea_id: string; mode: string; provider_id?: string; model?: string; text?: string; run_id?: string }) => {
       const runId = input.run_id || crypto.randomUUID();
-      // Like the desktop command: resolves when the stream ends, emits
-      // spark://error for listeners, and rejects on a real failure (not on a
-      // cancel) so the caller can show what went wrong.
+      // A matching completion or cancellation terminates the summary.
+      let terminal = false;
       let failure: string | null = null;
       try {
         await streamSummary(cfg, input.idea_id, { mode: input.mode, provider_id: input.provider_id, model: input.model, text: input.text, run_id: runId },
           (event, data) => {
-            if (event === "spark://error" && (data as { run_id?: string })?.run_id === runId) {
+            if (terminal || (data as { run_id?: string })?.run_id !== runId) return;
+            if (event === "spark://done") terminal = true;
+            if (event === "spark://error") {
+              terminal = true;
               const message = String((data as { message?: unknown }).message ?? "summary failed");
               if (message !== "cancelled") failure = message;
             }
             bus.emit(event, data);
           }, fetchImpl);
+        if (!terminal) throw new Error("Summary stream ended before a result arrived");
       } catch (err) {
-        failure = err instanceof Error ? err.message : String(err);
-        bus.emit("spark://error", { run_id: runId, message: failure });
+        if (!terminal) {
+          failure = err instanceof Error ? err.message : String(err);
+          bus.emit("spark://error", { run_id: runId, message: failure });
+        }
       }
       if (failure !== null) throw new Error(failure);
       return runId;

@@ -162,3 +162,55 @@ test("a phone cannot reach the bridge's own admin controls", async () => {
     assert.equal(api[name], undefined, `${name} must not exist on the browser client`);
   }
 });
+
+
+test("a summary without a terminal event for its run emits an error and rejects", async () => {
+  const frames = [
+    'event: spark://token\ndata: {"run_id":"r","delta":"partial"}\n\n',
+    'event: spark://done\ndata: {"run_id":"other","summary":{}}\n\n',
+  ];
+  for (const stream of [frames[0], frames.join("")]) {
+    const bus = createBus();
+    const errors: unknown[] = [];
+    bus.on("spark://error", (error) => errors.push(error));
+    const api = createBridgeApi(cfg, async () => new Response(stream), bus);
+    await assert.rejects(
+      api.summarize({ idea_id: "i", mode: "distill", run_id: "r" }),
+      /Summary stream ended before a result arrived/,
+    );
+    assert.deepEqual(errors, [{ run_id: "r", message: "Summary stream ended before a result arrived" }]);
+  }
+});
+
+
+test("a transport failure after the terminal frame preserves the reported outcome", async () => {
+  for (const [event, payload, failure] of [
+    ["spark://done", { summary: {} }, null],
+    ["spark://error", { message: "cancelled" }, null],
+    ["spark://error", { message: "provider failed" }, /provider failed/],
+  ] as const) {
+    const frame = new TextEncoder().encode(
+      `event: ${event}\ndata: ${JSON.stringify({ run_id: "r", ...payload })}\n\n`,
+    );
+    let sent = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent) {
+          controller.error(new Error("late transport failure"));
+          return;
+        }
+        sent = true;
+        controller.enqueue(frame);
+      },
+    });
+    const bus = createBus();
+    const events: string[] = [];
+    bus.on("spark://done", () => events.push("spark://done"));
+    bus.on("spark://error", () => events.push("spark://error"));
+    const api = createBridgeApi(cfg, async () => new Response(stream), bus);
+    const result = api.summarize({ idea_id: "i", mode: "distill", run_id: "r" });
+    if (failure) await assert.rejects(result, failure);
+    else assert.equal(await result, "r");
+    assert.deepEqual(events, [event]);
+  }
+});

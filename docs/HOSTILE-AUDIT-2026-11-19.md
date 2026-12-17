@@ -1,6 +1,6 @@
 # Hostile Audit Report — Spark
 
-**Target:** `/home/sikmindz/projects/spark` (not a git worktree; audited working tree)
+**Target:** `~/projects/spark` (not a git worktree; audited working tree)
 **Scope:** entire app — Rust backend (`src-tauri/src/*.rs`), TypeScript frontend (`src/*.ts`), CSS, shell scripts, Tauri config/capabilities, dependency surface.
 **Surfaces:** correctness, security, data-loss, privacy, architecture, maintenance.
 **Depth:** deep — source review + live runtime observation + build/test evidence + dependency scan.

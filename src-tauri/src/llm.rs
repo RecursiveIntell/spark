@@ -212,7 +212,7 @@ impl ByteBuf {
                 Err(err) => {
                     let valid = err.valid_up_to();
                     if valid > 0 {
-                        let text = std::str::from_utf8(&self.pending[..valid]).expect("valid_up_to is utf-8");
+                        let text = std::str::from_utf8(&self.pending[..valid]).unwrap_or("");
                         self.text.push_str(text);
                         self.pending.drain(..valid);
                     }

@@ -294,7 +294,7 @@ fn seed_defaults(conn: &Connection) -> rusqlite::Result<()> {
 
 impl Db {
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.0.lock().expect("db mutex poisoned")
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Read one raw setting value, or None if it is absent. Used for bridge
@@ -661,7 +661,7 @@ impl Db {
     }
 
     pub fn delete_provider(&self, id: &str) -> rusqlite::Result<()> {
-        let mut conn = self.0.lock().expect("db mutex poisoned");
+        let mut conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         if id != "ollama" {
             tx.execute("DELETE FROM provider WHERE id=?1", params![id])?;

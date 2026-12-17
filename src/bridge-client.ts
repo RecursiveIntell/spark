@@ -116,16 +116,16 @@ async function streamPost(
 }
 
 /** Tiny in-page event bus. Stands in for Tauri events in the browser. */
-export function createBus() {
-  const handlers = new Map<string, Set<(payload: any) => void>>();
+export function createBus<TPayload = unknown>() {
+  const handlers = new Map<string, Set<(payload: TPayload) => void>>();
   return {
-    on(event: string, fn: (payload: any) => void): () => void {
+    on(event: string, fn: (payload: TPayload) => void): () => void {
       let set = handlers.get(event);
       if (!set) handlers.set(event, (set = new Set()));
       set.add(fn);
       return () => { set!.delete(fn); };
     },
-    emit(event: string, payload: unknown) {
+    emit(event: string, payload: TPayload) {
       for (const fn of [...(handlers.get(event) ?? [])]) fn(payload);
     },
   };

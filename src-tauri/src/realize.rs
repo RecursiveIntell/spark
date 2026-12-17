@@ -29,8 +29,18 @@ pub fn request_text(input: &RealizeInput, scope: &RealizeScope) -> String {
 }
 
 /// What one run will send: the text, plus what it actually contained.
+#[derive(Debug, serde::Serialize)]
+struct SourceReceipt {
+    note: usize,
+    idea_id: String,
+    revision: String,
+    summary_id: Option<String>,
+    partial: bool,
+}
+
 pub struct RealizeInput {
     pub text: String,
+    sources: Vec<SourceReceipt>,
     pub idea_count: i64,
     pub total_notes: i64,
     pub excluded: i64,
@@ -123,39 +133,57 @@ pub(crate) fn build_input_at(
     let cap_truncated = notes.len() as i64 > max_ideas;
     notes.truncate(max_ideas as usize);
 
-    let budget = MAX_INPUT_CHARS.saturating_sub(HEADER_RESERVE);
+    // Reserve the exact question suffix as well as the bounded header.
+    let question_chars = scope.question.as_deref().map_or(0, |q| {
+        "\n\n--- End of notes ---\n\nNotebook question:\n".chars().count() + q.trim().chars().count()
+    });
+    let budget = MAX_INPUT_CHARS.saturating_sub(HEADER_RESERVE + question_chars);
     let mut body = String::new();
     let mut body_chars = 0usize;
     let mut included = 0i64;
     let mut summaries = 0i64;
     let mut size_truncated = false;
+    let mut sources = Vec::new();
 
     for (i, idea) in notes.iter().enumerate() {
-        let summary: Option<Summary> = if scope.include_summaries {
+        let mut summary: Option<Summary> = if scope.include_summaries {
             db.list_summaries(&idea.id)
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .next()
+                .find(|s| {
+                    s.status == "ok"
+                        && s.source_revision.as_deref() == Some(idea.updated_at.as_str())
+                        && s.input_sha256.is_some()
+                })
         } else {
             None
         };
         let cluster = idea.cluster_id.as_deref().and_then(|id| names.get(id)).map(String::as_str);
-        let block = render_note(i + 1, idea, cluster, summary.as_ref());
+        let mut block = render_note(i + 1, idea, cluster, summary.as_ref());
         let sep = if body.is_empty() { 0 } else { 2 }; // "\n\n"
+        // Prefer more primary source material over secondary model output.
+        if summary.is_some() && body_chars + sep + block.chars().count() > budget {
+            summary = None;
+            block = render_note(i + 1, idea, cluster, None);
+        }
         let block_chars = block.chars().count();
         if body_chars + sep + block_chars > budget {
             let remaining = budget.saturating_sub(body_chars + sep);
             if remaining > 200 {
-                let cut = truncate_chars(&block, remaining.saturating_sub(12));
+                let raw_block = render_note(i + 1, idea, cluster, None);
+                let cut = truncate_chars(&raw_block, remaining.saturating_sub(12));
                 if sep > 0 {
                     body.push_str("\n\n");
                 }
                 body.push_str(&cut);
                 body.push_str("\n[truncated]");
                 included += 1;
-                if summary.is_some() {
-                    summaries += 1;
-                }
+                sources.push(SourceReceipt {
+                    note: i + 1, idea_id: idea.id.clone(), revision: idea.updated_at.clone(),
+                    summary_id: None, partial: true,
+                });
+                // The partial block may not reach the appended summary.
+                // Count only summaries whose complete rendered block was sent.
             }
             size_truncated = true;
             break;
@@ -166,6 +194,10 @@ pub(crate) fn build_input_at(
         body.push_str(&block);
         body_chars += sep + block_chars;
         included += 1;
+        sources.push(SourceReceipt {
+            note: i + 1, idea_id: idea.id.clone(), revision: idea.updated_at.clone(),
+            summary_id: summary.as_ref().map(|s| s.id.clone()), partial: false,
+        });
         if summary.is_some() {
             summaries += 1;
         }
@@ -177,7 +209,7 @@ pub(crate) fn build_input_at(
         String::new()
     } else {
         let mut scope_parts = vec![match &cluster_filter_name {
-            Some(name) => format!("only the cluster \"{name}\""),
+            Some(name) => format!("only the cluster \"{}\"", truncate_chars(name, 100)),
             None => "all clusters".to_string(),
         }];
         scope_parts.push(match scope.since_days {
@@ -185,7 +217,7 @@ pub(crate) fn build_input_at(
             None => "any date".to_string(),
         });
         if scope.include_summaries {
-            scope_parts.push("with each note's latest summary".to_string());
+            scope_parts.push(format!("with {summaries} current-revision secondary summaries where available"));
         }
         let mut header = format!(
             "You are reading {} of {} notes from the author's Spark notebook ({}).\n",
@@ -193,6 +225,9 @@ pub(crate) fn build_input_at(
             total_notes,
             scope_parts.join(", ")
         );
+        if size_truncated {
+            header.push_str("The size limit may have cut the final note; do not infer anything from omitted text.\n");
+        }
         if excluded > 0 {
             header.push_str(&format!(
                 "{excluded} more notes match the scope but were left out by the note or length limit; do not claim anything about them.\n"
@@ -205,6 +240,7 @@ pub(crate) fn build_input_at(
 
     Ok(RealizeInput {
         text,
+        sources,
         idea_count: included,
         total_notes,
         excluded,
@@ -242,7 +278,8 @@ fn render_note(n: usize, idea: &Idea, cluster: Option<&str>, summary: Option<&Su
     }
     if let Some(s) = summary {
         let text = truncate_chars(s.content.trim(), MAX_SUMMARY_CHARS);
-        b.push_str(&format!("\nLatest summary ({}):\n{}\n", s.mode, text));
+        let excerpt = if s.content.trim().chars().count() > MAX_SUMMARY_CHARS { " (excerpt; remainder omitted)" } else { "" };
+        b.push_str(&format!("\nLatest summary ({}){excerpt} — unverified model output, not independent evidence:\n{}\n", s.mode, text));
     }
     b
 }
@@ -279,6 +316,8 @@ pub fn build_realization(
         model,
         prompt_hash: crate::prompts::notebook_prompt_hash(scope.question.is_some()),
         scope: serde_json::to_string(scope).unwrap_or_else(|_| "{}".into()),
+        input_sha256: Some(crate::prompts::input_hash(&request_text(input, scope))),
+        source_manifest: Some(serde_json::json!(input.sources).to_string()),
         idea_count: input.idea_count,
         chars: input.chars as i64,
         summaries: input.summaries,
@@ -398,6 +437,17 @@ mod tests {
     }
 
     #[test]
+    fn full_question_request_respects_character_cap() {
+        let db = crate::db::open_memory().unwrap();
+        let cluster = db.create_cluster(&"c".repeat(1_000), "#ff0000", "").unwrap();
+        note(&db, &cluster.id, "Big", &"x".repeat(60_000));
+        let scope = RealizeScope { cluster_id: Some(cluster.id), question: Some("q".repeat(2_000)), ..Default::default() };
+        let input = build_input(&db, &scope).unwrap();
+        assert!(request_text(&input, &scope).chars().count() <= MAX_INPUT_CHARS);
+        assert!(input.truncated_input);
+    }
+
+    #[test]
     fn a_long_note_is_cut_on_a_character_boundary() {
         let db = crate::db::open_memory().unwrap();
         let big = "é".repeat(60_000); // 2 bytes each: a byte-slice cut would panic
@@ -414,6 +464,8 @@ mod tests {
         let mk = |id: &str, created: &str, content: &str| Summary {
             id: id.into(),
             idea_id: idea.id.clone(),
+            input_sha256: Some(crate::prompts::input_hash(&format!("{}\n\n{}", idea.title, idea.body))),
+            source_revision: Some(idea.updated_at.clone()),
             mode: "distill".into(),
             provider: "ollama".into(),
             model: "m".into(),
@@ -427,6 +479,12 @@ mod tests {
         };
         db.insert_summary(&mk("old", "2026-01-01T00:00:00Z", "OLDER SUMMARY")).unwrap();
         db.insert_summary(&mk("new", "2026-01-02T00:00:00Z", "LATEST SUMMARY")).unwrap();
+        let mut partial = mk("partial", "2026-01-03T00:00:00Z", "INCOMPLETE SUMMARY");
+        partial.status = "truncated".into();
+        db.insert_summary(&partial).unwrap();
+        let mut stale = mk("stale", "2026-01-04T00:00:00Z", "STALE SUMMARY");
+        stale.source_revision = Some("old revision".into());
+        db.insert_summary(&stale).unwrap();
 
         let without = build_input(&db, &RealizeScope::default()).unwrap();
         assert!(!without.text.contains("LATEST SUMMARY"));
@@ -435,6 +493,9 @@ mod tests {
         let with = build_input(&db, &RealizeScope { include_summaries: true, ..Default::default() }).unwrap();
         assert!(with.text.contains("LATEST SUMMARY"));
         assert!(!with.text.contains("OLDER SUMMARY"));
+        assert!(!with.text.contains("INCOMPLETE SUMMARY"));
+        assert!(!with.text.contains("STALE SUMMARY"));
+        assert!(with.text.contains("unverified model output"));
         assert_eq!(with.summaries, 1);
         assert!(with.text.contains("Latest summary (distill)"));
     }
@@ -448,7 +509,7 @@ mod tests {
         assert!(input.text.contains("You are reading 1 of 1 notes"));
         assert!(input.text.contains("only the cluster \"work\""));
         assert!(input.text.contains("last 30 days"));
-        assert!(input.text.contains("latest summary"));
+        assert!(input.text.contains("0 current-revision secondary summaries"));
         assert!(input.text.contains("tags:"));
     }
 
@@ -484,6 +545,11 @@ mod tests {
         let r = build_realization(&p, "m".into(), &scope, &input, Generation { content: "out".into(), tokens_in: Some(1), tokens_out: Some(2), latency_ms: 9, truncated: false });
         assert_eq!(r.status, "ok");
         assert_eq!(r.idea_count, 1);
+        assert_eq!(r.input_sha256, Some(crate::prompts::input_hash(&request_text(&input, &scope))));
+        let manifest: serde_json::Value = serde_json::from_str(r.source_manifest.as_deref().unwrap()).unwrap();
+        assert_eq!(manifest[0]["note"], 1);
+        assert_eq!(manifest[0]["partial"], false);
+        assert!(manifest[0]["idea_id"].is_string());
         assert_eq!(r.prompt_hash, crate::prompts::realization_prompt_hash());
         let scope_back: RealizeScope = serde_json::from_str(&r.scope).unwrap();
         assert_eq!(scope_back.max_ideas, Some(1));

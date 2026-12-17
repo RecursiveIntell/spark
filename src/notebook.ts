@@ -65,7 +65,7 @@ export async function wireNotebook(trigger: HTMLElement, options: () => {
   }
   function show(r: NotebookResult) {
     output.innerHTML = renderMarkdown(r.content);
-    coverage.textContent = `${r.idea_count} notes included.${r.truncated_input ? " Partial scope coverage." : ""}${r.status === "truncated" ? " The model response ended early." : ""}`;
+    coverage.textContent = `${r.idea_count} notes included. Model-generated, not verified.${r.truncated_input ? " Partial scope coverage." : ""}${r.status === "truncated" ? " The model response ended early." : ""}${!r.input_sha256 ? " Legacy result: exact input not recorded." : ""}`;
   }
   await onNotebookToken(e => {
     if (e.run_id !== current) return;

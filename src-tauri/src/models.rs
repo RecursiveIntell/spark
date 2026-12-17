@@ -41,6 +41,10 @@ pub struct IdeaListItem {
 pub struct Summary {
     pub id: String,
     pub idea_id: String,
+    /// Full SHA-256 of the exact user text sent to the provider; absent for legacy rows.
+    pub input_sha256: Option<String>,
+    /// Idea revision only when the transmitted text exactly matched that stored revision.
+    pub source_revision: Option<String>,
     pub mode: String,
     pub provider: String,
     pub model: String,
@@ -175,8 +179,13 @@ pub struct Realization {
     pub provider: String,
     pub model: String,
     pub prompt_hash: String,
-    /// JSON of the RealizeScope that produced this. Records what the model saw.
+    /// JSON of the requested RealizeScope, not a record of the exact sources.
     pub scope: String,
+    /// Full SHA-256 of the actual user message (including any question).
+    pub input_sha256: Option<String>,
+    /// JSON array of included source identities, revisions, and coverage.
+    /// Absent for legacy generations; this does not retain deleted note text.
+    pub source_manifest: Option<String>,
     pub idea_count: i64,
     pub chars: i64,
     pub summaries: i64,

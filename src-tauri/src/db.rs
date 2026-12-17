@@ -206,6 +206,18 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
         // bump this and run their ALTERs before any new column is read.
         conn.pragma_update(None, "user_version", 1)?;
     }
+    if version < 2 {
+        // Nullable by design: do not fabricate provenance for legacy rows.
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             ALTER TABLE summary ADD COLUMN input_sha256 TEXT;
+             ALTER TABLE summary ADD COLUMN source_revision TEXT;
+             ALTER TABLE realization ADD COLUMN input_sha256 TEXT;
+             ALTER TABLE realization ADD COLUMN source_manifest TEXT;
+             PRAGMA user_version=2;
+             COMMIT;"
+        )?;
+    }
     Ok(())
 }
 
@@ -508,9 +520,9 @@ impl Db {
     pub fn insert_summary(&self, s: &Summary) -> rusqlite::Result<()> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO summary (id,idea_id,mode,provider,model,prompt_hash,content,tokens_in,tokens_out,latency_ms,created_at,status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-            params![s.id, s.idea_id, s.mode, s.provider, s.model, s.prompt_hash, s.content, s.tokens_in, s.tokens_out, s.latency_ms, s.created_at, s.status],
+            "INSERT INTO summary (id,idea_id,mode,provider,model,prompt_hash,content,tokens_in,tokens_out,latency_ms,created_at,status,input_sha256,source_revision)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+            params![s.id, s.idea_id, s.mode, s.provider, s.model, s.prompt_hash, s.content, s.tokens_in, s.tokens_out, s.latency_ms, s.created_at, s.status, s.input_sha256, s.source_revision],
         )?;
         Ok(())
     }
@@ -518,8 +530,8 @@ impl Db {
     pub fn list_summaries(&self, idea_id: &str) -> rusqlite::Result<Vec<Summary>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id,idea_id,mode,provider,model,prompt_hash,content,tokens_in,tokens_out,latency_ms,created_at,status
-             FROM summary WHERE idea_id=?1 ORDER BY created_at DESC",
+            "SELECT id,idea_id,mode,provider,model,prompt_hash,content,tokens_in,tokens_out,latency_ms,created_at,status,input_sha256,source_revision
+             FROM summary WHERE idea_id=?1 ORDER BY created_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map(params![idea_id], |r| {
             Ok(Summary {
@@ -535,6 +547,8 @@ impl Db {
                 latency_ms: r.get(9)?,
                 created_at: r.get(10)?,
                 status: r.get(11)?,
+                input_sha256: r.get(12)?,
+                source_revision: r.get(13)?,
             })
         })?;
         rows.collect()
@@ -550,12 +564,12 @@ impl Db {
     pub fn insert_realization(&self, r: &Realization) -> rusqlite::Result<()> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO realization (id,content,provider,model,prompt_hash,scope,idea_count,chars,summaries,truncated_input,tokens_in,tokens_out,latency_ms,created_at,status)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            "INSERT INTO realization (id,content,provider,model,prompt_hash,scope,idea_count,chars,summaries,truncated_input,tokens_in,tokens_out,latency_ms,created_at,status,input_sha256,source_manifest)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             params![
                 r.id, r.content, r.provider, r.model, r.prompt_hash, r.scope,
                 r.idea_count, r.chars, r.summaries, r.truncated_input as i64,
-                r.tokens_in, r.tokens_out, r.latency_ms, r.created_at, r.status
+                r.tokens_in, r.tokens_out, r.latency_ms, r.created_at, r.status, r.input_sha256, r.source_manifest
             ],
         )?;
         Ok(())
@@ -563,7 +577,7 @@ impl Db {
     pub fn list_realizations(&self) -> rusqlite::Result<Vec<Realization>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id,content,provider,model,prompt_hash,scope,idea_count,chars,summaries,truncated_input,tokens_in,tokens_out,latency_ms,created_at,status
+            "SELECT id,content,provider,model,prompt_hash,scope,idea_count,chars,summaries,truncated_input,tokens_in,tokens_out,latency_ms,created_at,status,input_sha256,source_manifest
              FROM realization ORDER BY created_at DESC, rowid DESC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -583,6 +597,8 @@ impl Db {
                 latency_ms: r.get(12)?,
                 created_at: r.get(13)?,
                 status: r.get(14)?,
+                input_sha256: r.get(15)?,
+                source_manifest: r.get(16)?,
             })
         })?;
         rows.collect()
@@ -824,6 +840,8 @@ mod tests {
         let s = Summary {
             id: uuid::Uuid::new_v4().to_string(),
             idea_id: idea.id.clone(),
+            input_sha256: Some(crate::prompts::input_hash("b")),
+            source_revision: Some(idea.updated_at.clone()),
             mode: "distill".into(),
             provider: "ollama".into(),
             model: "qwen3.5:0.8b".into(),
@@ -839,6 +857,8 @@ mod tests {
         let list = db.list_summaries(&idea.id).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].content, "summary text");
+        assert_eq!(list[0].input_sha256, s.input_sha256);
+        assert_eq!(list[0].source_revision, s.source_revision);
         db.delete_idea(&idea.id).unwrap();
         assert!(db.list_summaries(&idea.id).unwrap().is_empty());
     }
@@ -907,13 +927,41 @@ mod tests {
     }
 
     #[test]
+    fn v1_upgrade_keeps_legacy_summary_without_invented_provenance() {
+        let db = open_memory().unwrap();
+        let idea = db.create_idea(None, "legacy", "body", &[], "app").unwrap();
+        {
+            let conn = db.conn();
+            conn.execute_batch(
+                "ALTER TABLE summary DROP COLUMN input_sha256;
+                 ALTER TABLE summary DROP COLUMN source_revision;
+                 ALTER TABLE realization DROP COLUMN input_sha256;
+                 ALTER TABLE realization DROP COLUMN source_manifest;
+                 PRAGMA user_version=1;"
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO summary (id,idea_id,mode,provider,model,prompt_hash,content,created_at)
+                 VALUES ('legacy',?1,'distill','p','m','h','original','2026-01-01T00:00:00Z')",
+                params![idea.id],
+            ).unwrap();
+            init(&conn).unwrap();
+            init(&conn).unwrap();
+        }
+        let rows = db.list_summaries(&idea.id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].content, "original");
+        assert!(rows[0].input_sha256.is_none());
+        assert!(rows[0].source_revision.is_none());
+    }
+
+    #[test]
     fn schema_user_version_is_set() {
         let db = open_memory().unwrap();
         let version: i64 = db
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -1110,6 +1158,8 @@ mod tests {
             model: "m".into(),
             prompt_hash: "h".into(),
             scope: r#"{"cluster_id":null,"since_days":null,"include_summaries":false,"max_ideas":60}"#.into(),
+            input_sha256: Some(crate::prompts::input_hash("example")),
+            source_manifest: Some("[]".into()),
             idea_count: 3,
             chars: 100,
             summaries: 0,
@@ -1126,6 +1176,8 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].id, "b", "newest first");
         assert_eq!(list[1].content, "content a");
+        assert_eq!(list[1].input_sha256, mk("a", "").input_sha256);
+        assert_eq!(list[1].source_manifest.as_deref(), Some("[]"));
         db.delete_realization("a").unwrap();
         assert_eq!(db.list_realizations().unwrap().len(), 1);
     }

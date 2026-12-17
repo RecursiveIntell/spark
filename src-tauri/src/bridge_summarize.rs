@@ -76,6 +76,8 @@ pub fn choose_model(requested: Option<String>, p: &Provider, settings: &Settings
 /// rather than a long list of positional arguments.
 pub struct Generation {
     pub content: String,
+    pub input_sha256: Option<String>,
+    pub source_revision: Option<String>,
     pub tokens_in: Option<i64>,
     pub tokens_out: Option<i64>,
     pub latency_ms: i64,
@@ -91,6 +93,8 @@ pub fn build_summary(
 ) -> Summary {
     let Generation {
         content,
+        input_sha256,
+        source_revision,
         tokens_in,
         tokens_out,
         latency_ms,
@@ -99,6 +103,8 @@ pub fn build_summary(
     Summary {
         id: uuid::Uuid::new_v4().to_string(),
         idea_id: idea_id.to_string(),
+        input_sha256,
+        source_revision,
         mode: mode.to_string(),
         provider: provider.name.clone(),
         model,
@@ -149,13 +155,8 @@ async fn summarize(
         Ok(None) => return error_response(StatusCode::NOT_FOUND, "idea not found"),
         Err(_) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, "database error"),
     };
-    let text = body.text.clone().unwrap_or_else(|| {
-        if idea.title.is_empty() {
-            idea.body.clone()
-        } else {
-            format!("{}\n\n{}", idea.title, idea.body)
-        }
-    });
+    let (text, source_revision) = prompts::summary_source(&idea, body.text.clone());
+    let input_sha256 = prompts::input_hash(&text);
     if text.trim().is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "nothing to summarize");
     }
@@ -183,7 +184,13 @@ async fn summarize(
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut m) = runs.0.lock() {
+    {
+        let Ok(mut m) = runs.0.lock() else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "run registry unavailable");
+        };
+        if m.contains_key(&run_id) {
+            return error_response(StatusCode::CONFLICT, "summary run already active");
+        }
         m.insert(run_id.clone(), cancel_flag.clone());
     }
 
@@ -232,6 +239,8 @@ async fn summarize(
                     model,
                     Generation {
                         content: out.content,
+                        input_sha256: Some(input_sha256),
+                        source_revision,
                         tokens_in: out.tokens_in,
                         tokens_out: out.tokens_out,
                         latency_ms: latency,
@@ -343,8 +352,8 @@ mod tests {
     #[test]
     fn truncated_generation_is_never_stored_as_ok() {
         let p = provider("p", "m");
-        let ok = build_summary("i", "distill", &p, "m".into(), Generation { content: "done".into(), tokens_in: None, tokens_out: None, latency_ms: 1, truncated: false });
-        let cut = build_summary("i", "distill", &p, "m".into(), Generation { content: "half".into(), tokens_in: None, tokens_out: None, latency_ms: 1, truncated: true });
+        let ok = build_summary("i", "distill", &p, "m".into(), Generation { content: "done".into(), input_sha256: None, source_revision: None, tokens_in: None, tokens_out: None, latency_ms: 1, truncated: false });
+        let cut = build_summary("i", "distill", &p, "m".into(), Generation { content: "half".into(), input_sha256: None, source_revision: None, tokens_in: None, tokens_out: None, latency_ms: 1, truncated: true });
         assert_eq!(ok.status, "ok");
         assert_eq!(cut.status, "truncated");
     }
@@ -352,14 +361,14 @@ mod tests {
     #[test]
     fn summary_records_the_prompt_hash_of_its_mode() {
         let p = provider("p", "m");
-        let s = build_summary("i", "distill", &p, "m".into(), Generation { content: "x".into(), tokens_in: None, tokens_out: None, latency_ms: 1, truncated: false });
+        let s = build_summary("i", "distill", &p, "m".into(), Generation { content: "x".into(), input_sha256: None, source_revision: None, tokens_in: None, tokens_out: None, latency_ms: 1, truncated: false });
         assert_eq!(s.prompt_hash, prompts::prompt_hash("distill"));
     }
 
     #[test]
     fn provider_key_is_not_part_of_the_summary_record() {
         let p = provider("p", "m");
-        let s = build_summary("i", "distill", &p, "m".into(), Generation { content: "x".into(), tokens_in: None, tokens_out: None, latency_ms: 1, truncated: false });
+        let s = build_summary("i", "distill", &p, "m".into(), Generation { content: "x".into(), input_sha256: None, source_revision: None, tokens_in: None, tokens_out: None, latency_ms: 1, truncated: false });
         let json = serde_json::to_string(&s).unwrap();
         assert!(!json.contains("sk-SECRET"), "{json}");
     }

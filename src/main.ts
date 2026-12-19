@@ -1,6 +1,7 @@
 // Spark — main application. Vanilla TS, no framework.
 import { api, bridgeReady, IS_PHONE, onToken, onDone, onError, onCaptured, onDictationCloseBlocked, onQuitRequested, onMainClose, onCaptureClose, requestMainQuit, onDictationHotkeyStarted, onDictationHotkeyTranscribing, onDictationHotkeyStopped, onDictationHotkeyError, type Cluster, type Idea, type IdeaListItem, type Summary, type ProviderView, type Settings, type ModelInfo, type ThemePalette } from "./api";
 import { wireNotebook } from "./notebook";
+import { wireFollowUps } from "./followup-ui";
 import { renderMarkdown, escapeHtml } from "./markdown";
 import { createHideOnClose } from "./main-close";
 import { captureEscapeAction, shouldAdoptCaptureIdea } from "./capture-policy";
@@ -211,6 +212,7 @@ function buildMainLayout() {
           <button class="ghost" id="btn-copy-summary">Copy</button>
           <button class="ghost" id="btn-export-md">Export .md</button>
         </div>
+        <section class="followup-panel" id="followup-panel" aria-label="Follow-up questions"></section>
       </div>
     </div>
     <div class="statusbar">
@@ -484,7 +486,10 @@ function renderModelPicker() {
   msel.value = active;
 }
 
+let followups: Awaited<ReturnType<typeof wireFollowUps>> | null = null;
+
 function renderDistill() {
+  followups?.sync();
   const body = $("#distill-body");
   const meta = $("#run-meta");
   const hist = $("#history-select") as HTMLSelectElement;
@@ -538,6 +543,7 @@ function setSaveState(state: "saved" | "saving" | "dirty" | "") {
   const el = $("#save-state");
   el.className = "save-state " + (state === "saving" ? "saving" : state === "saved" ? "saved" : "");
   el.textContent = state === "saved" ? "saved" : state === "saving" ? "saving…" : state === "dirty" ? "unsaved" : "";
+  followups?.sync();
 }
 
 // ---------------------------------------------------------------------------
@@ -2232,6 +2238,15 @@ async function initMain() {
       if (path !== "cancelled") toast(`exported → ${path}`);
     } catch (err) { toast(`export failed: ${err}`, true); }
   });
+  followups = await wireFollowUps($("#followup-panel"), {
+    current: () => S.current,
+    dirty: () => S.dirty,
+    providerId: () => S.settings?.active_provider_id,
+    model: () => ($("#model-select") as HTMLSelectElement).value || undefined,
+    save: async () => { if (busyEditor()) return false; return saved(); },
+    toast,
+  });
+  followups.sync();
   await wireNotebook($("#btn-notebook"), () => ({ clusters: S.clusters, active: S.activeCluster, provider: S.providers.find(p => p.id === S.settings?.active_provider_id)?.name }));
   $("#btn-settings").addEventListener("click", () => void openSettings());
   $("#settings-close").addEventListener("click", closeSettings);

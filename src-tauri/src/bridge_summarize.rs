@@ -207,6 +207,7 @@ async fn summarize(
     let system = prompts::system_prompt(&mode);
     let req = ChatRequest {
         system,
+        history: Vec::new(),
         user: text,
         model: model.clone(),
         temperature: 0.3,

@@ -116,6 +116,31 @@ pub struct SearchResult {
     pub snippet: String,
 }
 
+/// One saved follow-up exchange about an idea: the user's question and the
+/// model's answer, recorded together once the answer completed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FollowUp {
+    pub id: String,
+    pub idea_id: String,
+    /// Position in the idea's conversation, starting at 1.
+    pub seq: i64,
+    pub question: String,
+    pub answer: String,
+    /// "ok" or "truncated" (the provider ended without its terminal marker).
+    pub status: String,
+    /// The idea's `updated_at` when the question was asked.
+    pub source_revision: Option<String>,
+    /// SHA-256 of the exact note text sent with the question.
+    pub input_sha256: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub prompt_hash: String,
+    pub tokens_in: Option<i64>,
+    pub tokens_out: Option<i64>,
+    pub latency_ms: i64,
+    pub created_at: String,
+}
+
 /// A streaming token event payload.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamToken {

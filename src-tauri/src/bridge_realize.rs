@@ -140,6 +140,7 @@ async fn run(
     let scope = body.scope.clone();
     let req = ChatRequest {
         system: prompts::notebook_prompt(scope.question.is_some()),
+        history: Vec::new(),
         user: realize::request_text(&built, &scope),
         model: model.clone(),
         temperature: 0.4,

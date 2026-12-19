@@ -216,6 +216,33 @@ export function createBridgeApi(cfg: BridgeConfig, fetchImpl: typeof fetch = fet
       return input.run_id;
     },
     cancelSummarize: (runId: string) => send<void>("POST", `/api/summaries/${encodeURIComponent(runId)}/cancel`),
+    listFollowUps: (ideaId: string) => get<unknown[]>(`/api/ideas/${encodeURIComponent(ideaId)}/followups`),
+    clearFollowUps: (ideaId: string) =>
+      send<{ removed: number }>("DELETE", `/api/ideas/${encodeURIComponent(ideaId)}/followups`).then((r) => r.removed),
+    cancelFollowUp: (runId: string) => send<void>("POST", `/api/followups/${encodeURIComponent(runId)}/cancel`),
+    // Same outcome as the desktop command: the saved turn, null when
+    // cancelled, or a rejection. Exactly one terminal event reaches the bus;
+    // a stream that closes without one is a failure, never a saved answer.
+    askFollowUp: async (input: { idea_id: string; question: string; provider_id?: string; model?: string; run_id: string }) => {
+      const { idea_id, ...body } = input;
+      let outcome: { turn: unknown } | { error: string } | null = null;
+      const finish = (event: string, data: unknown) => {
+        if (outcome || (data as { run_id?: string })?.run_id !== input.run_id) return;
+        if (event === "spark://followup-done") outcome = { turn: (data as { turn?: unknown }).turn ?? null };
+        else if (event === "spark://followup-error") outcome = { error: String((data as { message?: unknown }).message ?? "follow-up failed") };
+        bus.emit(event, data);
+      };
+      try {
+        await streamPost(cfg, `/api/ideas/${encodeURIComponent(idea_id)}/followups/ask`, body, "spark://followup-error", finish, fetchImpl);
+      } catch (err) {
+        finish("spark://followup-error", { run_id: input.run_id, message: err instanceof Error ? err.message : String(err) });
+      }
+      finish("spark://followup-error", { run_id: input.run_id, message: "The connection ended before the answer finished; nothing was saved." });
+      const result = outcome as { turn: unknown } | { error: string } | null;
+      if (result && "turn" in result) return result.turn as never;
+      if (result && result.error === "cancelled") return null;
+      throw new Error(result?.error ?? "follow-up failed");
+    },
     deleteSummary: (id: string) => send<void>("DELETE", `/api/summaries/${encodeURIComponent(id)}`),
 
     // Display preferences a phone may change: summary type, provider/model choice,

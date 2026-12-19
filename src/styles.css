@@ -343,6 +343,26 @@ select option { background: var(--bg-darker); color: var(--fg); }
 }
 .distill-footer .run-meta { font-size: 10px; color: var(--muted); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* follow-up questions under the summary. The summary keeps its natural
+   height up to a cap; the conversation takes the rest of the pane. */
+.distill-pane:has(.followup-panel) .distill-body { flex: 0 1 auto; max-height: 45%; }
+.followup-panel {
+  flex: 1 1 0; min-height: 180px; display: flex; flex-direction: column;
+  border-top: 1px solid var(--border);
+}
+.followup-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px 6px; }
+.followup-head .distill-title { flex: 1; font-size: 10px; text-transform: uppercase; letter-spacing: 1.5px; color: var(--muted); }
+.followup-log { flex: 1 1 auto; overflow-y: auto; min-height: 0; padding: 4px 16px 8px; }
+.followup-empty { color: var(--muted); font-size: 12px; padding: 8px 0; line-height: 1.6; }
+.followup-turn { padding: 8px 0; border-bottom: 1px dashed var(--border); }
+.followup-turn:last-child { border-bottom: 0; }
+.followup-q { font-weight: 600; white-space: pre-wrap; overflow-wrap: anywhere; margin-bottom: 4px; }
+.followup-q::before { content: "Q  "; color: var(--muted); font-weight: 400; }
+.followup-meta { font-size: 10px; color: var(--muted); margin-top: 4px; }
+.followup-meta.error { color: var(--highlight); }
+.followup-form { display: flex; gap: 8px; align-items: flex-end; padding: 8px 14px 12px; }
+.followup-form textarea { flex: 1; min-width: 0; resize: vertical; font: inherit; }
+
 /* markdown rendering */
 .md { font-size: 13px; line-height: 1.65; word-wrap: break-word; }
 .md h1, .md h2, .md h3 { color: var(--fg-bright); margin: 14px 0 6px; line-height: 1.3; }

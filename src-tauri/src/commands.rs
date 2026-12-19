@@ -4,7 +4,7 @@ use crate::llm::{self, ChatRequest};
 use crate::models::*;
 use crate::prompts;
 use crate::theme;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -310,6 +310,7 @@ pub async fn test_provider_inner(
     };
     let req = ChatRequest {
         system: "You are terse.".into(),
+        history: Vec::new(),
         user: "Reply with exactly: OK".into(),
         model,
         temperature: 0.0,
@@ -443,6 +444,7 @@ pub async fn summarize(
     let phash = prompts::prompt_hash(&input.mode);
     let req = ChatRequest {
         system,
+        history: Vec::new(),
         user: text,
         model: model.clone(),
         temperature: 0.3,
@@ -722,6 +724,7 @@ pub async fn realize(
 
     let req = ChatRequest {
         system: prompts::notebook_prompt(input.scope.question.is_some()),
+        history: Vec::new(),
         user: text,
         model: model.clone(),
         temperature: 0.4,
@@ -812,6 +815,130 @@ pub async fn realize(
             );
             Err(msg)
         }
+    }
+}
+
+// ---- follow-up questions about one idea ----
+#[derive(Deserialize)]
+pub struct FollowUpInput {
+    pub idea_id: String,
+    pub question: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub run_id: Option<String>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct FollowUpDone {
+    pub run_id: String,
+    pub turn: crate::models::FollowUp,
+}
+
+#[tauri::command]
+pub fn list_followups(state: State<'_, AppState>, idea_id: String) -> CmdResult<Vec<crate::models::FollowUp>> {
+    state.db.list_followups(&idea_id).map_err(e)
+}
+
+#[tauri::command]
+pub fn clear_followups(state: State<'_, AppState>, idea_id: String) -> CmdResult<usize> {
+    state.db.clear_followups(&idea_id).map_err(e)
+}
+
+/// Ask a follow-up question about one idea. Streams `spark://followup-token`
+/// and ends with exactly one `spark://followup-done` or `spark://followup-error`
+/// for the run. The return value is the authoritative outcome: the saved turn,
+/// `None` when cancelled, or an error. Cancel with `cancel_summarize`.
+#[tauri::command]
+pub async fn ask_followup(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: FollowUpInput,
+) -> CmdResult<Option<crate::models::FollowUp>> {
+    let run_id = input
+        .run_id
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let fail = |message: String| {
+        let _ = app.emit(
+            "spark://followup-error",
+            StreamError { run_id: run_id.clone(), message: message.clone() },
+        );
+        Err(message)
+    };
+    let prepared = match crate::followup::prepare(&state.db, &input.idea_id, &input.question, input.provider_id, input.model) {
+        Ok(p) => p,
+        Err(err) => return fail(err.to_string()),
+    };
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let mut runs = state.cancels.lock().map_err(e)?;
+        if runs.contains_key(&run_id) {
+            return Err("run already active".into());
+        }
+        runs.insert(run_id.clone(), cancel_flag.clone());
+    }
+    let release = || {
+        if let Ok(mut m) = state.cancels.lock() {
+            m.remove(&run_id);
+        }
+    };
+    let model = match prepared.model.clone() {
+        Some(m) => m,
+        None => match llm::list_models(&prepared.provider).await.map(|v| v.into_iter().next()) {
+            Ok(Some(m)) => m.id,
+            Ok(None) => {
+                release();
+                return fail("no model available — install one in Ollama or set a model".into());
+            }
+            Err(err) => {
+                release();
+                return fail(err.to_string());
+            }
+        },
+    };
+    let req = prepared.request(model.clone());
+    let app2 = app.clone();
+    let rid = run_id.clone();
+    let flag = cancel_flag.clone();
+    let start = std::time::Instant::now();
+    let result = llm::chat(
+        &prepared.provider,
+        &req,
+        move |delta| {
+            let _ = app2.emit(
+                "spark://followup-token",
+                StreamToken { run_id: rid.clone(), delta: delta.to_string() },
+            );
+        },
+        || flag.load(std::sync::atomic::Ordering::Relaxed),
+    )
+    .await;
+    release();
+    if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        let _ = app.emit(
+            "spark://followup-error",
+            StreamError { run_id: run_id.clone(), message: "cancelled".into() },
+        );
+        return Ok(None);
+    }
+    let out = match result {
+        Ok(out) => out,
+        Err(llm::LlmError::Cancelled) => {
+            let _ = app.emit(
+                "spark://followup-error",
+                StreamError { run_id: run_id.clone(), message: "cancelled".into() },
+            );
+            return Ok(None);
+        }
+        Err(err) => return fail(err.to_string()),
+    };
+    let latency = start.elapsed().as_millis() as i64;
+    match crate::followup::finish(&state.db, &prepared, model, out, latency) {
+        Ok(turn) => {
+            let _ = app.emit("spark://followup-done", FollowUpDone { run_id: run_id.clone(), turn: turn.clone() });
+            Ok(Some(turn))
+        }
+        Err(message) => fail(message),
     }
 }
 

@@ -288,6 +288,10 @@ pub fn router_with_ui(
                 .with_state((db.clone(), crate::bridge_summarize::SummaryRuns::default())),
         )
         .merge(
+            crate::bridge_followup::followup_routes()
+                .with_state((db.clone(), crate::bridge_followup::FollowUpRuns::default())),
+        )
+        .merge(
             crate::bridge_realize::realize_routes()
                 .with_state((db, crate::bridge_realize::RealizeRuns::default())),
         )
@@ -503,6 +507,114 @@ mod tests {
         let resp = app.oneshot(sign(req)).await.unwrap();
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"[]");
+    }
+
+    fn authed(method: &str, uri: &str, body: Body, json: bool) -> Request<Body> {
+        let mut b = Request::builder().method(method).uri(uri).header(header::AUTHORIZATION, "Bearer tok");
+        if json {
+            b = b.header(header::CONTENT_TYPE, "application/json");
+        }
+        sign(b.body(body).unwrap())
+    }
+
+    /// A one-shot Ollama stand-in on loopback that answers every chat with
+    /// `lines` (NDJSON) and records the request bodies it receives.
+    async fn mock_ollama(lines: &'static str) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let mut n = 0;
+                loop {
+                    let r = sock.read(&mut buf[n..]).await.unwrap_or(0);
+                    if r == 0 { break; }
+                    n += r;
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    if let Some(h) = text.find("\r\n\r\n") {
+                        let len = text[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if n >= h + 4 + len {
+                            seen2.lock().unwrap().push(text[h + 4..].to_string());
+                            break;
+                        }
+                    }
+                }
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", lines.len(), lines);
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn use_mock_provider(db: &crate::db::Db, url: &str) {
+        let mut p = db.get_provider("ollama").unwrap().unwrap();
+        p.base_url = url.into();
+        p.default_model = "mock".into();
+        db.upsert_provider(&p).unwrap();
+    }
+
+    #[tokio::test]
+    async fn followup_routes_require_a_device_token() {
+        let db = test_db();
+        let idea = db.create_idea(None, "t", "b", &[], "app").unwrap();
+        let app = router(state_with("ipad", "tok"), db);
+        let req = Request::builder().uri(format!("/api/ideas/{}/followups", idea.id)).body(Body::empty()).unwrap();
+        assert_eq!(status(app, req).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn followup_empty_question_is_refused_before_any_provider_call() {
+        let db = test_db();
+        let idea = db.create_idea(None, "t", "b", &[], "app").unwrap();
+        let app = router(state_with("ipad", "tok"), db);
+        let req = authed("POST", &format!("/api/ideas/{}/followups/ask", idea.id), Body::from(r#"{"question":"   "}"#), true);
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn followup_streams_one_terminal_event_and_saves_the_turn() {
+        let db = test_db();
+        let idea = db.create_idea(None, "Bridge idea", "note body", &[], "app").unwrap();
+        let (url, seen) = mock_ollama("{\"message\":{\"content\":\"Ans\"},\"done\":false}\n{\"message\":{\"content\":\"wer\"},\"done\":true,\"done_reason\":\"stop\"}\n").await;
+        use_mock_provider(&db, &url);
+        let app = router(state_with("ipad", "tok"), db.clone());
+        let req = authed("POST", &format!("/api/ideas/{}/followups/ask", idea.id), Body::from(r#"{"question":"why?","run_id":"r1"}"#), true);
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(text.matches("event: spark://followup-done").count(), 1, "{text}");
+        assert!(!text.contains("followup-error"), "{text}");
+        let turns = db.list_followups(&idea.id).unwrap();
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].answer, "Answer");
+        assert_eq!(turns[0].status, "ok");
+        let sent = seen.lock().unwrap().join("");
+        assert!(sent.contains("note body") && sent.contains("why?"), "{sent}");
+
+        let list = app.clone().oneshot(authed("GET", &format!("/api/ideas/{}/followups", idea.id), Body::empty(), false)).await.unwrap();
+        let listed = String::from_utf8_lossy(&list.into_body().collect().await.unwrap().to_bytes()).to_string();
+        assert!(listed.contains("Answer"), "{listed}");
+        let cleared = app.oneshot(authed("DELETE", &format!("/api/ideas/{}/followups", idea.id), Body::empty(), false)).await.unwrap();
+        assert_eq!(cleared.status(), StatusCode::OK);
+        assert!(db.list_followups(&idea.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn followup_stream_without_terminal_marker_is_saved_as_truncated() {
+        let db = test_db();
+        let idea = db.create_idea(None, "t", "body", &[], "app").unwrap();
+        let (url, _) = mock_ollama("{\"message\":{\"content\":\"partial\"},\"done\":false}\n").await;
+        use_mock_provider(&db, &url);
+        let app = router(state_with("ipad", "tok"), db.clone());
+        let req = authed("POST", &format!("/api/ideas/{}/followups/ask", idea.id), Body::from(r#"{"question":"q"}"#), true);
+        let body = app.oneshot(req).await.unwrap().into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(text.matches("event: spark://followup-done").count(), 1, "{text}");
+        assert_eq!(db.list_followups(&idea.id).unwrap()[0].status, "truncated");
     }
 
     #[tokio::test]

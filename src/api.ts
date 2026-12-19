@@ -9,6 +9,8 @@ import {
   type Identity,
 } from "./bridge-auth";
 import { startRecording, canRecord, type PhoneRecorder } from "./bridge-dictation";
+import type { FollowUpTurn } from "./followup";
+export type { FollowUpTurn } from "./followup";
 
 // The desktop app runs inside Tauri. A phone or iPad opens the same UI in a
 // plain browser, where there is no Tauri runtime and the Tailscale bridge is
@@ -137,6 +139,14 @@ const tauriApi = {
   summarize: (input: { idea_id: string; mode: string; provider_id?: string; model?: string; text?: string; run_id?: string }) =>
     invoke<string>("summarize", { input }),
   cancelSummarize: (runId: string) => invoke<void>("cancel_summarize", { runId }),
+
+  // Follow-up questions about one idea. Resolves after the terminal event.
+  listFollowUps: (ideaId: string) => invoke<FollowUpTurn[]>("list_followups", { ideaId }),
+  clearFollowUps: (ideaId: string) => invoke<number>("clear_followups", { ideaId }),
+  // Resolves with the saved turn, or null when cancelled; rejects on failure.
+  askFollowUp: (input: { idea_id: string; question: string; provider_id?: string; model?: string; run_id: string }) =>
+    invoke<FollowUpTurn | null>("ask_followup", { input }),
+  cancelFollowUp: (runId: string) => invoke<void>("cancel_summarize", { runId }),
 
   exportMarkdown: (id: string) => invoke<string>("export_idea_markdown", { id }),
   saveMarkdownFile: (id: string) => invoke<string>("save_markdown_file", { id }),
@@ -388,6 +398,10 @@ export function onDone(fn: (d: StreamDone) => void): Promise<UnlistenFn> {
 }
 export function onError(fn: (d: StreamError) => void): Promise<UnlistenFn> {
   return listen<StreamError>("spark://error", (e) => fn(e.payload));
+}
+export function onFollowUpEvent(fn: (event: string, data: unknown) => void): Promise<UnlistenFn[]> {
+  return Promise.all(["spark://followup-token", "spark://followup-done", "spark://followup-error"].map(
+    (name) => listen<unknown>(name, (e) => fn(name, e.payload))));
 }
 export function onCaptured(fn: (d: { idea_id: string; summarize: boolean; show?: boolean; quick?: boolean }) => void): Promise<UnlistenFn> {
   return listen<{ idea_id: string; summarize: boolean; show?: boolean; quick?: boolean }>("spark://captured", (e) => fn(e.payload));

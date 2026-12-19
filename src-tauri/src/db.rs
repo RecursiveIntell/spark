@@ -60,6 +60,16 @@ impl From<rusqlite::Error> for IdeaWriteError {
     }
 }
 
+/// Outcome of appending a follow-up turn.
+#[derive(Debug)]
+pub enum FollowUpWrite {
+    Stored(Box<FollowUp>),
+    /// Another turn was saved after this question was asked.
+    Moved,
+    /// The idea was deleted.
+    Missing,
+}
+
 pub struct IdeaUpdate<'a> {
     pub id: &'a str,
     pub title: &'a str,
@@ -215,6 +225,33 @@ fn init(conn: &Connection) -> rusqlite::Result<()> {
              ALTER TABLE realization ADD COLUMN input_sha256 TEXT;
              ALTER TABLE realization ADD COLUMN source_manifest TEXT;
              PRAGMA user_version=2;
+             COMMIT;"
+        )?;
+    }
+    if version < 3 {
+        // Follow-up questions about one idea. A turn is written once, whole,
+        // after the model finishes: there are no partial rows to clean up.
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS followup (
+                 id TEXT PRIMARY KEY,
+                 idea_id TEXT NOT NULL REFERENCES idea(id) ON DELETE CASCADE,
+                 seq INTEGER NOT NULL,
+                 question TEXT NOT NULL,
+                 answer TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'ok',
+                 source_revision TEXT,
+                 input_sha256 TEXT,
+                 provider TEXT NOT NULL,
+                 model TEXT NOT NULL,
+                 prompt_hash TEXT NOT NULL,
+                 tokens_in INTEGER,
+                 tokens_out INTEGER,
+                 latency_ms INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT NOT NULL,
+                 UNIQUE(idea_id, seq)
+             );
+             PRAGMA user_version=3;
              COMMIT;"
         )?;
     }
@@ -552,6 +589,73 @@ impl Db {
             })
         })?;
         rows.collect()
+    }
+
+    // ---- follow-up questions ----
+    pub fn list_followups(&self, idea_id: &str) -> rusqlite::Result<Vec<FollowUp>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT id,idea_id,seq,question,answer,status,source_revision,input_sha256,provider,model,prompt_hash,tokens_in,tokens_out,latency_ms,created_at
+             FROM followup WHERE idea_id=?1 ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![idea_id], |r| {
+            Ok(FollowUp {
+                id: r.get(0)?,
+                idea_id: r.get(1)?,
+                seq: r.get(2)?,
+                question: r.get(3)?,
+                answer: r.get(4)?,
+                status: r.get(5)?,
+                source_revision: r.get(6)?,
+                input_sha256: r.get(7)?,
+                provider: r.get(8)?,
+                model: r.get(9)?,
+                prompt_hash: r.get(10)?,
+                tokens_in: r.get(11)?,
+                tokens_out: r.get(12)?,
+                latency_ms: r.get(13)?,
+                created_at: r.get(14)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    /// Append a turn only if the conversation still ends at `after_seq`, the
+    /// last turn the model was shown. Returns the stored turn (with its seq),
+    /// or `FollowUpWrite::Moved` when another turn landed first, or
+    /// `Missing` when the idea is gone. Nothing is written in either case.
+    pub fn append_followup(&self, turn: &FollowUp, after_seq: i64) -> rusqlite::Result<FollowUpWrite> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let exists: bool = tx
+            .query_row("SELECT COUNT(*) FROM idea WHERE id=?1", params![turn.idea_id], |r| r.get::<_, i64>(0))
+            .map(|c| c > 0)?;
+        if !exists {
+            return Ok(FollowUpWrite::Missing);
+        }
+        let head: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM followup WHERE idea_id=?1",
+            params![turn.idea_id],
+            |r| r.get(0),
+        )?;
+        if head != after_seq {
+            return Ok(FollowUpWrite::Moved);
+        }
+        let mut stored = turn.clone();
+        stored.seq = head + 1;
+        tx.execute(
+            "INSERT INTO followup (id,idea_id,seq,question,answer,status,source_revision,input_sha256,provider,model,prompt_hash,tokens_in,tokens_out,latency_ms,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+            params![stored.id, stored.idea_id, stored.seq, stored.question, stored.answer, stored.status, stored.source_revision, stored.input_sha256, stored.provider, stored.model, stored.prompt_hash, stored.tokens_in, stored.tokens_out, stored.latency_ms, stored.created_at],
+        )?;
+        tx.commit()?;
+        Ok(FollowUpWrite::Stored(Box::new(stored)))
+    }
+
+    /// Remove an idea's whole conversation. Returns the number of turns removed.
+    pub fn clear_followups(&self, idea_id: &str) -> rusqlite::Result<usize> {
+        let conn = self.conn();
+        conn.execute("DELETE FROM followup WHERE idea_id=?1", params![idea_id])
     }
 
     pub fn delete_summary(&self, id: &str) -> rusqlite::Result<()> {
@@ -961,7 +1065,24 @@ mod tests {
             .conn()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
+    }
+
+    #[test]
+    fn v2_database_gains_an_empty_followup_table_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        conn.execute_batch("DROP TABLE followup; PRAGMA user_version=2;").unwrap();
+        conn.execute(
+            "INSERT INTO idea (id,cluster_id,title,body,tags,pinned,created_at,updated_at,source) VALUES ('i','inbox','t','b','[]',0,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','app')",
+            [],
+        ).unwrap();
+        init(&conn).unwrap();
+        let v: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(v, 3);
+        let ideas: i64 = conn.query_row("SELECT COUNT(*) FROM idea", [], |r| r.get(0)).unwrap();
+        let turns: i64 = conn.query_row("SELECT COUNT(*) FROM followup", [], |r| r.get(0)).unwrap();
+        assert_eq!((ideas, turns), (1, 0));
     }
 
     #[test]

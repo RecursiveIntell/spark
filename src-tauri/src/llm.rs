@@ -49,9 +49,33 @@ fn network_error(err: &reqwest::Error) -> String {
 
 pub struct ChatRequest {
     pub system: String,
+    /// Earlier turns of a conversation, oldest first, sent between the system
+    /// prompt and `user`. Empty for single-shot requests.
+    pub history: Vec<ChatTurn>,
     pub user: String,
     pub model: String,
     pub temperature: f32,
+}
+
+/// One earlier message in a multi-turn request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatTurn {
+    /// "user" or "assistant". Anything else is rejected by `chat_messages`.
+    pub role: &'static str,
+    pub content: String,
+}
+
+/// The provider-neutral message list: system, earlier turns, then the new
+/// user message. Both adapters serialize exactly this list.
+pub fn chat_messages(req: &ChatRequest) -> Vec<Value> {
+    let mut out = Vec::with_capacity(req.history.len() + 2);
+    out.push(json!({ "role": "system", "content": req.system }));
+    for t in &req.history {
+        let role = if t.role == "assistant" { "assistant" } else { "user" };
+        out.push(json!({ "role": role, "content": t.content }));
+    }
+    out.push(json!({ "role": "user", "content": req.user }));
+    out
 }
 
 pub struct ChatOutcome {
@@ -178,10 +202,7 @@ pub fn ollama_body(req: &ChatRequest) -> Value {
         "stream": true,
         "think": false,
         "options": { "temperature": req.temperature },
-        "messages": [
-            { "role": "system", "content": req.system },
-            { "role": "user", "content": req.user }
-        ]
+        "messages": chat_messages(req)
     })
 }
 
@@ -416,10 +437,7 @@ pub fn openai_body(req: &ChatRequest) -> Value {
         "model": req.model,
         "stream": true,
         "temperature": req.temperature,
-        "messages": [
-            { "role": "system", "content": req.system },
-            { "role": "user", "content": req.user }
-        ]
+        "messages": chat_messages(req)
     })
 }
 
@@ -497,7 +515,7 @@ mod tests {
     use super::*;
 
     fn req() -> ChatRequest {
-        ChatRequest { system: "sys".into(), user: "hello".into(), model: "qwen3.5:0.8b".into(), temperature: 0.3 }
+        ChatRequest { system: "sys".into(), history: Vec::new(), user: "hello".into(), model: "qwen3.5:0.8b".into(), temperature: 0.3 }
     }
 
     #[test]
@@ -767,6 +785,7 @@ mod tests {
         let phash = crate::prompts::prompt_hash("distill");
         let req = ChatRequest {
             system,
+            history: Vec::new(),
             user: format!("{}\n\n{}", idea.title, idea.body),
             model: models[0].id.clone(),
             temperature: 0.3,
@@ -807,7 +826,7 @@ mod tests {
         let models = ollama_list_models("http://127.0.0.1:11434").await.expect("list models");
         assert!(!models.is_empty(), "expected at least one installed ollama model");
         let model = models[0].id.clone();
-        let r = ChatRequest { system: "You are terse.".into(), user: "Reply with exactly: OK".into(), model, temperature: 0.0 };
+        let r = ChatRequest { system: "You are terse.".into(), history: Vec::new(), user: "Reply with exactly: OK".into(), model, temperature: 0.0 };
         let mut got = String::new();
         let out = ollama_chat("http://127.0.0.1:11434", &r, |t| got.push_str(t), || false).await.expect("chat");
         assert!(!out.content.is_empty());

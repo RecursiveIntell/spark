@@ -13,7 +13,9 @@ mod bridge_control;
 mod bridge_realize;
 mod bridge_parity;
 mod bridge_dictation;
+mod bridge_followup;
 mod hypr_keys;
+mod followup;
 mod llm;
 mod private_socket;
 mod models;
@@ -224,6 +226,9 @@ pub fn run() -> Result<(), String> {
             commands::test_provider,
             commands::summarize,
             commands::cancel_summarize,
+            commands::ask_followup,
+            commands::list_followups,
+            commands::clear_followups,
             commands::realize,
             commands::cancel_realize,
             commands::realize_scope_preview,

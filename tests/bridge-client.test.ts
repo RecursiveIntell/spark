@@ -162,3 +162,45 @@ test("a phone cannot reach the bridge's own admin controls", async () => {
     assert.equal(api[name], undefined, `${name} must not exist on the browser client`);
   }
 });
+
+const followUpApi = (text: string) => {
+  const bus = createBus();
+  const seen: Array<[string, unknown]> = [];
+  for (const e of ["spark://followup-token", "spark://followup-done", "spark://followup-error"]) bus.on(e, (d) => seen.push([e, d]));
+  let url = "";
+  const api = createBridgeApi(cfg, (async (u: string) => { url = u; return new Response(sse(text), { status: 200 }); }) as unknown as typeof fetch, bus);
+  return { api, seen, url: () => url };
+};
+
+test("a follow-up delivers tokens and exactly one done event", async () => {
+  const { api, seen, url } = followUpApi(
+    'event: spark://followup-token\ndata: {"run_id":"f1","delta":"ok"}\n\n' +
+    'event: spark://followup-done\ndata: {"run_id":"f1","turn":{"answer":"ok"}}\n\n');
+  const turn = await api.askFollowUp({ idea_id: "i 1", question: "why?", run_id: "f1" });
+  assert.deepEqual(turn, { answer: "ok" });
+  assert.match(url(), /\/api\/ideas\/i%201\/followups\/ask$/);
+  assert.deepEqual(seen.map(([e]) => e), ["spark://followup-token", "spark://followup-done"]);
+});
+
+test("a token-only follow-up stream ends in one error, never a completion", async () => {
+  const { api, seen } = followUpApi('event: spark://followup-token\ndata: {"run_id":"f1","delta":"part"}\n\n');
+  await assert.rejects(api.askFollowUp({ idea_id: "i", question: "q", run_id: "f1" }), /nothing was saved/);
+  const terminal = seen.filter(([e]) => e !== "spark://followup-token");
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0][0], "spark://followup-error");
+  assert.match(String((terminal[0][1] as { message: string }).message), /nothing was saved/);
+});
+
+test("follow-up frames for another run and frames after the terminal are dropped", async () => {
+  const { api, seen } = followUpApi(
+    'event: spark://followup-done\ndata: {"run_id":"other","turn":{}}\n\n' +
+    'event: spark://followup-error\ndata: {"run_id":"f1","message":"boom"}\n\n' +
+    'event: spark://followup-done\ndata: {"run_id":"f1","turn":{}}\n\n');
+  await assert.rejects(api.askFollowUp({ idea_id: "i", question: "q", run_id: "f1" }), /boom/);
+  assert.deepEqual(seen, [["spark://followup-error", { run_id: "f1", message: "boom" }]]);
+});
+
+test("a cancelled follow-up resolves to null, like the desktop command", async () => {
+  const { api } = followUpApi('event: spark://followup-error\ndata: {"run_id":"f1","message":"cancelled"}\n\n');
+  assert.equal(await api.askFollowUp({ idea_id: "i", question: "q", run_id: "f1" }), null);
+});

@@ -48,6 +48,11 @@ input lacks supporting evidence, keep it but mark it \"[needs receipt]\".
 - Do not invent a premise to criticize. Do not invent a numerical acceptance threshold; if useful, label it as proposed and explain how to establish it.
 - Output clean Markdown. Be concise.";
 
+/// The shared evidence rules, for prompts defined outside this module.
+pub fn evidence_rule() -> &'static str {
+    EVIDENCE_RULE
+}
+
 pub fn system_prompt(mode: &str) -> String {
     let body = match mode {
         "distill" => "\

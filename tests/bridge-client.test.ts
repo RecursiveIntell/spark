@@ -213,6 +213,8 @@ test("a transport failure after the terminal frame preserves the reported outcom
     else assert.equal(await result, "r");
     assert.deepEqual(events, [event]);
   }
+});
+
 const followUpApi = (text: string) => {
   const bus = createBus();
   const seen: Array<[string, unknown]> = [];

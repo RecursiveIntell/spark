@@ -329,8 +329,8 @@ mod tests {
 
     fn info() -> TailnetInfo {
         TailnetInfo {
-            ip: "100.83.204.11".into(),
-            dns_name: "hp.tail445500.ts.net".into(),
+            ip: "100.64.12.34".into(),
+            dns_name: "desk.tail0example.ts.net".into(),
         }
     }
 
@@ -345,13 +345,13 @@ mod tests {
 
     #[test]
     fn plain_phone_url_carries_no_credential() {
-        assert_eq!(phone_url(&info(), 8444), "https://hp.tail445500.ts.net:8444/");
+        assert_eq!(phone_url(&info(), 8444), "https://desk.tail0example.ts.net:8444/");
     }
 
     #[test]
     fn pairing_url_puts_the_code_in_the_fragment_only() {
         let url = pairing_url(&info(), 8444, "abc123");
-        assert_eq!(url, "https://hp.tail445500.ts.net:8444/#pair=abc123");
+        assert_eq!(url, "https://desk.tail0example.ts.net:8444/#pair=abc123");
         let (before, _) = url.split_once('#').unwrap();
         assert!(!before.contains("abc123"));
     }

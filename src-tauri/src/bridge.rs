@@ -643,11 +643,11 @@ pub(crate) mod tests {
 
     #[test]
     fn binds_only_inside_the_tailnet() {
-        assert!(is_allowed_bind("100.83.204.11".parse().unwrap()));
+        assert!(is_allowed_bind("100.64.12.34".parse().unwrap()));
         assert!(is_allowed_bind("100.64.0.1".parse().unwrap()));
         assert!(is_allowed_bind("100.127.255.254".parse().unwrap()));
         assert!(is_allowed_bind(
-            "fd7a:115c:a1e0::1730:cc0c".parse().unwrap()
+            "fd7a:115c:a1e0::1234:5678".parse().unwrap()
         ));
     }
 
@@ -656,7 +656,7 @@ pub(crate) mod tests {
         for addr in [
             "0.0.0.0",
             "127.0.0.1",
-            "192.168.50.148",
+            "192.168.1.20",
             "10.0.0.5",
             "100.63.255.255",
             "100.128.0.0",
@@ -718,10 +718,10 @@ pub(crate) mod tests {
 
     #[test]
     fn parses_tailnet_identity_from_status_json() {
-        let json = r#"{"Self":{"DNSName":"hp.tail445500.ts.net.","TailscaleIPs":["fd7a:115c:a1e0::1730:cc0c","100.83.204.11"]}}"#;
+        let json = r#"{"Self":{"DNSName":"desk.tail0example.ts.net.","TailscaleIPs":["fd7a:115c:a1e0::1234:5678","100.64.12.34"]}}"#;
         let info = parse_tailnet_info(json).unwrap();
-        assert_eq!(info.ip, "100.83.204.11");
-        assert_eq!(info.dns_name, "hp.tail445500.ts.net");
+        assert_eq!(info.ip, "100.64.12.34");
+        assert_eq!(info.dns_name, "desk.tail0example.ts.net");
     }
 
     #[test]

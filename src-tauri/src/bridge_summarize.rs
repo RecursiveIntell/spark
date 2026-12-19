@@ -35,6 +35,11 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Default)]
 pub struct SummaryRuns(pub Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>);
 
+/// Hard cap on concurrently running bridge summaries. Each run holds an SSE
+/// channel whose buffer grows with unread events, so unbounded fan-out lets one
+/// paired device exhaust memory. Refused runs get 429 and nothing is queued.
+pub const MAX_CONCURRENT_RUNS: usize = 4;
+
 #[derive(Deserialize)]
 pub struct SummarizeBody {
     pub mode: String,
@@ -190,6 +195,9 @@ async fn summarize(
         };
         if m.contains_key(&run_id) {
             return error_response(StatusCode::CONFLICT, "summary run already active");
+        }
+        if m.len() >= MAX_CONCURRENT_RUNS {
+            return error_response(StatusCode::TOO_MANY_REQUESTS, "too many summary runs in progress");
         }
         m.insert(run_id.clone(), cancel_flag.clone());
     }

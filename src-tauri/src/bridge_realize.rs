@@ -130,6 +130,9 @@ async fn run(
         if m.contains_key(&run_id) {
             return error_response(StatusCode::CONFLICT, "notebook run already active");
         }
+        if m.len() >= crate::bridge_summarize::MAX_CONCURRENT_RUNS {
+            return error_response(StatusCode::TOO_MANY_REQUESTS, "too many notebook runs in progress");
+        }
         m.insert(run_id.clone(), cancel_flag.clone());
     }
 

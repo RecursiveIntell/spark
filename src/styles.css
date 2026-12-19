@@ -517,7 +517,7 @@ body.capture-mode { background: var(--bg); }
 .capture-status { font-size: 11px; color: var(--muted); }
 
 @media (prefers-reduced-motion: reduce) {
-  * { animation: none !important; transition: none !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 
 /* ---------- accessibility ---------- */

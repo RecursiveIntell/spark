@@ -270,7 +270,7 @@ function renderClusters() {
   for (const c of S.clusters) {
     const active = S.activeCluster === c.id;
     const hint = c.id === "inbox" ? "" : " Press Delete or right-click to archive.";
-    html += `<div class="cluster-item ${active ? "active" : ""}" data-cluster="${escapeHtml(c.id)}" title="${escapeHtml(c.description)}" role="button" tabindex="0"${active ? ' aria-current="true"' : ""} aria-description="${escapeHtml(`${c.idea_count} ideas.${hint}`)}">
+    html += `<div class="cluster-item ${active ? "active" : ""}" data-cluster="${escapeHtml(c.id)}" title="${escapeHtml(c.description)}" role="button" tabindex="0"${active ? ' aria-current="true"' : ""}>
       <span class="cluster-dot" style="background:${safeColor(c.color)}"></span>
       <span class="cluster-name">${escapeHtml(c.name)}</span>
       <span class="cluster-count">${c.idea_count}</span></div>`;
@@ -1290,12 +1290,18 @@ async function pickShortcutChord(body: HTMLElement, action: string): Promise<str
 
 async function openSettings() {
   showOverlay("settings-overlay");
-  S.settings = await api.getSettings(); // always re-read persisted settings
-  // Open at the top each time, with focus inside the dialog.
-  $("#settings-body").scrollTop = 0;
-  await renderSettings();
-  $("#settings-body").scrollTop = 0;
-  if (!$("#settings-overlay").classList.contains("hidden")) $("#settings-close").focus();
+  try {
+    S.settings = await api.getSettings(); // always re-read persisted settings
+    // Open at the top each time, with focus inside the dialog.
+    $("#settings-body").scrollTop = 0;
+    await renderSettings();
+    $("#settings-body").scrollTop = 0;
+    if (!$("#settings-overlay").classList.contains("hidden")) $("#settings-close").focus();
+  } catch (err) {
+    // Never leave an empty or half-rendered dialog open after a failed read.
+    closeSettings();
+    toast(`could not open settings: ${err}`, true);
+  }
 }
 function closeSettings() { hideOverlay("settings-overlay"); }
 
@@ -2071,7 +2077,7 @@ async function initMain() {
         renderDistill();
       }
     }
-    await loadIdeas();
+    await loadIdeas().catch(err => toast(`could not refresh ideas: ${err}`, true));
     const incomplete = d.summary.status === "truncated";
     toast(incomplete ? "The provider ended early. This summary may be incomplete." : "Summary saved", incomplete);
   });
@@ -2081,7 +2087,7 @@ async function initMain() {
   });
   await onCaptured(async d => {
     const generation = S.editGen, selection = openSerial;
-    await Promise.all([refreshClusters(), loadIdeas()]);
+    await Promise.all([refreshClusters(), loadIdeas()]).catch(err => toast(`could not refresh ideas: ${err}`, true));
     if (!d.quick && !d.show && !d.summarize) return;
     const canSelect = generation === S.editGen && selection === openSerial && !S.dirty && !S.streaming && !voiceBusy;
     if (d.quick && d.summarize && canSelect) await openIdea(d.idea_id);

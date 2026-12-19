@@ -116,11 +116,12 @@ pub(crate) fn recordings_dir() -> Result<PathBuf, SttError> {
 }
 
 /// Delete recordings left behind by a crash or a forced quit. Each recording
-/// is normally removed as soon as it is transcribed, so anything older than an
-/// hour is an orphan holding private audio.
+/// is normally removed as soon as it is transcribed. This runs once at startup,
+/// before this process can own a live recording, so anything older than a minute
+/// is a crash orphan holding private audio (a one-hour threshold left it on disk).
 pub fn sweep_stale_recordings() -> usize {
     let Ok(dir) = recordings_dir() else { return 0 };
-    sweep_dir(&dir, std::time::Duration::from_secs(3600))
+    sweep_dir(&dir, std::time::Duration::from_secs(60))
 }
 
 fn sweep_dir(dir: &std::path::Path, older_than: std::time::Duration) -> usize {

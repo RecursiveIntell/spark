@@ -1,6 +1,7 @@
 //! Spark library entry point: app wiring, state, command registration, tray, capture.
 mod capture;
 mod commands;
+mod context_pack;
 mod db;
 mod decisions;
 mod global_shortcuts;
@@ -235,6 +236,8 @@ pub fn run() -> Result<(), String> {
             commands::list_realizations,
             commands::delete_realization,
             commands::export_idea_markdown,
+            commands::export_context_pack,
+            commands::verify_context_pack,
             commands::save_markdown_file,
             commands::dictation_status,
             commands::start_dictation,

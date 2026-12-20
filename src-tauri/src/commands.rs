@@ -1080,6 +1080,42 @@ pub fn export_idea_markdown(state: State<'_, AppState>, id: String) -> CmdResult
     export_idea_markdown_inner(&state.db, &id)
 }
 
+/// Portable context pack v1 for one idea, as pretty JSON with a manifest digest.
+/// A generic consumer needs no Spark runtime; the pack is context only, not authority.
+#[tauri::command]
+pub fn export_context_pack(
+    state: State<'_, AppState>,
+    idea_id: String,
+    hints: Option<crate::context_pack::PackHints>,
+) -> CmdResult<String> {
+    let generated_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|err| err.to_string())?;
+    let pack = crate::context_pack::build_context_pack(
+        &state.db,
+        &idea_id,
+        &hints.unwrap_or_default(),
+        &generated_at,
+    )?;
+    serde_json::to_string_pretty(&pack).map_err(|err| err.to_string())
+}
+
+/// Verify a portable context pack's manifest digest without trusting its producer.
+/// Returns `{valid, pack_id, completeness, error?}`; a mismatch is `valid: false`,
+/// not a silent pass.
+#[tauri::command]
+pub fn verify_context_pack(json: String) -> CmdResult<serde_json::Value> {
+    let pack: crate::context_pack::ContextPackV1 =
+        serde_json::from_str(&json).map_err(|err| format!("not a context pack: {err}"))?;
+    let check = crate::context_pack::verify_context_pack(&pack);
+    Ok(serde_json::json!({
+        "valid": check.is_ok(),
+        "pack_id": pack.manifest.pack_id,
+        "completeness": pack.manifest.completeness,
+        "error": check.err(),
+    }))
+}
+
 // ---- dictation (STT via voxtype/parakeet on Vulkan) ----
 /// True while any dictation recording/transcription is active (manual mic or hotkey).
 pub fn dictation_is_active(state: &AppState) -> bool {

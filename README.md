@@ -53,6 +53,7 @@ It is built with Tauri v2 and Rust, with a plain TypeScript frontend and no UI f
 | **Capture from anywhere** | `scripts/spark-cli "idea text"` (or piped stdin) sends a note to the running app from a terminal, a script or an agent, and waits for a receipt. |
 | **Organize** | Clusters for related notes, tags, pins, and full-text search (SQLite FTS5) with **Ctrl+K**. |
 | **Summarize** | Six modes: Distill, Structure, Cluster, Thread, Critique and Next actions. Output streams in live and can be stopped. Each summary records the model, the prompt version and a hash of the exact input. |
+| **Follow-up questions** | Ask questions about a single idea in a conversation under its summary. Only that idea and the last few turns are sent to the model. |
 | **Notebook AI** | Distill or ask a question across many notes at once, scoped to a cluster. Spark shows which notes were read and which were left out. |
 | **Dictate** | Record with your microphone and transcribe on your own machine with voxtype. |
 | **Phone and iPad** | The desktop app can serve its interface to your own devices over your Tailscale network. You pair each device yourself. |
@@ -258,7 +259,7 @@ Devices stay paired until you choose **Revoke** in Settings.
 **What works on the phone**
 
 - Writing, editing, pinning, tagging, searching and deleting ideas, and switching clusters. Changes made on one device show on the other when you return to it.
-- Summaries and Notebook AI. They run on the computer with its providers, and API keys never leave the computer.
+- Summaries, follow-up questions and Notebook AI. They run on the computer with its providers, and API keys never leave the computer.
 - Dictation with the phone's microphone. The recording is sent to the computer and transcribed there, so it needs dictation working on the computer.
 - Exporting an idea as Markdown through the share sheet.
 
@@ -309,6 +310,7 @@ src/                 frontend: TypeScript, one stylesheet, no UI framework
 src-tauri/src/       Rust backend
   db.rs              SQLite storage, search, settings
   llm.rs, prompts.rs providers, streaming, summary prompts
+  followup.rs        follow-up questions about one idea
   realize.rs         Notebook AI (reads across many notes)
   stt.rs             dictation (pw-record and voxtype)
   hypr_keys.rs       Hyprland shortcut bindings

@@ -47,6 +47,7 @@ pub enum EvidenceKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PrimaryInput {
     pub idea_id: String,
     pub title: String,
@@ -60,6 +61,7 @@ pub struct PrimaryInput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct EvidenceRef {
     pub kind: EvidenceKind,
     pub id: String,
@@ -77,6 +79,7 @@ pub struct EvidenceRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub schema_version: String,
     pub pack_id: String,
@@ -93,6 +96,7 @@ pub struct Manifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ContextPackV1 {
     pub manifest: Manifest,
     pub primary_inputs: Vec<PrimaryInput>,
@@ -108,10 +112,14 @@ pub struct ContextPackV1 {
 
 /// The canonical text Spark sends to a model for an idea (`prompts::summary_source`).
 pub fn canonical_input(idea: &Idea) -> String {
-    if idea.title.is_empty() {
-        idea.body.clone()
+    canonical_text(&idea.title, &idea.body)
+}
+
+fn canonical_text(title: &str, body: &str) -> String {
+    if title.is_empty() {
+        body.to_owned()
     } else {
-        format!("{}\n\n{}", idea.title, idea.body)
+        format!("{title}\n\n{body}")
     }
 }
 
@@ -123,7 +131,8 @@ pub fn pack_digest(pack: &ContextPackV1) -> Result<String, String> {
     Ok(format!("sha256:{}", hex::encode(Sha256::digest(&bytes))))
 }
 
-/// Recompute the digest and compare it to the one carried by the pack.
+/// Verify the typed v1 digest and internal evidence bindings, not producer identity.
+/// A consistent self-reported pack does not prove the underlying evidence is true.
 pub fn verify_context_pack(pack: &ContextPackV1) -> Result<(), String> {
     let expected = pack_digest(pack)?;
     if pack.manifest.digest != expected {
@@ -131,6 +140,50 @@ pub fn verify_context_pack(pack: &ContextPackV1) -> Result<(), String> {
             "context pack digest mismatch: manifest {}, recomputed {expected}",
             pack.manifest.digest
         ));
+    }
+    let manifest = &pack.manifest;
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err("unsupported context pack schema".into());
+    }
+    let [primary] = pack.primary_inputs.as_slice() else {
+        return Err("v1 context pack must contain exactly one primary input".into());
+    };
+    let input_hash = prompts::input_hash(&canonical_text(&primary.title, &primary.body));
+    if primary.idea_id != manifest.source_idea_id
+        || primary.revision != manifest.source_revision
+        || primary.input_sha256 != input_hash
+        || manifest.input_sha256 != input_hash
+    {
+        return Err("primary input does not match manifest provenance".into());
+    }
+    if manifest.evidence_count != pack.evidence_refs.len() {
+        return Err("manifest evidence count does not match pack".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    for evidence in &pack.evidence_refs {
+        let kind = match &evidence.kind {
+            EvidenceKind::Summary => "summary",
+            EvidenceKind::FollowUp => "followup",
+        };
+        if evidence.id.is_empty() || !seen.insert((kind, evidence.id.as_str())) {
+            return Err("invalid or duplicate evidence identity".into());
+        }
+        if evidence.freshness != "current"
+            || evidence.source_revision != manifest.source_revision
+            || evidence.input_sha256 != input_hash
+        {
+            return Err("evidence does not match current input provenance".into());
+        }
+    }
+    let complete = manifest.incomplete_reasons.is_empty()
+        && pack.evidence_refs.iter().all(|evidence| evidence.status == "ok");
+    let valid_completeness = match manifest.completeness.as_str() {
+        "complete" => complete,
+        "incomplete" => !manifest.incomplete_reasons.is_empty(),
+        _ => false,
+    };
+    if !valid_completeness {
+        return Err("inconsistent context pack completeness".into());
     }
     Ok(())
 }
@@ -416,6 +469,50 @@ mod tests {
         pack.primary_inputs[0].body.push_str(" tampered");
         let err = verify_context_pack(&pack).unwrap_err();
         assert!(err.contains("digest mismatch"));
+    }
+
+    #[test]
+    fn rehashed_inconsistent_packs_are_refused() {
+        let (db, idea) = seeded();
+        db.insert_summary(&summary(&idea, "s1", "ok", true))
+            .unwrap();
+        let pack = build_context_pack(&db, &idea.id, &PackHints::default(), "2026-12-19T00:00:00Z")
+            .unwrap();
+        let edits: [fn(&mut ContextPackV1); 10] = [
+            |p| p.manifest.schema_version = "spark.context_pack/v2".into(),
+            |p| p.primary_inputs.clear(),
+            |p| p.primary_inputs[0].body.push_str(" changed"),
+            |p| p.manifest.source_idea_id = "other".into(),
+            |p| p.manifest.source_revision = "older".into(),
+            |p| p.manifest.evidence_count += 1,
+            |p| p.evidence_refs[0].freshness = "stale".into(),
+            |p| p.evidence_refs[0].input_sha256 = "different".into(),
+            |p| p.evidence_refs[0].status = "truncated".into(),
+            |p| {
+                let duplicate = p.evidence_refs[0].clone();
+                p.evidence_refs.push(duplicate);
+                p.manifest.evidence_count += 1;
+            },
+        ];
+        for edit in edits {
+            let mut altered = pack.clone();
+            edit(&mut altered);
+            altered.manifest.digest = pack_digest(&altered).unwrap();
+            assert!(verify_context_pack(&altered).is_err());
+        }
+    }
+
+    #[test]
+    fn v1_rejects_unknown_fields_instead_of_ignoring_unbound_data() {
+        let (db, idea) = seeded();
+        let pack = build_context_pack(&db, &idea.id, &PackHints::default(), "2026-12-19T00:00:00Z")
+            .unwrap();
+        let mut json = serde_json::to_value(&pack).unwrap();
+        json["manifest"]["extra"] = serde_json::json!("not covered");
+        assert!(serde_json::from_value::<ContextPackV1>(json).is_err());
+        let mut json = serde_json::to_value(&pack).unwrap();
+        json["extra"] = serde_json::json!("not covered");
+        assert!(serde_json::from_value::<ContextPackV1>(json).is_err());
     }
 
     #[test]

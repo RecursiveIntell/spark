@@ -321,6 +321,30 @@ fn apply_trailing_ollama(acc: &mut OllamaAcc, line: &str, on_token: &mut impl Fn
     }
 }
 
+fn mistral_temperature_retryable(status: u16, body: &str) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    value.get("code").and_then(Value::as_str) == Some("3051")
+        && value.get("message").and_then(Value::as_str)
+            == Some("temperature is controlled by reasoning_effort for this model; omit it or use 1.0.")
+}
+
+fn openai_content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => String::new(),
+    }
+}
+
 struct OpenAiAcc {
     content: String,
     tokens_in: Option<i64>,
@@ -342,10 +366,10 @@ fn apply_openai_line(acc: &mut OpenAiAcc, line: &str, on_token: &mut impl FnMut(
         acc.hit_length_limit = true;
         return Ok(());
     };
-    if let Some(delta) = v.pointer("/choices/0/delta/content").and_then(|c| c.as_str()) {
+    if let Some(delta) = v.pointer("/choices/0/delta/content").map(openai_content_text) {
         if !delta.is_empty() {
-            acc.content.push_str(delta);
-            on_token(delta);
+            acc.content.push_str(&delta);
+            on_token(&delta);
         }
     }
     if let Some(reason) = openai_finish_reason(&v) {
@@ -452,15 +476,27 @@ pub async fn openai_chat(
         return Err(LlmError::NoModel);
     }
     let url = format!("{}/chat/completions", trim_base(base_url));
-    let mut rb = client()?.post(&url).json(&openai_body(req));
-    if let Some(k) = api_key.filter(|k| !k.is_empty()) {
-        rb = rb.bearer_auth(k);
-    }
-    let send = rb.send();
-    let resp = await_cancellable(send, &cancel).await?;
-    if !resp.status().is_success() {
-        return Err(LlmError::Http { status: resp.status().as_u16(), body: resp.text().await.unwrap_or_default() });
-    }
+    let http = client()?;
+    let mut body = openai_body(req);
+    let mut retried = false;
+    let resp = loop {
+        let mut rb = http.post(&url).json(&body);
+        if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+            rb = rb.bearer_auth(k);
+        }
+        let resp = await_cancellable(rb.send(), &cancel).await?;
+        if resp.status().is_success() {
+            break resp;
+        }
+        let status = resp.status().as_u16();
+        let response_body = resp.text().await.unwrap_or_default();
+        if !retried && mistral_temperature_retryable(status, &response_body) {
+            retried = true;
+            body.as_object_mut().and_then(|object| object.remove("temperature"));
+            continue;
+        }
+        return Err(LlmError::Http { status, body: response_body });
+    };
     let mut stream = resp.bytes_stream();
     let mut raw = ByteBuf::new();
     let mut acc = OpenAiAcc {
@@ -633,8 +669,201 @@ mod tests {
         let b = openai_body(&req());
         assert_eq!(b["model"], "qwen3.5:0.8b");
         assert_eq!(b["stream"], true);
+        assert!((b["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
         assert_eq!(b["messages"][0]["role"], "system");
         assert!(b.get("think").is_none());
+    }
+
+    #[test]
+    fn mistral_reasoning_temperature_rejection_is_exactly_scoped() {
+        let body = r#"{"object":"error","message":"temperature is controlled by reasoning_effort for this model; omit it or use 1.0.","type":"invalid_request_invalid_args","param":null,"code":"3051","raw_status_code":400}"#;
+        // Wished-for adapter contract: only this provider rejection is retryable.
+        assert!(mistral_temperature_retryable(400, body));
+        assert!(!mistral_temperature_retryable(401, body));
+        assert!(!mistral_temperature_retryable(
+            400,
+            r#"{"code":"3051","message":"different error"}"#
+        ));
+        assert!(!mistral_temperature_retryable(400, "not json"));
+    }
+
+    #[tokio::test]
+    async fn mistral_temperature_rejection_retries_once_without_temperature_and_streams_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = bodies.clone();
+        tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "client closed before sending complete headers");
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                while bytes.len() < header_end + content_length {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "client closed before sending complete body");
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&bytes[header_end..header_end + content_length])
+                        .unwrap();
+                captured.lock().await.push(body);
+                let (status, response_body) = if attempt == 0 {
+                    ("400 Bad Request", r#"{"object":"error","message":"temperature is controlled by reasoning_effort for this model; omit it or use 1.0.","type":"invalid_request_invalid_args","param":null,"code":"3051","raw_status_code":400}"#.to_string())
+                } else {
+                    ("200 OK", concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"private reasoning\"}]}]},\"finish_reason\":null}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\" still private\"}]},{\"type\":\"text\",\"text\":\"OK\"}]},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3}}\n\n",
+                        "data: [DONE]\n\n"
+                    ).to_string())
+                };
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+
+        let mut request = req();
+        request.model = "mistral-5-0-flash".into();
+        let mut streamed = String::new();
+        let out = openai_chat(
+            &format!("http://{addr}/v1"),
+            None,
+            &request,
+            |delta| streamed.push_str(delta),
+            || false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.content, "OK");
+        assert_eq!(streamed, "OK");
+        assert!(!out.content.contains("private reasoning"));
+        assert!(!out.truncated);
+        assert_eq!(out.tokens_in, Some(7));
+        assert_eq!(out.tokens_out, Some(3));
+
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2, "exactly one retry is allowed");
+        assert!((bodies[0]["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+        assert!(
+            bodies[1].get("temperature").is_none(),
+            "retry must omit temperature: {}",
+            bodies[1]
+        );
+        assert_eq!(bodies[0]["messages"], bodies[1]["messages"]);
+        assert_eq!(bodies[0]["model"], bodies[1]["model"]);
+    }
+
+    async fn serve_http_sequence(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        std::net::SocketAddr,
+        std::sync::Arc<tokio::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bodies = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let captured = bodies.clone();
+        let handle = tokio::spawn(async move {
+            for (status, response_body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buf = [0u8; 4096];
+                let header_end = loop {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "client closed before sending complete headers");
+                    bytes.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap();
+                while bytes.len() < header_end + content_length {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    assert!(n > 0, "client closed before sending complete body");
+                    bytes.extend_from_slice(&buf[..n]);
+                }
+                let body: Value =
+                    serde_json::from_slice(&bytes[header_end..header_end + content_length])
+                        .unwrap();
+                captured.lock().await.push(body);
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}", response_body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        (addr, bodies, handle)
+    }
+
+    #[tokio::test]
+    async fn unrelated_http_400_is_not_retried() {
+        let body = r#"{"object":"error","message":"invalid model","type":"invalid_request_error","code":"other"}"#;
+        let (addr, bodies, server) = serve_http_sequence(vec![("400 Bad Request", body)]).await;
+        let err =
+            match openai_chat(&format!("http://{addr}/v1"), None, &req(), |_| {}, || false).await {
+                Ok(_) => panic!("unrelated HTTP 400 must not succeed"),
+                Err(err) => err,
+            };
+        assert!(matches!(err, LlmError::Http { status: 400, .. }));
+        assert_eq!(bodies.lock().await.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mistral_temperature_rejection_is_retried_at_most_once() {
+        let body = r#"{"object":"error","message":"temperature is controlled by reasoning_effort for this model; omit it or use 1.0.","type":"invalid_request_invalid_args","param":null,"code":"3051","raw_status_code":400}"#;
+        let (addr, bodies, server) =
+            serve_http_sequence(vec![("400 Bad Request", body), ("400 Bad Request", body)]).await;
+        let err =
+            match openai_chat(&format!("http://{addr}/v1"), None, &req(), |_| {}, || false).await {
+                Ok(_) => panic!("repeated Mistral temperature rejection must not succeed"),
+                Err(err) => err,
+            };
+        assert!(matches!(err, LlmError::Http { status: 400, .. }));
+        let bodies = bodies.lock().await;
+        assert_eq!(bodies.len(), 2);
+        assert!((bodies[0]["temperature"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+        assert!(bodies[1].get("temperature").is_none());
+        drop(bodies);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn mistral_structured_content_emits_answer_text_only() {
+        let thinking =
+            json!({"type":"thinking","thinking":[{"type":"text","text":"private reasoning"}]});
+        let answer = json!({"type":"text","text":"OK"});
+        let emitted = openai_content_text(&json!([thinking, answer]));
+        assert_eq!(emitted, "OK");
     }
 
     #[test]

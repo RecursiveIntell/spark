@@ -35,6 +35,7 @@ export async function wireFollowUps(root: HTMLElement, ctx: FollowUpContext) {
   let ideaId: string | null = null;
   let turns: FollowUpTurn[] = [];
   let run: FollowUpRun | null = null;
+  let starting = false;
   let loadSerial = 0;
   let frame = 0;
   let lastKey = "";
@@ -42,10 +43,10 @@ export async function wireFollowUps(root: HTMLElement, ctx: FollowUpContext) {
   const render = () => {
     const idea = ctx.current();
     const running = run?.phase === "running";
-    send.textContent = running ? "◼ Stop" : "Ask";
-    send.disabled = !idea && !running;
-    input.disabled = !idea;
-    clear.disabled = running || !turns.length;
+    send.textContent = starting ? "Saving…" : running ? "◼ Stop" : "Ask";
+    send.disabled = starting || (!idea && !running);
+    input.disabled = starting || !idea;
+    clear.disabled = starting || running || !turns.length;
     copy.disabled = !turns.length;
     const parts: string[] = [];
     if (!turns.length && !run) {
@@ -114,6 +115,7 @@ export async function wireFollowUps(root: HTMLElement, ctx: FollowUpContext) {
   }
 
   async function ask() {
+    if (starting) return;
     if (run?.phase === "running") {
       const id = run.runId;
       void api.cancelFollowUp(id).catch(() => {});
@@ -121,13 +123,26 @@ export async function wireFollowUps(root: HTMLElement, ctx: FollowUpContext) {
     }
     const question = input.value.trim();
     if (!question) { input.focus(); return; }
-    if (!await ctx.save()) return;
-    const idea = ctx.current();
-    if (!idea) return;
-    const runId = crypto.randomUUID();
-    run = startRun(runId, idea.id, question);
-    input.value = "";
+    // Claim the start before waiting for the save; another submit must not
+    // dispatch a second provider run or replace the first run's identity.
+    starting = true;
     render();
+    let idea: Idea | null;
+    let runId: string;
+    try {
+      if (!await ctx.save()) return;
+      idea = ctx.current();
+      if (!idea) return;
+      runId = crypto.randomUUID();
+      run = startRun(runId, idea.id, question);
+      input.value = "";
+    } catch (err) {
+      ctx.toast(`could not start follow-up: ${String(err)}`, true);
+      return;
+    } finally {
+      starting = false;
+      render();
+    }
     try {
       const turn = await api.askFollowUp({ idea_id: idea.id, question, provider_id: ctx.providerId(), model: ctx.model(), run_id: runId });
       settle(runId, { turn });
@@ -162,7 +177,7 @@ export async function wireFollowUps(root: HTMLElement, ctx: FollowUpContext) {
       if (id !== ideaId) { lastKey = key; void load(id); }
       else if (key !== lastKey) { lastKey = key; render(); }
     },
-    busy: () => run?.phase === "running",
+    busy: () => starting || run?.phase === "running",
     focus: () => input.focus(),
   };
 }
